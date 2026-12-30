@@ -3,6 +3,7 @@
 //! can still finish after a threshold is reached.
 
 use crate::pricing::{dollars_to_microusd, microusd_to_usd, PricingTable, Usd};
+use crate::room::RoomTaken;
 use acton_llm::Usage;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -856,6 +857,11 @@ pub enum BudgetDecision {
         /// The most this request can use.
         request_tokens: u64,
     },
+    /// Other requests are on their way and could use up what is left under
+    /// a cap, so there may be no room for this one beside them. It would go
+    /// out if it were alone. [`room_taken`](crate::room_taken) decides it,
+    /// and [`decide`] never returns it.
+    OthersOnTheirWay(RoomTaken),
     /// The budget keeps a ledger file and a write to it failed, so spend
     /// would be forgotten by the next process. [`decide`] never returns
     /// this; whoever owns the file does.

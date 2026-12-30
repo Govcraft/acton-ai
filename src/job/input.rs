@@ -63,6 +63,11 @@ impl JobInput {
 
     /// Says in the run's record that it is this trial of this case of an
     /// evaluation. Trials are counted from 1.
+    ///
+    /// Trials are made several at a time and nobody watches them, so the
+    /// run's requests [wait for room](crate::prompt::PromptBuilder::wait_for_room)
+    /// under a spending cap instead of being refused for what others could
+    /// still cost.
     pub fn trial(mut self, case: impl Into<String>, number: usize) -> Self {
         self.trial = Some((case.into(), number));
         self

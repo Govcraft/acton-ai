@@ -72,7 +72,7 @@
 //! ```
 
 use crate::accounting::{
-    Budget, BudgetConfig, BudgetEvent, GetUsage, PricingTable, UsageSnapshot, WithoutPrice,
+    Books, Budget, BudgetConfig, BudgetEvent, GetUsage, PricingTable, UsageSnapshot, WithoutPrice,
     CHATGPT_SIGN_IN,
 };
 use crate::actor_host::ActorHost;
@@ -251,6 +251,9 @@ pub(crate) struct ActonAIInner {
     /// [`ActonAI::usage`] reports as a configuration error rather than as an
     /// empty snapshot — zeros would read as "spent nothing".
     pub(crate) accountant: Option<ActorHandle>,
+    /// What passes this runtime's spend on, when the accountant is another
+    /// runtime's.
+    spend_relay: Option<ActorHandle>,
     /// The actor that writes the budget's ledger file, when there is one.
     ///
     /// Kept so that shutdown can stop it after the accountant, whose last
@@ -1221,16 +1224,16 @@ impl ActonAI {
         self.limits().pricing.get(name).is_some()
     }
 
-    /// The accountant to pre-flight against, or `None` when nothing is
+    /// The books to pre-flight against, or `None` when nothing is
     /// capped and no cap can be set while the runtime runs.
     ///
     /// Returning `None` is what lets the prompt loop skip the ask round-trip
     /// altogether rather than paying for it and discarding the answer.
-    pub(crate) fn budget_accountant(&self) -> Option<&ActorHandle> {
-        self.inner
-            .accountant
-            .as_ref()
-            .filter(|_| self.inner.asks_before_requests)
+    pub(crate) fn books(&self) -> Option<Books> {
+        let accountant =
+            (self.inner.accountant.clone()).filter(|_| self.inner.asks_before_requests)?;
+        let relay = self.inner.spend_relay.clone();
+        Some(Books { accountant, relay })
     }
 
     /// The tool-approval policy in force, or `None` when none was configured.
@@ -5405,9 +5408,9 @@ impl ActonAIBuilder {
         self.config_kept.look_every = self
             .follows_config_file()
             .then_some(crate::config::LOOK_EVERY);
-        // The most output each provider may be asked for. With a ledger, the
-        // accountant sets a request's worst case aside before it is sent,
-        // and this is the output half of that worst case.
+        // The most output each provider may be asked for. The accountant
+        // sets a request's worst case aside before it is sent, and this is
+        // the output half of that worst case.
         let output_limits: HashMap<String, u64> = self
             .providers
             .iter()
@@ -6158,8 +6161,10 @@ impl ActonAIBuilder {
                  count it twice"
             );
         }
+        let mut spend_relay = None;
         let accountant = if let Some(SharedSpend { accountant, .. }) = shared_spend {
-            crate::accounting::SpendRelay::spawn(&mut runtime, accountant.clone()).await;
+            let relay = crate::accounting::SpendRelay::spawn(&mut runtime, accountant.clone());
+            spend_relay = Some(relay.await);
             Some(accountant)
         } else if self.usage_tracking.unwrap_or(true) {
             // A budget that keeps a ledger file reads it back here, before
@@ -6191,7 +6196,7 @@ impl ActonAIBuilder {
                         writer,
                         path,
                     )?;
-                    Some(ledger.with_output_limits(output_limits.clone()))
+                    Some(ledger)
                 }
                 None => None,
             };
@@ -6203,6 +6208,7 @@ impl ActonAIBuilder {
                     .map(|caps| caps.with_services(services.clone())),
                 ledger,
                 spend_carried,
+                output_limits.clone(),
                 own_prices
                     .clone()
                     .map(|own_prices| crate::accounting::Follows {
@@ -6479,6 +6485,7 @@ impl ActonAIBuilder {
                 keep_tool_rounds,
                 tool_history_tokens,
                 accountant,
+                spend_relay,
                 spend_journal,
                 budget,
                 asks_before_requests,
@@ -9571,7 +9578,7 @@ mod tests {
             .await
             .expect("launch");
         assert!(ai.caps_follow_configuration());
-        let accountant = ai.budget_accountant().expect("a cap is in force").clone();
+        let accountant = ai.books().expect("a cap is in force").accountant;
         let broker = ai.runtime().broker();
         // Everything broadcast so far is in its listeners' mailboxes.
         let heard = || async { broker.ask(FlushBroadcasts).await.expect("flushed") };

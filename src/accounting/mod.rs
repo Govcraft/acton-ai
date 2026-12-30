@@ -49,9 +49,10 @@
 //! Two limits are worth stating plainly:
 //!
 //! - **A cap is a circuit breaker, not an exact meter.** The check is
-//!   pre-flight, so a request already in flight when the ceiling is crossed
-//!   still completes. Worst-case overshoot is one request per concurrent
-//!   prompt loop.
+//!   pre-flight, so a request that is alone on its way when the ceiling is
+//!   crossed still completes. One beside others is refused when together
+//!   they could cross it, so the worst-case overshoot is one request. With a
+//!   [`Budget::ledger`] that one is refused as well.
 //! - **Only the prompt loop is guarded.** Low-level callers that send an
 //!   [`LLMRequest`](crate::messages::LLMRequest) straight to a provider actor
 //!   bypass the check entirely. They can ask the accountant themselves with
@@ -69,15 +70,16 @@ pub use acton_inference_accounting::ledger;
 pub use acton_inference_accounting::pricing;
 
 pub(crate) use actor::{
-    stop_in_order, BudgetEventListener, DurableLedger, Follows, SpendRelay, BUDGET_EVENTS,
+    stop_in_order, Books, BudgetEventListener, DurableLedger, Follows, ReserveInTurn, SpendRelay,
+    BUDGET_EVENTS,
 };
 pub use actor::{
     CostAccountant, GetUsage, ModelUsage, ProviderUsage, SpendCarried, SpendSoFar, UsageSnapshot,
 };
 pub use budget::{
-    Budget, BudgetConfig, BudgetDecision, BudgetEvent, BudgetScope, BudgetStatus, CheckBudget,
-    DollarCap, ReleaseBudget, ReserveBudget, ScopeStatus, SharedTokenCap, TokenStatus,
-    TokensCapped, CHATGPT_SIGN_IN, DEFAULT_WARN_AT_PERCENT,
+    Budget, BudgetConfig, BudgetDecision, BudgetEvent, BudgetScope, BudgetStatus, CapOn,
+    CheckBudget, DollarCap, ReleaseBudget, ReserveBudget, RoomTaken, ScopeStatus, SharedTokenCap,
+    TokenStatus, TokensCapped, CHATGPT_SIGN_IN, DEFAULT_WARN_AT_PERCENT,
 };
 pub(crate) use journal::SpendJournal;
 pub use plan::PlanUse;

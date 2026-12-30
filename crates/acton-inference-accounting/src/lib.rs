@@ -4,6 +4,7 @@
 pub mod budget;
 pub mod ledger;
 pub mod pricing;
+mod room;
 
 pub use acton_llm::Usage;
 pub use budget::{
@@ -16,3 +17,4 @@ pub use pricing::{
     dollars_per_mtok_to_microusd, dollars_to_microusd, microusd_to_usd, CostBreakdown,
     ModelPricing, PricingTable, Usd,
 };
+pub use room::{room_taken, CapOn, RoomTaken};

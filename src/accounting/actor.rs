@@ -17,6 +17,21 @@
 //! - Token tallies are priced **at snapshot time**, so re-pricing is a
 //!   config change rather than a data migration.
 //!
+//! # Requests on their way
+//!
+//! What a request costs is known when it has ended. Until then the most it
+//! can cost is noted under its key, and a request beside it is refused when
+//! all of them together could cross a cap. One that is alone is not refused
+//! for its size.
+//!
+//! - [`ReserveBudget`] is answered at once. A `ReserveInTurn` waits in the
+//!   model, with its reply envelope, until there is room, first come first
+//!   served. It is asked about again whenever a request ends or a cap
+//!   changes.
+//! - A request is over when its provider says so with [`RoundSettled`], which
+//!   comes after its [`UsageReport`], when whoever sent it leaves, or when it
+//!   was never sent ([`ReleaseBudget`]).
+//!
 //! # With a ledger
 //!
 //! A budget that names a ledger file changes where spend comes from. The
@@ -44,8 +59,8 @@
 //! supervised: a restart would zero the tallies it exists to keep.
 
 use crate::accounting::budget::{
-    self, BudgetConfig, BudgetDecision, BudgetEvent, BudgetScope, BudgetStatus, CheckBudget,
-    ReleaseBudget, ReserveBudget, Spend, CHATGPT_SIGN_IN,
+    self, room_taken, BudgetConfig, BudgetDecision, BudgetEvent, BudgetScope, BudgetStatus,
+    CheckBudget, ReleaseBudget, ReserveBudget, Spend, CHATGPT_SIGN_IN,
 };
 use crate::accounting::journal::{
     BatchWritten, JournalWrite, RememberService, WriteBatch, BATCH_LIMIT,
@@ -55,6 +70,7 @@ use crate::accounting::prices;
 use crate::accounting::pricing::{microusd_to_usd, CostBreakdown, ModelPricing, PricingTable};
 use crate::config::keeper::ConfigHeld;
 use crate::messages::{RoundOutcome, RoundSettled, Usage, UsageReport};
+use crate::tell;
 use acton_reactive::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
@@ -393,9 +409,6 @@ pub(crate) struct DurableLedger {
     path: PathBuf,
     /// Why the ledger can no longer be trusted, once a write has failed.
     failure: Option<String>,
-    /// The most output each provider may be asked for, in tokens. Part of
-    /// the most a request can cost.
-    output_limits: HashMap<String, u64>,
     /// Requests whose hold is being written. Each is answered when the
     /// journal says the hold is on disk.
     waiting: HashMap<String, OutboundEnvelope>,
@@ -467,7 +480,6 @@ impl DurableLedger {
             journal,
             path,
             failure: None,
-            output_limits: HashMap::new(),
             waiting: HashMap::new(),
             outbox: VecDeque::new(),
             awaiting_journal: false,
@@ -489,13 +501,6 @@ impl DurableLedger {
                 None
             }
         }
-    }
-
-    /// Sets the most output each provider may be asked for, in tokens.
-    #[must_use]
-    pub(crate) fn with_output_limits(mut self, limits: HashMap<String, u64>) -> Self {
-        self.output_limits = limits;
-        self
     }
 }
 
@@ -519,6 +524,17 @@ pub struct CostAccountant {
     /// read from it and so includes what earlier processes spent. Without
     /// one, spend is priced from this process's tallies.
     ledger: Option<DurableLedger>,
+    /// The most that each request on its way can cost, by its key. Kept
+    /// without a ledger, which keeps its own. A request is in here from when
+    /// it is let go until its usage is counted or whoever sent it says that
+    /// it is over, so nothing is counted twice and nothing is left behind.
+    on_their_way: BTreeMap<String, SpendHold>,
+    /// Requests that wait until there is room for them beside those on their
+    /// way, first come first served. Always empty with a ledger.
+    waiting: Vec<Waiting>,
+    /// The most output each provider may be asked for, in tokens. Part of
+    /// the most a request can cost.
+    output_limits: HashMap<String, u64>,
     /// Requests counted by estimate, because the provider reported no
     /// usage for them.
     estimated_requests: u64,
@@ -550,6 +566,17 @@ pub(crate) struct Follows {
     pub(crate) services: BTreeMap<String, String>,
 }
 
+/// A request that waits for room, and who to tell once there is some.
+#[derive(Debug, Clone)]
+struct Waiting {
+    /// The most it can cost.
+    hold: SpendHold,
+    asker: OutboundEnvelope,
+}
+
+/// An answer that is due, and who gets it.
+type Answer = (OutboundEnvelope, BudgetDecision);
+
 /// What a provider that comes to be counted costs, and who says so.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum PriceOf {
@@ -577,6 +604,48 @@ pub(crate) struct CountModel {
 
 impl Request for CountModel {
     type Response = ModelCounted;
+}
+
+/// Tells the accountant that nobody waits any longer for a request that was
+/// handed to a provider: it ended, it was cancelled, or its runtime stopped.
+///
+/// What it could have cost is then no longer held against others. Books with
+/// a ledger don't go by this. There the provider settles the request.
+#[acton_message]
+pub(crate) struct RequestOver {
+    pub(crate) key: String,
+}
+
+/// Asks the accountant to let one request go, like [`ReserveBudget`], and to
+/// answer only when there is room for it beside the requests on their way.
+///
+/// It is refused when a cap is reached, and never because of what others
+/// could still cost: then it waits its turn. For work that nobody watches and
+/// that is sent several at a time, such as the trials of an evaluation. Books
+/// with a ledger answer at once, as they do a [`ReserveBudget`].
+///
+/// A caller that leaves takes its place in the queue back with
+/// [`ReleaseBudget`]. One whose accountant stops gets no reply.
+#[acton_message]
+pub(crate) struct ReserveInTurn(pub(crate) ReserveBudget);
+
+impl Request for ReserveInTurn {
+    type Response = BudgetDecision;
+}
+
+/// Asks which requests wait for room, in their order.
+#[cfg(test)]
+#[acton_message]
+struct AskQueued;
+
+/// Answers an [`AskQueued`] with their keys.
+#[cfg(test)]
+#[acton_message]
+struct Queued(Vec<String>);
+
+#[cfg(test)]
+impl Request for AskQueued {
+    type Response = Queued;
 }
 
 /// Answers a [`CountModel`].
@@ -650,12 +719,59 @@ impl CostAccountant {
                 follows.on_sign_in.insert(new.name.clone());
             }
         }
-        if let Some(ledger) = &mut self.ledger {
-            ledger
-                .output_limits
-                .insert(new.name.clone(), new.output_limit);
-        }
+        self.output_limits
+            .insert(new.name.clone(), new.output_limit);
         Ok(())
+    }
+
+    /// Takes over the prices and caps of the configuration the keeper holds
+    /// now, for books that follow it.
+    fn follow(&mut self, held: &ConfigHeld) {
+        let Some(own) = &self.follows else {
+            return;
+        };
+        // The tallies are tokens and are priced when they are read, so a
+        // new price counts for what was used before it as well: a price
+        // that was missing or wrong is put right for the whole run. What a
+        // ledger file holds keeps the cost it was written with.
+        if !prices::moved(&own.own_prices, &held.before, &held.after).is_empty() {
+            self.pricing = prices::following(&own.own_prices, &self.pricing, &held.after);
+            tracing::info!(
+                revision = held.revision,
+                "the prices follow the configuration"
+            );
+        }
+        if held.before.budget == held.after.budget {
+            return;
+        }
+        let caps = held
+            .after
+            .budget
+            .as_ref()
+            .map(crate::config::BudgetFileConfig::to_budget)
+            .transpose();
+        match caps {
+            Ok(budget) => {
+                tracing::info!(
+                    revision = held.revision,
+                    capped = budget.is_some(),
+                    "the budget follows the configuration"
+                );
+                let on_sign_in = own.on_sign_in.clone();
+                let services = own.services.clone();
+                self.budget = budget.map(|caps| {
+                    caps.shared_by(CHATGPT_SIGN_IN, on_sign_in)
+                        .with_services(services)
+                });
+            }
+            // The keeper refuses a budget that cannot be built, so this
+            // is one it never checked. The caps in force stay.
+            Err(error) => tracing::warn!(
+                revision = held.revision,
+                %error,
+                "the configuration's new budget is not one, so the caps stay as they were"
+            ),
+        }
     }
 
     /// Spawns the accountant and subscribes it to [`UsageReport`].
@@ -670,21 +786,12 @@ impl CostAccountant {
         pricing: PricingTable,
         budget: Option<BudgetConfig>,
     ) -> ActorHandle {
-        Self::spawn_with_ledger(runtime, pricing, budget, None, SpendCarried::default()).await
+        let (carried, limits) = (SpendCarried::default(), HashMap::new());
+        Self::spawn_as(runtime, pricing, budget, None, carried, limits, None).await
     }
 
-    /// Spawns the accountant with a budget that keeps a ledger file.
-    pub(crate) async fn spawn_with_ledger(
-        runtime: &mut ActorRuntime,
-        pricing: PricingTable,
-        budget: Option<BudgetConfig>,
-        ledger: Option<DurableLedger>,
-        carried: SpendCarried,
-    ) -> ActorHandle {
-        Self::spawn_as(runtime, pricing, budget, ledger, carried, None).await
-    }
-
-    /// Spawns the accountant. With `follows`, which holds what is the
+    /// Spawns the accountant. `output_limits` is the most output each
+    /// provider may be asked for. With `follows`, which holds what is the
     /// program's own, its caps and every other price are replaced
     /// whenever the configuration keeper holds others.
     pub(crate) async fn spawn_as(
@@ -693,6 +800,7 @@ impl CostAccountant {
         budget: Option<BudgetConfig>,
         ledger: Option<DurableLedger>,
         carried: SpendCarried,
+        output_limits: HashMap<String, u64>,
         follows: Option<Follows>,
     ) -> ActorHandle {
         let mut builder =
@@ -714,6 +822,7 @@ impl CostAccountant {
             carried
         };
         builder.model.ledger = ledger;
+        builder.model.output_limits = output_limits;
 
         configure_handlers(&mut builder);
 
@@ -756,6 +865,8 @@ impl CostAccountant {
         report: &UsageReport,
         now_ms: i64,
     ) -> (Vec<BudgetEvent>, Option<SpendRecord>) {
+        // What it used is counted from here on, and no longer what it could.
+        self.on_their_way.remove(&report.correlation_id.to_string());
         let Some(budget) = self.budget.clone() else {
             self.record(report);
             return (Vec::new(), None);
@@ -830,13 +941,15 @@ impl CostAccountant {
     ///   known and is at most that.
     ///
     /// A request with no hold was posted when its usage arrived, and this
-    /// does nothing.
+    /// does nothing. Without a ledger, a request that ended is no longer on
+    /// its way, and what it reported is counted already.
     fn settle(
         &mut self,
         settled: &RoundSettled,
         now_ms: i64,
     ) -> (Vec<BudgetEvent>, Option<JournalWrite>) {
         let key = settled.correlation_id.to_string();
+        self.on_their_way.remove(&key);
         let before = self.spend();
         let Some(ledger) = self.ledger.as_mut() else {
             return (Vec::new(), None);
@@ -936,15 +1049,16 @@ impl CostAccountant {
             })
     }
 
+    /// The most output `provider` may be asked for, in tokens.
+    fn output_limit(&self, provider: &str) -> u64 {
+        self.output_limits.get(provider).copied().unwrap_or(0)
+    }
+
     /// An estimate of the most a request can cost: every input token at the dearest input
     /// rate, plus the provider's whole output limit. Zero for a provider
     /// with no rates, which the unpriced check deals with.
     fn upper_bound(&self, provider: &str, input_tokens: u64) -> u64 {
-        let output_tokens = self
-            .ledger
-            .as_ref()
-            .and_then(|ledger| ledger.output_limits.get(provider).copied())
-            .unwrap_or(0);
+        let output_tokens = self.output_limit(provider);
         let priced = |usage: Usage| {
             self.pricing
                 .cost_for(provider, &usage)
@@ -970,12 +1084,12 @@ impl CostAccountant {
         plain.max(written).max(read)
     }
 
-    /// Decides whether a request may go out and, with a ledger, sets its
-    /// worst-case cost aside.
+    /// Decides whether a request may go out and sets its worst-case cost
+    /// aside.
     ///
-    /// Without a ledger this is [`Self::check`]. With one, the request is
-    /// refused unless what is spent, what is set aside for requests in
-    /// flight, and this request's worst case all fit under every cap that
+    /// Without a ledger, see [`Self::reserve_beside_others`]. With one, the
+    /// request is refused unless what is spent, what is set aside for requests
+    /// in flight, and this request's worst case all fit under every cap that
     /// applies. That is what keeps a cap from being crossed.
     ///
     /// Returns the hold to store when one was placed. The caller answers
@@ -986,14 +1100,18 @@ impl CostAccountant {
         now_ms: i64,
     ) -> (BudgetDecision, Option<SpendHold>) {
         let decision = self.check(&request.provider);
-        if decision != BudgetDecision::Allowed || self.ledger.is_none() {
+        if decision != BudgetDecision::Allowed {
             return (decision, None);
+        }
+        if self.ledger.is_none() {
+            return (self.reserve_beside_others(request, now_ms), None);
         }
         let Some(budget) = self.budget.clone() else {
             return (decision, None);
         };
 
         let bound = self.upper_bound(&request.provider, request.input_tokens);
+        let output_limit = self.output_limit(&request.provider);
         let spend = self.spend();
         let Some(ledger) = self.ledger.as_mut() else {
             return (decision, None);
@@ -1032,12 +1150,7 @@ impl CostAccountant {
         // The same for a token cap: what is counted, what is set aside for
         // requests in flight, and the most this request can use.
         let bound_tokens = if budget.is_token_capped(&request.provider) {
-            let output = ledger
-                .output_limits
-                .get(&request.provider)
-                .copied()
-                .unwrap_or(0);
-            request.input_tokens.saturating_add(output)
+            request.input_tokens.saturating_add(output_limit)
         } else {
             0
         };
@@ -1101,6 +1214,119 @@ impl CostAccountant {
                     None,
                 )
             }
+        }
+    }
+
+    /// Decides whether a request may go out beside those on their way, and
+    /// notes it as one of them.
+    ///
+    /// Only for books without a ledger. What others could still use counts
+    /// against this request, and its own size alone never refuses it: a cap
+    /// smaller than one request's worst case would otherwise refuse every
+    /// request. It is noted without a cap too, since one can be set while it
+    /// is on its way.
+    fn reserve_beside_others(&mut self, request: &ReserveBudget, now_ms: i64) -> BudgetDecision {
+        let hold = self.most_of(request, now_ms);
+        let decision = self.decide_beside(&hold, &[]);
+        if decision == BudgetDecision::Allowed {
+            self.on_their_way.insert(hold.key.clone(), hold);
+        }
+        decision
+    }
+
+    /// Decides about a request, and returns the answer that is due now and
+    /// what the journal is to write.
+    ///
+    /// A request whose hold has to be stored is answered once the journal has
+    /// written it, so its asker is kept.
+    fn answer(
+        &mut self,
+        request: &ReserveBudget,
+        asker: OutboundEnvelope,
+        now_ms: i64,
+    ) -> (Option<Answer>, Option<(MessageAddress, WriteBatch)>) {
+        let (decision, hold) = self.reserve(request, now_ms);
+        let Some(ledger) = self.ledger.as_mut() else {
+            return (Some((asker, decision)), None);
+        };
+        let Some(hold) = hold else {
+            return (Some((asker, decision)), ledger.dispatch(None));
+        };
+        ledger.waiting.insert(hold.key.clone(), asker);
+        (None, ledger.dispatch(Some(JournalWrite::Hold(hold))))
+    }
+
+    /// Puts a request at the end of the queue, and returns the answers that
+    /// are due. Its own is among them when it need not wait.
+    fn reserve_in_turn(
+        &mut self,
+        request: &ReserveBudget,
+        asker: OutboundEnvelope,
+        now_ms: i64,
+    ) -> Vec<Answer> {
+        let hold = self.most_of(request, now_ms);
+        self.waiting.push(Waiting { hold, asker });
+        self.let_in()
+    }
+
+    /// Decides again about the requests that wait, now that there may be room
+    /// for some, and returns the answers that are due.
+    ///
+    /// One that still has to wait is counted as if it were on its way for
+    /// those behind it, so that a large one is not passed by small ones for
+    /// ever. The first in the queue always goes once nothing is on its way.
+    fn let_in(&mut self) -> Vec<Answer> {
+        let (mut answers, mut ahead) = (Vec::new(), Vec::new());
+        for one in std::mem::take(&mut self.waiting) {
+            match self.decide_beside(&one.hold, &ahead) {
+                BudgetDecision::OthersOnTheirWay(_) => ahead.push(one),
+                decision => {
+                    if decision == BudgetDecision::Allowed {
+                        self.on_their_way.insert(one.hold.key.clone(), one.hold);
+                    }
+                    answers.push((one.asker, decision));
+                }
+            }
+        }
+        self.waiting = ahead;
+        answers
+    }
+
+    /// Forgets a request that is over, or that nobody wants any more, and
+    /// returns the answers that are due now.
+    fn over(&mut self, key: &str) -> Vec<Answer> {
+        self.on_their_way.remove(key);
+        self.waiting.retain(|one| one.hold.key != key);
+        self.let_in()
+    }
+
+    /// Whether the request that `hold` is for may go out beside those on
+    /// their way and those `ahead` of it in the queue.
+    fn decide_beside(&self, hold: &SpendHold, ahead: &[Waiting]) -> BudgetDecision {
+        let decision = self.check(&hold.provider);
+        if decision != BudgetDecision::Allowed {
+            return decision;
+        }
+        let ahead = ahead.iter().map(|one| &one.hold);
+        let others = self.on_their_way.values().chain(ahead);
+        self.budget
+            .as_ref()
+            .and_then(|budget| room_taken(budget, &self.spend(), others, hold))
+            .map_or(BudgetDecision::Allowed, BudgetDecision::OthersOnTheirWay)
+    }
+
+    /// The most that `request` can cost and use.
+    fn most_of(&self, request: &ReserveBudget, now_ms: i64) -> SpendHold {
+        let bound_tokens = request
+            .input_tokens
+            .saturating_add(self.output_limit(&request.provider));
+        SpendHold {
+            key: request.key.clone(),
+            provider: request.provider.clone(),
+            model: request.model.clone(),
+            bound_microusd: self.upper_bound(&request.provider, request.input_tokens),
+            bound_tokens,
+            placed_at_ms: now_ms,
         }
     }
 
@@ -1192,6 +1418,21 @@ pub(crate) async fn stop_in_order(
     }
 }
 
+/// Sends each answer to whoever waits for it.
+async fn tell_all(answers: Vec<Answer>) {
+    for (asker, decision) in answers {
+        asker.send(decision).await;
+    }
+}
+
+/// Sends a batch to the journal, and then the answers that are due.
+async fn write_and_tell(batch: Option<(OutboundEnvelope, WriteBatch)>, answers: Vec<Answer>) {
+    if let Some((journal, batch)) = batch {
+        journal.send(batch).await;
+    }
+    tell_all(answers).await;
+}
+
 fn configure_handlers(builder: &mut ManagedActor<Idle, CostAccountant>) {
     // Folding a report is bookkeeping: no IO, nothing to await. The one
     // asynchronous thing it can produce is a broadcast, which is a *send* —
@@ -1199,6 +1440,7 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, CostAccountant>) {
     builder.mutate_on::<UsageReport>(|actor, envelope| {
         let now_ms = chrono::Utc::now().timestamp_millis();
         let (events, record) = actor.model.record_and_detect(envelope.message(), now_ms);
+        let answers = actor.model.let_in();
         let batch = actor
             .model
             .ledger
@@ -1207,7 +1449,7 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, CostAccountant>) {
             // Addressed so that the journal's answer comes back here as a
             // message.
             .map(|(journal, batch)| (envelope.new_envelope(&journal), batch));
-        if events.is_empty() && batch.is_none() {
+        if events.is_empty() && batch.is_none() && answers.is_empty() {
             return Reply::ready();
         }
 
@@ -1222,6 +1464,7 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, CostAccountant>) {
                 tracing::warn!(target: BUDGET_EVENTS, %event, "budget event");
                 broker.broadcast(event).await;
             }
+            tell_all(answers).await;
         })
     });
 
@@ -1230,6 +1473,7 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, CostAccountant>) {
     builder.mutate_on::<RoundSettled>(|actor, envelope| {
         let now_ms = chrono::Utc::now().timestamp_millis();
         let (events, write) = actor.model.settle(envelope.message(), now_ms);
+        let answers = actor.model.let_in();
         let batch = actor
             .model
             .ledger
@@ -1238,7 +1482,7 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, CostAccountant>) {
             // Addressed so that the journal's answer comes back here as a
             // message.
             .map(|(journal, batch)| (envelope.new_envelope(&journal), batch));
-        if events.is_empty() && batch.is_none() {
+        if events.is_empty() && batch.is_none() && answers.is_empty() {
             return Reply::ready();
         }
         let broker = actor.broker().clone();
@@ -1250,6 +1494,7 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, CostAccountant>) {
                 tracing::warn!(target: BUDGET_EVENTS, %event, "budget event");
                 broker.broadcast(event).await;
             }
+            tell_all(answers).await;
         })
     });
 
@@ -1258,29 +1503,28 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, CostAccountant>) {
     // headroom. With a hold to store, the answer is not sent from here: it
     // waits in the model until the journal says the hold is on disk.
     builder.mutate_on::<ReserveBudget>(|actor, envelope| {
-        let reply = envelope.reply_envelope();
         let now_ms = chrono::Utc::now().timestamp_millis();
-        let (decision, hold) = actor.model.reserve(envelope.message(), now_ms);
-        let answer_now = hold.is_none();
-        if let Some((hold, ledger)) = hold.as_ref().zip(actor.model.ledger.as_mut()) {
-            ledger.waiting.insert(hold.key.clone(), reply.clone());
+        let asker = envelope.reply_envelope();
+        let (answer, batch) = actor.model.answer(envelope.message(), asker, now_ms);
+        // Addressed so that the journal's answer comes back here as a
+        // message.
+        let batch = batch.map(|(journal, batch)| (envelope.new_envelope(&journal), batch));
+        Reply::pending(write_and_tell(batch, answer.into_iter().collect()))
+    });
+
+    // The same for a request that can wait. Without a ledger it is answered
+    // when there is room for it, which may be now.
+    builder.mutate_on::<ReserveInTurn>(|actor, envelope| {
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let asker = envelope.reply_envelope();
+        let ReserveInTurn(request) = envelope.message();
+        if actor.model.ledger.is_none() {
+            let answers = actor.model.reserve_in_turn(request, asker, now_ms);
+            return Reply::pending(tell_all(answers));
         }
-        let batch = actor
-            .model
-            .ledger
-            .as_mut()
-            .and_then(|ledger| ledger.dispatch(hold.map(JournalWrite::Hold)))
-            // Addressed so that the journal's answer comes back here as a
-            // message.
-            .map(|(journal, batch)| (envelope.new_envelope(&journal), batch));
-        Reply::pending(async move {
-            if let Some((journal, batch)) = batch {
-                journal.send(batch).await;
-            }
-            if answer_now {
-                reply.send(decision).await;
-            }
-        })
+        let (answer, batch) = actor.model.answer(request, asker, now_ms);
+        let batch = batch.map(|(journal, batch)| (envelope.new_envelope(&journal), batch));
+        Reply::pending(write_and_tell(batch, answer.into_iter().collect()))
     });
 
     // The journal has finished a batch. Requests whose hold is on disk may
@@ -1340,6 +1584,7 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, CostAccountant>) {
     builder.mutate_on::<ReleaseBudget>(|actor, envelope| {
         let now_ms = chrono::Utc::now().timestamp_millis();
         let key = envelope.message().key.clone();
+        let answers = actor.model.over(&key);
         let released = actor.model.ledger.as_mut().and_then(|ledger| {
             ledger.waiting.remove(&key);
             ledger.reported.remove(&key);
@@ -1357,7 +1602,23 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, CostAccountant>) {
             if let Some((journal, batch)) = batch {
                 journal.send(batch).await;
             }
+            tell_all(answers).await;
         })
+    });
+
+    // Nobody waits for the answer any more. A ledger goes by what the
+    // provider says instead, which may still be charged for it.
+    #[cfg(test)]
+    builder.mutate_on::<AskQueued>(|actor, envelope| {
+        let reply = envelope.reply_envelope();
+        let waiting = actor.model.waiting.iter();
+        let keys = waiting.map(|one| one.hold.key.clone()).collect();
+        Reply::pending(async move { reply.send(Queued(keys)).await })
+    });
+
+    builder.mutate_on::<RequestOver>(|actor, envelope| {
+        let answers = actor.model.over(&envelope.message().key);
+        Reply::pending(tell_all(answers))
     });
 
     // A graceful stop sends the journal whatever is still queued. This is
@@ -1396,54 +1657,10 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, CostAccountant>) {
     // spent and what is set aside for requests in flight stay as they
     // are, so a cap now below what is spent refuses the next request in
     // the usual words. The ledger's file is the one opened at the start.
-    builder.mutate_on_sync::<ConfigHeld>(|actor, envelope| {
-        let held = envelope.message();
-        let Some(own) = &actor.model.follows else {
-            return;
-        };
-        // The tallies are tokens and are priced when they are read, so a
-        // new price counts for what was used before it as well: a price
-        // that was missing or wrong is put right for the whole run. What a
-        // ledger file holds keeps the cost it was written with.
-        if !prices::moved(&own.own_prices, &held.before, &held.after).is_empty() {
-            actor.model.pricing =
-                prices::following(&own.own_prices, &actor.model.pricing, &held.after);
-            tracing::info!(
-                revision = held.revision,
-                "the prices follow the configuration"
-            );
-        }
-        if held.before.budget == held.after.budget {
-            return;
-        }
-        let caps = held
-            .after
-            .budget
-            .as_ref()
-            .map(crate::config::BudgetFileConfig::to_budget)
-            .transpose();
-        match caps {
-            Ok(budget) => {
-                tracing::info!(
-                    revision = held.revision,
-                    capped = budget.is_some(),
-                    "the budget follows the configuration"
-                );
-                let on_sign_in = own.on_sign_in.clone();
-                let services = own.services.clone();
-                actor.model.budget = budget.map(|caps| {
-                    caps.shared_by(CHATGPT_SIGN_IN, on_sign_in)
-                        .with_services(services)
-                });
-            }
-            // The keeper refuses a budget that cannot be built, so this
-            // is one it never checked. The caps in force stay.
-            Err(error) => tracing::warn!(
-                revision = held.revision,
-                %error,
-                "the configuration's new budget is not one, so the caps stay as they were"
-            ),
-        }
+    // A request that waits may have room under the new caps.
+    builder.mutate_on::<ConfigHeld>(|actor, envelope| {
+        actor.model.follow(envelope.message());
+        Reply::pending(tell_all(actor.model.let_in()))
     });
 
     // A mutation, and answered: whoever adds the model lets nobody use it
@@ -1550,9 +1767,62 @@ impl BudgetEventListener {
 /// broker, which the other runtime's accountant does not hear, so this
 /// actor listens there and sends each announcement on. One accountant then
 /// counts every request of both runtimes against one budget.
+///
+/// It sends them on in the order it hears them, one after another, so that
+/// [`PassedOn`] can say when a request's end has reached the books.
 #[acton_actor]
 pub(crate) struct SpendRelay {
     to: Option<ActorHandle>,
+}
+
+/// Asks the relay to answer once everything it has heard so far has been sent
+/// on to the accountant.
+///
+/// Asked before a request is reserved. The turn that sends it may just have
+/// seen its last one end, and that end has to be on the books first, or the
+/// request would be held against its own turn.
+#[acton_message]
+struct PassedOn;
+
+impl Request for PassedOn {
+    type Response = AllPassedOn;
+}
+
+/// Answers a [`PassedOn`].
+#[acton_message]
+struct AllPassedOn;
+
+/// Where a runtime's requests are reserved: the accountant, and the relay in
+/// between when it is another runtime's.
+#[derive(Debug, Clone)]
+pub(crate) struct Books {
+    pub(crate) accountant: ActorHandle,
+    pub(crate) relay: Option<ActorHandle>,
+}
+
+impl Books {
+    /// Waits until every request of this runtime that ended is on the books,
+    /// or fails when the runtime has stopped.
+    pub(crate) async fn up_to_date(&self) -> Result<(), AskError> {
+        if let Some(relay) = &self.relay {
+            relay.ask(PassedOn).await?;
+        }
+        Ok(())
+    }
+
+    /// Says in a moment that nobody waits for the request `key` any longer.
+    ///
+    /// What it used goes on the books first when its provider has reported
+    /// it, so that its room never looks free in between. A runtime that has
+    /// stopped has nothing more to report, and is not waited for.
+    pub(crate) fn soon_over(&self, key: String) {
+        let books = self.clone();
+        // Not awaited: the task runs whether or not its handle is kept.
+        drop(runtime::spawn(async move {
+            let _ = books.up_to_date().await;
+            tell::while_running(&books.accountant, RequestOver { key }).await;
+        }));
+    }
 }
 
 impl SpendRelay {
@@ -1561,7 +1831,7 @@ impl SpendRelay {
         let mut builder = runtime.new_actor_with_name::<Self>("spend_relay".to_string());
         builder.model.to = Some(accountant);
 
-        builder.act_on::<UsageReport>(|actor, envelope| {
+        builder.mutate_on::<UsageReport>(|actor, envelope| {
             let (to, report) = (actor.model.to.clone(), envelope.message().clone());
             Reply::pending(async move {
                 if let Some(to) = to {
@@ -1569,13 +1839,19 @@ impl SpendRelay {
                 }
             })
         });
-        builder.act_on::<RoundSettled>(|actor, envelope| {
+        builder.mutate_on::<RoundSettled>(|actor, envelope| {
             let (to, settled) = (actor.model.to.clone(), envelope.message().clone());
             Reply::pending(async move {
                 if let Some(to) = to {
                     to.send(settled).await;
                 }
             })
+        });
+
+        // A mutation as well, so it is answered after what came before it.
+        builder.mutate_on::<PassedOn>(|_, envelope| {
+            let reply = envelope.reply_envelope();
+            Reply::pending(async move { reply.send(AllPassedOn).await })
         });
 
         builder.handle().subscribe::<UsageReport>().await;
@@ -2079,7 +2355,7 @@ mod tests {
         let budget = crate::accounting::Budget::usd(2.00)
             .to_config()
             .expect("a valid budget");
-        let accountant = CostAccountant::spawn_with_ledger(
+        let accountant = spawn_with_ledger(
             &mut runtime,
             claude_pricing(),
             Some(budget),
@@ -2329,6 +2605,7 @@ mod tests {
         let ledger = ledger_at(runtime, path, &pricing, false).await;
         CostAccountant {
             ledger: Some(ledger),
+            output_limits: limits(),
             ..budgeted(pricing, crate::accounting::Budget::usd(cap))
         }
     }
@@ -2374,6 +2651,7 @@ mod tests {
             DurableLedger::rebuild(&[record], &claude_pricing(), journal, path.clone()).unwrap();
         let mut second = CostAccountant {
             ledger: Some(ledger),
+            output_limits: limits(),
             ..budgeted(claude_pricing(), crate::accounting::Budget::usd(5.0))
         };
         assert_eq!(second.spend().total_microusd(), 3_000_000);
@@ -2486,7 +2764,7 @@ mod tests {
         let mut app = ActonApp::launch_async().await;
         let ledger = ledger_at(&mut app, &path, &claude_pricing(), false).await;
         let budget = crate::accounting::Budget::usd(50.0).to_config().unwrap();
-        let accountant = CostAccountant::spawn_with_ledger(
+        let accountant = spawn_with_ledger(
             &mut app,
             claude_pricing(),
             Some(budget),
@@ -2515,7 +2793,7 @@ mod tests {
         let mut app = ActonApp::launch_async().await;
         let ledger = ledger_at(&mut app, &path, &claude_pricing(), true).await;
         let budget = crate::accounting::Budget::usd(50.0).to_config().unwrap();
-        let accountant = CostAccountant::spawn_with_ledger(
+        let accountant = spawn_with_ledger(
             &mut app,
             claude_pricing(),
             Some(budget),
@@ -2558,15 +2836,23 @@ mod tests {
 
     const WORST_CASE: u64 = 450_000;
 
+    /// An accountant that caps each request's output at [`limits`].
+    async fn spawn_with_ledger(
+        runtime: &mut ActorRuntime,
+        pricing: PricingTable,
+        budget: Option<BudgetConfig>,
+        ledger: Option<DurableLedger>,
+        carried: SpendCarried,
+    ) -> ActorHandle {
+        CostAccountant::spawn_as(runtime, pricing, budget, ledger, carried, limits(), None).await
+    }
+
     fn limits() -> HashMap<String, u64> {
         HashMap::from([("claude".to_owned(), 10_000)])
     }
 
     async fn reserving(runtime: &mut ActorRuntime, path: &Path, cap: f64) -> CostAccountant {
-        let mut accountant = with_ledger(runtime, path, claude_pricing(), cap).await;
-        let ledger = accountant.ledger.take().unwrap();
-        accountant.ledger = Some(ledger.with_output_limits(limits()));
-        accountant
+        with_ledger(runtime, path, claude_pricing(), cap).await
     }
 
     #[tokio::test]
@@ -2604,11 +2890,10 @@ mod tests {
     /// which may answer with up to 10,000 tokens.
     async fn token_capped(runtime: &mut ActorRuntime, path: &Path, cap: u64) -> CostAccountant {
         let pricing = PricingTable::new();
-        let ledger = ledger_at(runtime, path, &pricing, false)
-            .await
-            .with_output_limits(limits());
+        let ledger = ledger_at(runtime, path, &pricing, false).await;
         CostAccountant {
             ledger: Some(ledger),
+            output_limits: limits(),
             ..budgeted(
                 pricing,
                 crate::accounting::Budget::for_provider_tokens("claude", cap),
@@ -2901,10 +3186,10 @@ mod tests {
             &claude_pricing(),
             false,
         )
-        .await
-        .with_output_limits(limits());
+        .await;
         let mut accountant = CostAccountant {
             ledger: Some(ledger),
+            output_limits: limits(),
             ..budgeted(
                 claude_pricing(),
                 crate::accounting::Budget::usd(100.0).provider("claude", 0.5),
@@ -2925,15 +3210,163 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn without_a_ledger_reserving_is_the_plain_check() {
-        let mut accountant = budgeted(claude_pricing(), crate::accounting::Budget::usd(0.01));
+    async fn without_a_ledger_a_lone_request_is_not_refused_for_its_size() {
+        let mut accountant = CostAccountant {
+            output_limits: limits(),
+            ..budgeted(claude_pricing(), crate::accounting::Budget::usd(0.01))
+        };
 
-        // The worst case is far over the cap, and without a ledger nothing
-        // is set aside, so the request goes as it always did.
+        // Its worst case is far over the cap. Every request would be refused
+        // if that counted.
         assert_eq!(
             accountant.reserve(&request("a"), 0),
             (BudgetDecision::Allowed, None)
         );
+        // Asked about again, it isn't in its own way.
+        assert_eq!(
+            accountant.reserve(&request("a"), 0).0,
+            BudgetDecision::Allowed
+        );
+        assert!(matches!(
+            accountant.reserve(&request("b"), 0).0,
+            BudgetDecision::OthersOnTheirWay(taken)
+                if (taken.on_their_way, taken.request) == (WORST_CASE, WORST_CASE)
+        ));
+    }
+
+    /// An accountant without a ledger, held to `budget`.
+    async fn without_a_ledger(
+        runtime: &mut ActorRuntime,
+        budget: crate::accounting::Budget,
+    ) -> ActorHandle {
+        let mut pricing = claude_pricing();
+        pricing.insert("other", ModelPricing::from_dollars_per_mtok(3.0, 15.0));
+        let budget = budget.to_config().expect("a valid budget");
+        spawn_with_ledger(
+            runtime,
+            pricing,
+            Some(budget),
+            None,
+            SpendCarried::default(),
+        )
+        .await
+    }
+
+    type Asked = tokio::task::JoinHandle<Result<BudgetDecision, AskError>>;
+
+    /// Asks in turn for `request`, which has to wait.
+    async fn waits(accountant: &ActorHandle, request: ReserveBudget) -> Asked {
+        let (asking, key) = (accountant.clone(), request.key.clone());
+        let asked = tokio::spawn(async move { asking.ask(ReserveInTurn(request)).await });
+        while !queued(accountant).await.contains(&key) {
+            assert!(
+                !asked.is_finished(),
+                "{key} did not wait: {:?}",
+                asked.await
+            );
+            tokio::task::yield_now().await;
+        }
+        asked
+    }
+
+    async fn is_over(accountant: &ActorHandle, key: &str) {
+        let key = key.to_owned();
+        accountant.send(RequestOver { key }).await;
+    }
+
+    async fn queued(accountant: &ActorHandle) -> Vec<String> {
+        accountant.ask(AskQueued).await.unwrap().0
+    }
+
+    #[tokio::test]
+    async fn requests_that_wait_go_in_turn_as_room_comes_free() {
+        let mut app = ActonApp::launch_async().await;
+        let budget = crate::accounting::Budget::usd(0.65).provider("other", 1.0);
+        let accountant = without_a_ledger(&mut app, budget).await;
+        let first = accountant.ask(ReserveInTurn(request("a"))).await;
+        assert_eq!(first, Ok(BudgetDecision::Allowed));
+
+        let large = waits(&accountant, request("b")).await;
+        // It would fit beside the first, and doesn't pass the large one.
+        let small = waits(&accountant, request_named("c")).await;
+        assert_eq!(queued(&accountant).await, ["b", "c"]);
+
+        is_over(&accountant, "a").await;
+        assert_eq!(large.await.unwrap(), Ok(BudgetDecision::Allowed));
+        assert_eq!(small.await.unwrap(), Ok(BudgetDecision::Allowed));
+        assert!(queued(&accountant).await.is_empty());
+        app.shutdown_all().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_request_under_another_cap_does_not_wait_behind() {
+        let mut app = ActonApp::launch_async().await;
+        let budget = crate::accounting::Budget::usd(10.0)
+            .provider("claude", 0.5)
+            .provider("other", 0.5);
+        let accountant = without_a_ledger(&mut app, budget).await;
+        let first = accountant.ask(request("a")).await;
+        assert_eq!(first, Ok(BudgetDecision::Allowed));
+        let waiting = waits(&accountant, request("b")).await;
+
+        let elsewhere = ReserveBudget {
+            provider: "other".to_owned(),
+            ..request("c")
+        };
+        let decision = accountant.ask(ReserveInTurn(elsewhere)).await;
+
+        assert_eq!(decision, Ok(BudgetDecision::Allowed));
+        assert!(!waiting.is_finished());
+        app.shutdown_all().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_request_that_waits_is_refused_once_the_cap_is_reached() {
+        let mut app = ActonApp::launch_async().await;
+        let accountant = without_a_ledger(&mut app, crate::accounting::Budget::usd(0.5)).await;
+        let used = report("claude", "sonnet", 200_000, 0);
+        let first = request(&used.correlation_id.to_string());
+        assert_eq!(accountant.ask(first).await, Ok(BudgetDecision::Allowed));
+        let waiting = waits(&accountant, request("b")).await;
+
+        accountant.send(used).await;
+
+        assert!(matches!(
+            waiting.await.unwrap(),
+            Ok(BudgetDecision::Denied { .. })
+        ));
+        app.shutdown_all().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_request_that_is_given_up_leaves_the_queue() {
+        let mut app = ActonApp::launch_async().await;
+        let accountant = without_a_ledger(&mut app, crate::accounting::Budget::usd(0.65)).await;
+        let first = accountant.ask(request("a")).await;
+        assert_eq!(first, Ok(BudgetDecision::Allowed));
+        let given_up = waits(&accountant, request("b")).await;
+        let behind = waits(&accountant, request_named("c")).await;
+
+        let key = "b".to_owned();
+        accountant.send(ReleaseBudget { key }).await;
+
+        assert_eq!(given_up.await.unwrap(), Err(AskError::NoReply));
+        // What it held back can go now.
+        assert_eq!(behind.await.unwrap(), Ok(BudgetDecision::Allowed));
+        app.shutdown_all().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_request_that_waits_hears_that_the_books_closed() {
+        let mut app = ActonApp::launch_async().await;
+        let accountant = without_a_ledger(&mut app, crate::accounting::Budget::usd(0.5)).await;
+        let first = accountant.ask(request("a")).await;
+        assert_eq!(first, Ok(BudgetDecision::Allowed));
+        let waiting = waits(&accountant, request("b")).await;
+
+        app.shutdown_all().await.unwrap();
+
+        assert_eq!(waiting.await.unwrap(), Err(AskError::NoReply));
     }
 
     #[tokio::test]
@@ -2941,11 +3374,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("spend.db");
         let mut app = ActonApp::launch_async().await;
-        let ledger = ledger_at(&mut app, &path, &claude_pricing(), false)
-            .await
-            .with_output_limits(limits());
+        let ledger = ledger_at(&mut app, &path, &claude_pricing(), false).await;
         let budget = crate::accounting::Budget::usd(1.0).to_config().unwrap();
-        let accountant = CostAccountant::spawn_with_ledger(
+        let accountant = spawn_with_ledger(
             &mut app,
             claude_pricing(),
             Some(budget),
@@ -2989,11 +3420,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("spend.db");
         let mut app = ActonApp::launch_async().await;
-        let ledger = ledger_at(&mut app, &path, &claude_pricing(), false)
-            .await
-            .with_output_limits(limits());
+        let ledger = ledger_at(&mut app, &path, &claude_pricing(), false).await;
         let budget = crate::accounting::Budget::usd(0.5).to_config().unwrap();
-        let accountant = CostAccountant::spawn_with_ledger(
+        let accountant = spawn_with_ledger(
             &mut app,
             claude_pricing(),
             Some(budget),
@@ -3038,11 +3467,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("spend.db");
         let mut app = ActonApp::launch_async().await;
-        let ledger = ledger_at(&mut app, &path, &claude_pricing(), true)
-            .await
-            .with_output_limits(limits());
+        let ledger = ledger_at(&mut app, &path, &claude_pricing(), true).await;
         let budget = crate::accounting::Budget::usd(1.0).to_config().unwrap();
-        let accountant = CostAccountant::spawn_with_ledger(
+        let accountant = spawn_with_ledger(
             &mut app,
             claude_pricing(),
             Some(budget),
@@ -3067,12 +3494,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("spend.db");
         let mut app = ActonApp::launch_async().await;
-        let ledger = ledger_at(&mut app, &path, &claude_pricing(), false)
-            .await
-            .with_output_limits(limits());
+        let ledger = ledger_at(&mut app, &path, &claude_pricing(), false).await;
         // Room for one request's $0.15 of output and not for two.
         let budget = crate::accounting::Budget::usd(0.2).to_config().unwrap();
-        let accountant = CostAccountant::spawn_with_ledger(
+        let accountant = spawn_with_ledger(
             &mut app,
             claude_pricing(),
             Some(budget),
@@ -3091,11 +3516,15 @@ mod tests {
             own_call_ids: false,
             context_window: None,
         };
+        let books = Books {
+            accountant: accountant.clone(),
+            relay: None,
+        };
 
-        let hold = crate::prompt::reserve_budget(&accountant, "claude", "sonnet", &request())
+        let hold = crate::prompt::reserve_budget(&books, "claude", "sonnet", &request(), false)
             .await
             .expect("the first request fits");
-        let refused = crate::prompt::reserve_budget(&accountant, "claude", "sonnet", &request())
+        let refused = crate::prompt::reserve_budget(&books, "claude", "sonnet", &request(), false)
             .await
             .err()
             .expect("a second does not fit beside it");
@@ -3104,9 +3533,9 @@ mod tests {
         // The caller is stopped before the request is handed to a provider.
         drop(hold);
 
-        let again = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        let mut again = tokio::time::timeout(std::time::Duration::from_secs(10), async {
             loop {
-                match crate::prompt::reserve_budget(&accountant, "claude", "sonnet", &request())
+                match crate::prompt::reserve_budget(&books, "claude", "sonnet", &request(), false)
                     .await
                 {
                     Ok(hold) => return hold,
@@ -3184,14 +3613,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("spend.db");
         let mut app = ActonApp::launch_async().await;
-        let ledger = ledger_at(&mut app, &path, &claude_pricing(), false)
-            .await
-            .with_output_limits(limits());
+        let ledger = ledger_at(&mut app, &path, &claude_pricing(), false).await;
         let journal = ledger.journal.clone();
         let budget = crate::accounting::Budget::usd(100_000.0)
             .to_config()
             .unwrap();
-        let accountant = CostAccountant::spawn_with_ledger(
+        let accountant = spawn_with_ledger(
             &mut app,
             claude_pricing(),
             Some(budget),
@@ -3229,14 +3656,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("spend.db");
         let mut app = ActonApp::launch_async().await;
-        let ledger = ledger_at(&mut app, &path, &claude_pricing(), false)
-            .await
-            .with_output_limits(limits());
+        let ledger = ledger_at(&mut app, &path, &claude_pricing(), false).await;
         let journal = ledger.journal.clone();
         let budget = crate::accounting::Budget::usd(100_000.0)
             .to_config()
             .unwrap();
-        let accountant = CostAccountant::spawn_with_ledger(
+        let accountant = spawn_with_ledger(
             &mut app,
             claude_pricing(),
             Some(budget),
