@@ -1,18 +1,23 @@
 //! Runtimes that work beside each other as one application.
 //!
 //! What a person set for all of their work is there once for all of the
-//! runtimes: the spend cap, the rate limits, the circuit breakers, the audit
-//! trail and the checkpoints.
+//! runtimes: the settings, the spend cap, the rate limits, the circuit
+//! breakers, the audit trail and the checkpoints.
 //!
 //! A provider answers a health check after everything it was told earlier.
 //! The books are asked for until they show a request.
 
 mod mock_llm;
 
+use acton_ai::approval::desk::{ApprovalRules, Approvals};
 use acton_ai::audit::{parse_entries, verify_chain};
 use acton_ai::checkpoint::CheckpointStatus;
+use acton_ai::config::{
+    ApprovalMode, Caller, ChangeSettings, ConfigChanged, SettingChange, SettingsOutcome,
+};
 use acton_ai::memory::{CheckpointList, ListCheckpoints};
 use acton_ai::prelude::*;
+use acton_ai::safe_defaults::{ApprovalInForce, SafeDefaults};
 use mock_llm::{contains_ref, provider_toml, tool_named, MockServer, Round};
 use serde_json::json;
 use std::path::Path;
@@ -301,6 +306,436 @@ async fn a_request_on_its_way_when_the_books_close_is_in_the_ledger() {
     let next = home_from(&toml, "beside-on-its-way-next").await;
     assert!(spent(&next).await >= 750_000);
     stop([next]).await;
+}
+
+// =============================================================================
+// The settings
+// =============================================================================
+
+/// Has a person set `key` through `ai`, for this run.
+async fn set(ai: &ActonAI, key: &[&str], value: impl Into<toml::Value>) -> SettingsOutcome {
+    let change = SettingChange::set(key.iter().copied(), value);
+    let change = ChangeSettings::for_this_run([change], Caller::Person);
+    ai.change_settings(change)
+        .await
+        .expect("the keeper answers")
+}
+
+/// The same for a change that is made.
+async fn changes(ai: &ActonAI, key: &[&str], value: impl Into<toml::Value>) {
+    let outcome = set(ai, key, value).await;
+    assert!(
+        matches!(outcome, SettingsOutcome::Changed { .. }),
+        "{key:?}: {outcome:?}"
+    );
+}
+
+/// The value of the setting `key` as `ai` lists it.
+async fn listed(ai: &ActonAI, key: &str) -> Option<toml::Value> {
+    let list = ai.list_settings().await.expect("the keeper answers");
+    list.get(key).and_then(|entry| entry.value.clone())
+}
+
+const ROUNDS: [&str; 2] = ["defaults", "max_tool_rounds"];
+const CAP: [&str; 2] = ["budget", "total_usd"];
+
+/// `home` has only `claude`. The other has `local` as well, with a price
+/// where `local` is priced.
+async fn one_with_a_provider_more(
+    server: &MockServer,
+    budget: &str,
+    local: &str,
+) -> (ActonAI, ActonAI) {
+    let first = format!(
+        "{}{}",
+        provider_toml("claude", server, "sonnet"),
+        priced("claude")
+    );
+    let home = home_from(&format!("{first}{budget}"), "beside-more-home").await;
+    let both = format!(
+        "default_provider = \"claude\"\n{first}{}{local}",
+        provider_toml("local", server, "small")
+    );
+    let one = beside(&home, &both, "beside-more-one").await;
+    (home, one)
+}
+
+/// The price of a provider that only the second runtime has is not in the
+/// first one's configuration, and stays when another price there changes.
+#[tokio::test]
+async fn a_changed_price_leaves_the_price_of_the_others_provider() {
+    let server = MockServer::start(vec![Round::text("spent").with_usage(1_000_000, 0)]).await;
+    let budget = "[budget]\ntotal_usd = 2.00\n";
+    let (home, one) = one_with_a_provider_more(&server, budget, &priced("local")).await;
+
+    let price = ["providers", "claude", "pricing", "input_per_mtok"];
+    changes(&home, &price, 4.0).await;
+
+    let sent = one.prompt("go").provider("local").collect().await;
+    sent.expect("under the cap");
+    books_show(&home, 1_000_000).await;
+    assert_eq!(spent(&home).await, 3_000_000);
+    let error = one.prompt("again").provider("local").collect().await;
+    assert!(error.expect_err("passed").is_budget_exceeded());
+    stop([one, home]).await;
+}
+
+/// A first cap in dollars that is set later would not see a provider that
+/// only the second runtime has, and that has no price.
+#[tokio::test]
+async fn a_later_cap_is_refused_over_the_others_provider_without_a_price() {
+    let server = MockServer::start(vec![]).await;
+    let (home, one) = one_with_a_provider_more(&server, "", "").await;
+
+    for ai in [&home, &one] {
+        let outcome = set(ai, &CAP, 2.0).await;
+        let SettingsOutcome::Refused { why } = outcome else {
+            panic!("the cap would not hold: {outcome:?}");
+        };
+        assert!(why.contains("local would have none"), "{why}");
+    }
+
+    // With a price it holds, and the price is a setting like any other.
+    let price = |field| ["providers", "local", "pricing", field];
+    let prices =
+        ["input_per_mtok", "output_per_mtok"].map(|field| SettingChange::set(price(field), 1.0));
+    let priced = ChangeSettings::for_this_run(prices, Caller::Person);
+    let outcome = home.change_settings(priced).await.expect("answered");
+    assert!(
+        matches!(outcome, SettingsOutcome::Changed { .. }),
+        "{outcome:?}"
+    );
+    assert!(one.is_priced("local"));
+    changes(&one, &CAP, 2.0).await;
+    stop([one, home]).await;
+}
+
+/// Whoever is asked for the change, it is in use in both when it is
+/// answered.
+#[tokio::test]
+async fn a_change_counts_in_all_of_them() {
+    let server = MockServer::start(vec![Round::text("spent").with_usage(1_000_000, 0)]).await;
+    let toml = format!(
+        "{}{}",
+        provider_toml("claude", &server, "sonnet"),
+        priced("claude")
+    );
+    let home = home_from(&toml, "beside-change-home").await;
+    let one = beside(&home, &toml, "beside-change-one").await;
+    let two = beside(&one, &toml, "beside-change-two").await;
+    assert!(one.caps_follow_configuration());
+
+    for (rounds, through) in [(3_u8, &home), (4, &one), (5, &two)] {
+        changes(through, &ROUNDS, i64::from(rounds)).await;
+        for ai in [&home, &one, &two] {
+            assert_eq!(ai.default_max_tool_rounds(), usize::from(rounds));
+            let listed = listed(ai, "defaults.max_tool_rounds").await;
+            assert_eq!(listed, Some(i64::from(rounds).into()));
+        }
+    }
+
+    let price = ["providers", "claude", "pricing", "input_per_mtok"];
+    changes(&one, &price, 4.0).await;
+    for ai in [&home, &one, &two] {
+        let prices = ai.pricing();
+        let price = prices.get("claude").expect("priced");
+        let expected = ModelPricing::from_dollars_per_mtok(4.0, 15.0);
+        assert_eq!(price, &expected);
+    }
+
+    changes(&two, &CAP, 2.0).await;
+    one.prompt("go").collect().await.expect("under the cap");
+    books_show(&home, 1_000_000).await;
+    for ai in [&home, &one, &two] {
+        let error = ai.prompt("again").collect().await;
+        assert!(error.expect_err("passed").is_budget_exceeded());
+    }
+    stop([two, one, home]).await;
+}
+
+/// Waits until everybody in `ai` has heard what was broadcast there.
+async fn flush_broadcasts(ai: &ActonAI) {
+    let broker = ai.runtime().broker();
+    broker
+        .ask(FlushBroadcasts)
+        .await
+        .expect("the broker answers");
+}
+
+/// Keeps the revisions of the changes it was told of.
+#[acton_actor]
+struct Listener {
+    heard: Vec<u64>,
+}
+
+#[acton_message]
+struct WhatWasHeard;
+
+#[acton_message]
+struct Heard(Vec<u64>);
+
+impl Request for WhatWasHeard {
+    type Response = Heard;
+}
+
+async fn listener_in(ai: &ActonAI) -> ActorHandle {
+    let mut runtime = ai.runtime().clone();
+    let mut listener = runtime.new_actor::<Listener>();
+    listener.mutate_on_sync::<ConfigChanged>(|actor, ctx| {
+        actor.model.heard.push(ctx.message().revision);
+    });
+    listener.mutate_on::<WhatWasHeard>(|actor, ctx| {
+        let heard = Heard(actor.model.heard.clone());
+        let reply = ctx.reply_envelope();
+        Reply::pending(async move { reply.send(heard).await })
+    });
+    listener.handle().subscribe::<ConfigChanged>().await;
+    listener.start().await
+}
+
+/// The changes that `listener` in `ai` has heard of by now.
+async fn heard(ai: &ActonAI, listener: &ActorHandle) -> Vec<u64> {
+    flush_broadcasts(ai).await;
+    let Heard(revisions) = listener.ask(WhatWasHeard).await.expect("it answers");
+    revisions
+}
+
+#[tokio::test]
+async fn every_one_of_them_is_told_of_a_change() {
+    let server = MockServer::start(vec![]).await;
+    let toml = provider_toml("claude", &server, "sonnet");
+    let home = home_from(&toml, "beside-told-home").await;
+    let one = beside(&home, &toml, "beside-told-one").await;
+    let two = beside(&home, &toml, "beside-told-two").await;
+    let in_home = listener_in(&home).await;
+    let in_one = listener_in(&one).await;
+    let in_two = listener_in(&two).await;
+
+    changes(&one, &ROUNDS, 3).await;
+    for (ai, listener) in [(&home, &in_home), (&one, &in_one), (&two, &in_two)] {
+        assert_eq!(heard(ai, listener).await, [1]);
+    }
+
+    // One that has stopped keeps no change waiting.
+    stop([one]).await;
+    changes(&home, &ROUNDS, 4).await;
+    for (ai, listener) in [(&home, &in_home), (&two, &in_two)] {
+        assert_eq!(heard(ai, listener).await, [1, 2]);
+    }
+
+    // Nor does one that nobody shut down.
+    drop((two, in_two));
+    changes(&home, &ROUNDS, 5).await;
+    assert_eq!(heard(&home, &in_home).await, [1, 2, 3]);
+    stop([home]).await;
+}
+
+/// The second runtime is launched from the configuration as it was read. A
+/// change made since then is in use when the launch is over.
+#[tokio::test]
+async fn a_change_from_before_the_launch_counts_too() {
+    let server = MockServer::start(vec![]).await;
+    let toml = format!(
+        "{}{}",
+        provider_toml("claude", &server, "sonnet"),
+        priced("claude")
+    );
+    let home = home_from(&toml, "beside-before-home").await;
+    changes(&home, &ROUNDS, 3).await;
+    let price = ["providers", "claude", "pricing", "input_per_mtok"];
+    changes(&home, &price, 4.0).await;
+
+    let one = beside(&home, &toml, "beside-before-one").await;
+
+    assert_eq!(one.default_max_tool_rounds(), 3);
+    let expected = ModelPricing::from_dollars_per_mtok(4.0, 15.0);
+    assert_eq!(one.pricing().get("claude"), Some(&expected));
+    // And the ones after it.
+    changes(&home, &price, 5.0).await;
+    let expected = ModelPricing::from_dollars_per_mtok(5.0, 15.0);
+    assert_eq!(one.pricing().get("claude"), Some(&expected));
+    stop([one, home]).await;
+}
+
+/// What code set on a runtime is no setting, and only that runtime has it.
+#[tokio::test]
+async fn what_code_set_stays() {
+    let server = MockServer::start(vec![]).await;
+    let toml = provider_toml("claude", &server, "sonnet");
+    let home = home_from(&toml, "beside-code-home").await;
+    let one = built_from(&toml, "beside-code-one")
+        .max_tool_rounds(7)
+        .beside(&home);
+    let one = one.launch().await.expect("it starts");
+
+    changes(&home, &ROUNDS, 3).await;
+
+    assert_eq!(home.default_max_tool_rounds(), 3);
+    assert_eq!(one.default_max_tool_rounds(), 7);
+    stop([one, home]).await;
+}
+
+/// The configuration with this approval mode, or with none.
+fn in_mode(server: &MockServer, mode: Option<&str>) -> String {
+    let mode = mode.map(|mode| format!("[cli]\napproval = \"{mode}\"\n"));
+    let provider = provider_toml("claude", server, "sonnet");
+    format!("{provider}{}", mode.unwrap_or_default())
+}
+
+/// A runtime with the configuration `toml` and an approval desk, beside
+/// `home`.
+async fn with_a_desk(
+    home: &ActonAI,
+    toml: &str,
+    approvals: Approvals,
+    app_name: &str,
+) -> (ActonAI, Approvals) {
+    acton_ai::tools::sandbox::process::runner::run_if_sandbox_child();
+    let folder = tempfile::tempdir().expect("a folder");
+    let config = acton_ai::config::from_str(toml).expect("it parses");
+    let defaults = SafeDefaults::new(folder.path()).ask_through(&approvals);
+    let launched = ActonAI::builder()
+        .app_name(app_name)
+        .with_safe_defaults(config, defaults)
+        .expect("the defaults apply")
+        .beside(home)
+        .launch()
+        .await;
+    (launched.expect("it starts"), approvals)
+}
+
+const MODE: [&str; 2] = ["cli", "approval"];
+
+/// Has a person set the mode through `ai`, with their word where it loosens
+/// something. Answers whether that was asked for.
+async fn sets_the_mode(ai: &ActonAI, mode: ApprovalMode) -> bool {
+    match set(ai, &MODE, mode.as_str()).await {
+        SettingsOutcome::Changed { .. } => false,
+        SettingsOutcome::Held { ticket, .. } => {
+            let made = ai.confirm_change(ticket, mode.as_str()).await;
+            let made = made.expect("the keeper answers");
+            assert!(matches!(made, SettingsOutcome::Changed { .. }), "{made:?}");
+            true
+        }
+        other => panic!("{mode}: {other:?}"),
+    }
+}
+
+/// The mode a person sets while the runtimes run is the one of each of them,
+/// also where code gave one at the start.
+#[tokio::test]
+async fn a_mode_that_a_person_sets_counts_for_all_of_them() {
+    let server = MockServer::start(vec![]).await;
+    let toml = in_mode(&server, Some("ask"));
+    // It has no tools, so nobody approves anything there.
+    let home = home_from(&toml, "beside-mode-home").await;
+    let named = Approvals::as_configured();
+    let (one, named) = with_a_desk(&home, &toml, named, "beside-mode-one").await;
+    let coded = Approvals::new(ApprovalRules::new(ApprovalMode::Ask));
+    let (two, coded) = with_a_desk(&home, &toml, coded, "beside-mode-two").await;
+
+    for (ai, mode) in [(&home, ApprovalMode::Deny), (&one, ApprovalMode::Auto)] {
+        sets_the_mode(ai, mode).await;
+        assert_eq!(named.mode().await, Some(mode));
+        assert_eq!(coded.mode().await, Some(mode));
+    }
+    stop([one, two, home]).await;
+}
+
+/// The first one runs everything unasked. A folder where that was not wanted
+/// keeps its own mode.
+#[tokio::test]
+async fn a_stricter_mode_is_kept_at_the_launch() {
+    let server = MockServer::start(vec![]).await;
+    let home = home_from(&in_mode(&server, Some("auto")), "beside-strict-home").await;
+
+    for (mode, expected) in [
+        (Some("ask"), ApprovalMode::Ask),
+        (Some("deny"), ApprovalMode::Deny),
+        // Nobody named one, and then a person is asked.
+        (None, ApprovalMode::Ask),
+    ] {
+        let toml = in_mode(&server, mode);
+        let approvals = Approvals::as_configured();
+        let (ai, approvals) = with_a_desk(&home, &toml, approvals, "beside-strict-one").await;
+        assert_eq!(approvals.mode().await, Some(expected));
+        // Nor does a change to something else touch it.
+        changes(&home, &ROUNDS, 3).await;
+        assert_eq!(approvals.mode().await, Some(expected));
+        stop([ai]).await;
+    }
+    stop([home]).await;
+}
+
+/// A person can loosen the mode of a stricter runtime, also to the one the
+/// others have. When what they set for this run ends, it has its own again.
+#[tokio::test]
+async fn a_stricter_mode_gives_way_to_a_person_and_comes_back() {
+    let server = MockServer::start(vec![]).await;
+    let home = home_from(&in_mode(&server, Some("auto")), "beside-back-home").await;
+    let ask = in_mode(&server, Some("ask"));
+    let approvals = Approvals::as_configured();
+    let (one, approvals) = with_a_desk(&home, &ask, approvals, "beside-back-one").await;
+
+    assert!(sets_the_mode(&one, ApprovalMode::Auto).await, "it loosens");
+    assert_eq!(approvals.mode().await, Some(ApprovalMode::Auto));
+    let ended = home.end_for_this_run(MODE, Caller::Person).await;
+    let ended = ended.expect("the keeper answers");
+    assert!(
+        matches!(ended, SettingsOutcome::Changed { .. }),
+        "{ended:?}"
+    );
+    assert_eq!(approvals.mode().await, Some(ApprovalMode::Ask));
+    stop([one, home]).await;
+}
+
+/// Nobody named a mode for the first one. The one that a runtime brings is
+/// that runtime's alone.
+#[tokio::test]
+async fn a_mode_that_one_brings_reaches_no_other() {
+    let server = MockServer::start(vec![]).await;
+    let home = home_from(&in_mode(&server, None), "beside-brings-home").await;
+    let start = |mode, app_name| {
+        let toml = in_mode(&server, mode);
+        let home = &home;
+        async move { with_a_desk(home, &toml, Approvals::as_configured(), app_name).await }
+    };
+
+    let (one, auto) = start(Some("auto"), "beside-brings-one").await;
+    let (two, ask) = start(Some("ask"), "beside-brings-two").await;
+    let (three, unnamed) = start(None, "beside-brings-three").await;
+
+    assert_eq!(auto.mode().await, Some(ApprovalMode::Auto));
+    assert_eq!(ask.mode().await, Some(ApprovalMode::Ask));
+    assert_eq!(unnamed.mode().await, Some(ApprovalMode::Ask));
+    let settings = home.settings().await.expect("the keeper answers");
+    assert_eq!(settings.get("cli.approval"), None);
+    stop([one, two, three, home]).await;
+}
+
+/// A folder's own configuration, and code, cannot have more run than the
+/// person allows everywhere.
+#[tokio::test]
+async fn a_looser_mode_gives_way_at_the_launch() {
+    let server = MockServer::start(vec![]).await;
+    let auto = in_mode(&server, Some("auto"));
+    let home = home_from(&in_mode(&server, Some("ask")), "beside-loose-home").await;
+    let named = Approvals::as_configured();
+    let (one, named) = with_a_desk(&home, &auto, named, "beside-loose-one").await;
+    let coded = Approvals::new(ApprovalRules::new(ApprovalMode::Auto));
+    let (two, coded) = with_a_desk(&home, &auto, coded, "beside-loose-two").await;
+    assert_eq!(named.mode().await, Some(ApprovalMode::Ask));
+    assert_eq!(coded.mode().await, Some(ApprovalMode::Ask));
+
+    // One that was set since then counts as well. It refuses the tools on
+    // the folder's list too, and the runtime says so.
+    changes(&home, &MODE, "deny").await;
+    let listed = format!("{auto}[tool_policy]\nallow = [\"bash\"]\n");
+    let named = Approvals::as_configured();
+    let (late, named) = with_a_desk(&home, &listed, named, "beside-loose-late").await;
+    assert_eq!(named.mode().await, Some(ApprovalMode::Deny));
+    assert_eq!(late.approval_in_force(), ApprovalInForce::ChangesRefused);
+    stop([one, two, late, home]).await;
 }
 
 // =============================================================================

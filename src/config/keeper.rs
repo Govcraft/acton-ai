@@ -119,6 +119,7 @@
 //! inside an address, an MCP server's environment and telemetry headers are
 //! treated the same way. A key therefore cannot leave in a message.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::path::PathBuf;
@@ -450,6 +451,9 @@ pub(crate) struct Kept {
     pub(crate) limits_live: crate::config::list::LimitsLive,
     /// Whether changes are refused where nobody named an approval mode.
     pub(crate) refuses_by_default: bool,
+    /// The mode the runtime's approval desk starts under. `None` where it
+    /// has no desk.
+    pub(crate) desk_mode: Option<ApprovalMode>,
     /// How often the file is looked at for edits made from outside.
     /// `None` leaves them for the next start.
     pub(crate) look_every: Option<Duration>,
@@ -470,6 +474,7 @@ impl Kept {
             on_sign_in: BTreeSet::new(),
             limits_live: crate::config::list::LimitsLive::default(),
             refuses_by_default: false,
+            desk_mode: None,
             look_every: None,
         }
     }
@@ -478,6 +483,39 @@ impl Kept {
     /// named. Where that was not the configuration, it was the program.
     pub(crate) fn approval_is(&mut self, mode: ApprovalMode) {
         self.shown.cli.get_or_insert_with(Default::default).approval = Some(mode);
+    }
+}
+
+/// The approval modes of the runtimes that joined, as far as a person needs
+/// to know of them who sets one for all.
+#[derive(Debug, Default)]
+struct ModesBeside {
+    /// The strictest that one of them was launched with. One that has stopped
+    /// is still counted: then a person is asked once more than needed.
+    strictest: Option<ApprovalMode>,
+    /// Whether a person set one for all of them since, for this run.
+    overruled: bool,
+}
+
+impl ModesBeside {
+    /// A runtime that starts under `mode` joins.
+    fn joined_by(&mut self, mode: ApprovalMode) {
+        let stricter = |known: &ApprovalMode| known.strictness() >= mode.strictness();
+        self.strictest = self.strictest.filter(stricter).or(Some(mode));
+        self.overruled = false;
+    }
+
+    /// A person sets the mode of all of them.
+    fn set(&mut self, keep: KeepSetting) {
+        match keep {
+            KeepSetting::ThisRun => self.overruled = true,
+            KeepSetting::Saved => *self = Self::default(),
+        }
+    }
+
+    /// The strictest that is in force in one of them.
+    fn in_force(&self) -> Option<ApprovalMode> {
+        self.strictest.filter(|_| !self.overruled)
     }
 }
 
@@ -526,6 +564,10 @@ pub(crate) struct ConfigKeeper {
     limits_live: crate::config::list::LimitsLive,
     /// Whether changes are refused where nobody named an approval mode.
     refuses_by_default: bool,
+    /// What the runtimes that joined have as their approval mode.
+    beside_modes: ModesBeside,
+    /// The brokers of the other runtimes that have these settings.
+    beside: Vec<BrokerRef>,
     /// What the keeper remembers of its file while it follows it.
     following: Option<Following>,
     /// The change that the actors that own a setting are taking.
@@ -904,6 +946,15 @@ impl ConfigKeeper {
             Reply::pending(async move { asker.send(ModelSettingsAre { name, own }).await })
         });
         keeper.mutate_on_sync::<ModelTaken>(|actor, ctx| actor.model.take_model(ctx.message()));
+        keeper.mutate_on::<Join>(|actor, ctx| {
+            let Join { broker, kept } = ctx.message().clone();
+            let asker = ctx.reply_envelope();
+            join(actor, broker, &kept, asker)
+        });
+        keeper.mutate_on_sync::<Leave>(|actor, ctx| {
+            let gone = &ctx.message().broker;
+            actor.model.beside.retain(|broker| broker != gone);
+        });
         keeper.mutate_on::<ChangeSettings>(|actor, ctx| {
             actor.model.waiting.push_back(Waiting {
                 change: ctx.message().clone(),
@@ -1024,7 +1075,7 @@ impl ConfigKeeper {
             else {
                 return Reply::ready();
             };
-            let told = tell(actor.broker().clone(), taking);
+            let told = tell(Listeners::of(actor), taking);
             // Whatever waited behind this change is next.
             let next = take_next(actor);
             Reply::pending(async move {
@@ -1054,15 +1105,17 @@ impl ConfigKeeper {
             let Some(news) = actor.model.weigh(&ctx.message().0) else {
                 return Reply::ready();
             };
-            let broker = actor.broker().clone();
+            let listeners = Listeners::of(actor);
             match news {
                 Ok(FromFile {
                     announced: Some(announced),
                     read,
                     tell,
                 }) => hand_over(actor, announced, |_| Then::Tell { read, tell }),
-                Ok(FromFile { read, tell, .. }) => Reply::pending(tell_of_file(broker, read, tell)),
-                Err(invalid) => Reply::pending(async move { broker.broadcast(invalid).await }),
+                Ok(FromFile { read, tell, .. }) => Reply::pending(async move {
+                    tell_of_file(&listeners, read, tell).await;
+                }),
+                Err(invalid) => Reply::pending(async move { listeners.hear(invalid).await }),
             }
         });
         let every = keeper.model.following.as_ref().map(|one| one.every);
@@ -1287,6 +1340,94 @@ impl ConfigKeeper {
         if let Some(text) = with(&self.launched, table) {
             self.launched = text;
         }
+    }
+
+    /// Takes in what the runtime that `kept` comes from has and this keeper
+    /// does not know: its providers, so that their settings are listed and
+    /// can be changed. For everything else, what this keeper holds stands. An
+    /// error says why the two cannot go together, and then nothing changed.
+    ///
+    /// Its approval mode is not taken in, also where this keeper has none. It
+    /// was meant for one runtime, and would reach the others from here.
+    fn take_in(&mut self, kept: &Kept) -> Result<(), String> {
+        let table = |text: &str| text.parse::<toml::Table>().unwrap_or_default();
+        let theirs = table(&toml::to_string(&kept.shown).unwrap_or_default());
+        let new = providers_lacking(&table(&self.text), &theirs);
+        let edits: Vec<Edit> = new
+            .iter()
+            .map(|(key, value)| Edit::set(key.clone(), value.clone()))
+            .collect();
+        let with = |text: &str| {
+            config_file::edited(text, &edits)
+                .map_err(|why| format!("The two configurations do not go together: {why}."))
+        };
+        let (text, launched) = (with(&self.text)?, with(&self.launched)?);
+        let writing = (self.writing.as_ref())
+            .map(|writing| with(&writing.after))
+            .transpose()?;
+
+        let mut providers = self.providers.clone();
+        for (name, priced) in &kept.providers {
+            providers.entry(name.clone()).or_insert(*priced);
+        }
+        let on_sign_in: BTreeSet<String> =
+            self.on_sign_in.union(&kept.on_sign_in).cloned().collect();
+        if self.caps_live {
+            // A cap in dollars may have been set since the books were asked
+            // to count them.
+            let read = |text: &str| {
+                let config = crate::config::from_str(text).unwrap_or_default();
+                let services = config.services();
+                (config.expanded(), services)
+            };
+            let (held, services) = read(&self.text);
+            let was = uncounted(&held, &services, &self.providers, &self.on_sign_in);
+            let (both, services) = read(&text);
+            let mut now = uncounted(&both, &services, &providers, &on_sign_in);
+            now.retain(|name| !was.contains(name));
+            if !now.is_empty() {
+                return Err(without_a_price(&now, &services));
+            }
+        }
+
+        self.providers = providers;
+        self.on_sign_in = on_sign_in;
+        self.entries = entries(&text);
+        self.text = text;
+        self.launched = launched;
+        if let (Some(writing), Some(after)) = (&mut self.writing, writing) {
+            writing.after = after;
+        }
+        self.capped_by_program
+            .extend(kept.capped_by_program.iter().cloned());
+        self.caps_live |= kept.caps_live;
+        if let Some(mode) = kept.desk_mode {
+            self.beside_modes.joined_by(mode);
+        }
+        self.limits_live = self.limits_live.or(kept.limits_live);
+        if !new.is_empty() {
+            self.revision += 1;
+        }
+        // What the file does not say like this is the program's, as it is
+        // at the start. What it does say waits for no start any more.
+        let file = self.following.as_ref().map(|one| table(&one.known));
+        for (key, value) in &new {
+            let mut leaves = Vec::new();
+            leaves_of(key, value, &mut leaves);
+            let held = table(&self.text);
+            leaves.retain(|leaf| {
+                let filed = file.as_ref().and_then(|file| list::lookup(file, leaf));
+                match (filed, list::lookup(&held, leaf)) {
+                    (Some(filed), Some(held)) => !list::same(filed, held),
+                    _ => true,
+                }
+            });
+            self.by_program.extend(leaves);
+            if let Some(following) = &mut self.following {
+                following.next_start.retain(|one| !one.starts_with(key));
+            }
+        }
+        Ok(())
     }
 
     /// The configuration this runtime runs on: what it started with, and
@@ -1627,18 +1768,28 @@ impl ConfigKeeper {
         self.entries = entries(&after);
         self.text = after;
         self.revision += 1;
-        let (not_taken, all_taken) = mpsc::channel(1);
-        let held = ConfigHeld {
-            revision: self.revision,
-            before: Arc::new(was),
-            after: Arc::new(now),
-            not_taken: NotTaken { _open: not_taken },
-        };
         let touched: Vec<Vec<String>> = change
             .changes
             .iter()
             .flat_map(|one| touched(one, &before))
             .collect();
+        let mut why = HeldFor::Other;
+        if touched.iter().any(|key| *key == APPROVAL) {
+            if change.by == Caller::Person && mode_in(&now).is_some() {
+                self.beside_modes.set(change.keep);
+                why = HeldFor::ModeSet { keep: change.keep };
+            } else {
+                self.beside_modes.overruled = false;
+            }
+        }
+        let (not_taken, all_taken) = mpsc::channel(1);
+        let held = ConfigHeld {
+            revision: self.revision,
+            before: Arc::new(was),
+            after: Arc::new(now),
+            why,
+            not_taken: NotTaken { _open: not_taken },
+        };
         // A value saved is the file's from now on. One kept to this run
         // is the run's own until it is saved or the run ends.
         for key in &touched {
@@ -1763,7 +1914,12 @@ impl ConfigKeeper {
     /// Counts a change for this run as ended.
     fn end(&mut self, ending: Ending) -> Announced {
         let Ending { change, after, .. } = ending;
-        let announced = self.apply(&change, after);
+        let mut announced = self.apply(&change, after);
+        // To go back is not to set a mode for all of the runtimes.
+        if change.changes.iter().any(|one| one.key == APPROVAL) {
+            announced.held.why = HeldFor::ModeEnded;
+            self.beside_modes.overruled = false;
+        }
         let ended = |key: &Vec<String>| {
             let mut settings = change.changes.iter();
             settings.any(|one| key.starts_with(&one.key))
@@ -1782,7 +1938,27 @@ impl ConfigKeeper {
         let held: toml::Table = self.text.parse().unwrap_or_default();
         let touches = change.changes.iter().flat_map(|one| touched(one, &held));
         let keys: Vec<Vec<String>> = touches.collect();
-        loosening::of(&self.text, after, &keys, &self.capped_by_program)
+        let before = self.with_the_strictest_mode(after, &keys);
+        loosening::of(&before, after, &keys, &self.capped_by_program)
+    }
+
+    /// The text that a person's change of `keys` to `after` is judged
+    /// against. A mode they set is the one of every runtime from then on, so
+    /// it is judged against the strictest of them.
+    fn with_the_strictest_mode(&self, after: &str, keys: &[Vec<String>]) -> Cow<'_, str> {
+        let read = |text: &str| mode_in(&crate::config::from_str(text).unwrap_or_default());
+        let stricter = self.beside_modes.in_force().filter(|beside| {
+            let shared = read(&self.text).unwrap_or(ApprovalMode::Auto);
+            beside.strictness() > shared.strictness()
+        });
+        match stricter {
+            Some(mode) if keys.iter().any(|key| *key == APPROVAL) && read(after).is_some() => {
+                let named = Edit::set(APPROVAL, mode.as_str());
+                config_file::edited(&self.text, &[named])
+                    .map_or(Cow::Borrowed(self.text.as_str()), Cow::Owned)
+            }
+            _ => Cow::Borrowed(&self.text),
+        }
     }
 
     /// Lets go of what waited from an edit to the file and is in force by
@@ -1870,64 +2046,79 @@ fn budget_holds(
         }
         return Err(format!("The budget would not be one: {error}."));
     }
-    let signed_in = |config: &ActonAIConfig, name: &str| {
-        on_sign_in.contains(name)
-            || config
-                .providers
-                .get(name)
-                .is_some_and(|provider| provider.uses_chatgpt_plan())
-    };
-    let unseen = |config: &ActonAIConfig, services: &BTreeMap<String, String>| -> Vec<String> {
-        let Some(budget) = config.budget.as_ref() else {
-            return Vec::new();
-        };
-        let in_dollars = budget.total_usd.is_some() || !budget.providers.is_empty();
-        if !in_dollars || budget.allow_unpriced == Some(true) {
-            return Vec::new();
-        }
-        let mut names: Vec<String> = config
-            .providers
-            .keys()
-            .chain(running.keys())
-            .filter(|name| {
-                let priced = running.get(*name) == Some(&true)
-                    || config
-                        .providers
-                        .get(*name)
-                        .is_some_and(|provider| provider.pricing.is_some());
-                !priced
-                    && !budget.provider_tokens.contains_key(name.as_str())
-                    && !services
-                        .get(*name)
-                        .is_some_and(|entry| budget.provider_tokens.contains_key(entry))
-                    && !(budget.chatgpt_tokens.is_some() && signed_in(config, name))
-            })
-            .cloned()
-            .collect();
-        names.sort_unstable();
-        names.dedup();
-        names
-    };
-    let was = unseen(&before, &services_before);
-    let new: Vec<String> = unseen(&after, &services)
+    let was = uncounted(&before, &services_before, running, on_sign_in);
+    let new: Vec<String> = uncounted(&after, &services, running, on_sign_in)
         .into_iter()
         .filter(|name| !was.contains(name))
         .collect();
     if new.is_empty() {
         return Ok(());
     }
+    Err(without_a_price(&new, &services))
+}
+
+/// The providers whose use the caps of `config` in dollars would not see: it
+/// has no price for them and no cap in tokens. `running` holds those that the
+/// program has, and whether it gave each a price.
+fn uncounted(
+    config: &ActonAIConfig,
+    services: &BTreeMap<String, String>,
+    running: &BTreeMap<String, bool>,
+    on_sign_in: &BTreeSet<String>,
+) -> Vec<String> {
+    let Some(budget) = config.budget.as_ref() else {
+        return Vec::new();
+    };
+    let in_dollars = budget.total_usd.is_some() || !budget.providers.is_empty();
+    if !in_dollars || budget.allow_unpriced == Some(true) {
+        return Vec::new();
+    }
+    let signed_in = |name: &str| {
+        on_sign_in.contains(name)
+            || config
+                .providers
+                .get(name)
+                .is_some_and(|provider| provider.uses_chatgpt_plan())
+    };
+    let mut names: Vec<String> = config
+        .providers
+        .keys()
+        .chain(running.keys())
+        .filter(|name| {
+            let priced = running.get(*name) == Some(&true)
+                || config
+                    .providers
+                    .get(*name)
+                    .is_some_and(|provider| provider.pricing.is_some());
+            !priced
+                && !budget.provider_tokens.contains_key(name.as_str())
+                && !services
+                    .get(*name)
+                    .is_some_and(|entry| budget.provider_tokens.contains_key(entry))
+                && !(budget.chatgpt_tokens.is_some() && signed_in(name))
+        })
+        .cloned()
+        .collect();
+    names.sort_unstable();
+    names.dedup();
+    names
+}
+
+/// Why a cap in dollars does not go with the providers `new`, which have no
+/// price.
+fn without_a_price(new: &[String], services: &BTreeMap<String, String>) -> String {
     let them = if new.len() == 1 { "it" } else { "them" };
-    Err(format!(
+    format!(
         "A cap in dollars is counted with prices, and {} would have none and no cap in \
          tokens, so what is used there would not be counted. Give {them} prices under \
          {}, cap {them} in tokens under [budget.provider_tokens], or with \
          chatgpt_tokens for a ChatGPT plan, or set allow_unpriced under [budget].",
         new.join(" and "),
-        match new.as_slice() {
+        match new {
             [one] => price_table(services.get(one).unwrap_or(one), one),
             _ => "[providers.NAME.pricing]".to_string(),
         },
-    ))
+    )
 }
 
 /// Why the last cap stays in a `[budget]` section that holds something else.
@@ -1973,7 +2164,82 @@ pub(crate) struct ConfigHeld {
     pub(crate) revision: u64,
     pub(crate) before: Arc<ActonAIConfig>,
     pub(crate) after: Arc<ActonAIConfig>,
+    pub(crate) why: HeldFor,
     pub(crate) not_taken: NotTaken,
+}
+
+/// The key of the approval mode.
+const APPROVAL: [&str; 2] = ["cli", "approval"];
+
+/// The approval mode `config` names.
+pub(crate) fn mode_in(config: &ActonAIConfig) -> Option<ApprovalMode> {
+    config.cli.as_ref().and_then(|cli| cli.approval)
+}
+
+/// Why a [`ConfigHeld`] is sent. An actor whose own value may be stricter
+/// than the shared one needs to know whether a person decided on the change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HeldFor {
+    /// A person set the approval mode, maybe to the one it was.
+    ModeSet { keep: KeepSetting },
+    /// The runtime that hears it goes by these settings from now on.
+    Join,
+    /// The approval mode that was set for this run ended, maybe for the
+    /// same one.
+    ModeEnded,
+    /// Anything else, which may be a mode that the program set or that an
+    /// edit to the file brought.
+    Other,
+}
+
+/// Has a runtime that works beside the keeper's own go by its settings from
+/// now on: it hears of every change, and its providers are listed with the
+/// others.
+///
+/// Answered once the runtime runs on the settings in force. Until then it
+/// ran on the ones it was launched with, so ask before anything is sent.
+#[acton_message]
+pub(crate) struct Join {
+    /// The runtime's broker, whose subscribers own its settings.
+    pub(crate) broker: BrokerRef,
+    /// What it was launched with.
+    pub(crate) kept: Arc<Kept>,
+}
+
+/// Answers a [`Join`].
+#[acton_message]
+pub(crate) struct Joined {
+    /// Why the runtime can't. Nothing changed then.
+    pub(crate) refused: Option<String>,
+}
+
+impl Request for Join {
+    type Response = Joined;
+}
+
+/// The runtime with this broker is shutting down and hears of no change any
+/// more.
+#[acton_message]
+pub(crate) struct Leave {
+    pub(crate) broker: BrokerRef,
+}
+
+/// The brokers of all runtimes that have the keeper's settings.
+struct Listeners(Vec<BrokerRef>);
+
+impl Listeners {
+    fn of(actor: &ManagedActor<Started, ConfigKeeper>) -> Self {
+        let own = std::iter::once(actor.broker());
+        Self(own.chain(&actor.model.beside).cloned().collect())
+    }
+
+    /// Broadcasts `news` in each of them. One that was dropped without a
+    /// shutdown has nobody left to hear it.
+    async fn hear(&self, news: impl ActonMessage + Clone + 'static) {
+        for broker in &self.0 {
+            crate::tell::while_running(broker, BrokerRequest::new(news.clone())).await;
+        }
+    }
 }
 
 /// Asks the keeper for the configuration in force, for a record of what a
@@ -2517,7 +2783,7 @@ fn hand_over(
 ) -> Doing {
     let Announced {
         held,
-        mut all_taken,
+        all_taken,
         changed,
         settled,
     } = announced;
@@ -2529,29 +2795,96 @@ fn hand_over(
     });
     let keeper = actor.handle().clone();
     actor.handle().tracker().spawn(async move {
-        // Nothing is ever sent: it ends when the last one lets go.
-        if tokio::time::timeout(TAKE_LIMIT, all_taken.recv())
-            .await
-            .is_err()
-        {
-            tracing::warn!(
-                revision,
-                "a part of the runtime has not taken a changed setting in time"
-            );
-        }
+        until_taken(all_taken, revision).await;
         keeper.send(Taken { revision }).await;
     });
-    let broker = actor.broker().clone();
+    let listeners = Listeners::of(actor);
+    Box::pin(async move { listeners.hear(held).await })
+}
+
+/// Waits until every actor that owns a setting has let go of its
+/// [`NotTaken`], for as long as they have.
+async fn until_taken(mut all_taken: mpsc::Receiver<()>, revision: u64) {
+    // Nothing is ever sent: it ends when the last one lets go.
+    if tokio::time::timeout(TAKE_LIMIT, all_taken.recv())
+        .await
+        .is_err()
+    {
+        tracing::warn!(
+            revision,
+            "a part of the runtime has not taken a changed setting in time"
+        );
+    }
+}
+
+/// Has the runtime that `broker` belongs to go by the keeper's settings.
+///
+/// What was changed since its configuration was read reaches it as one
+/// change, before any later one, and it is answered once that is in use.
+fn join(
+    actor: &mut ManagedActor<Started, ConfigKeeper>,
+    broker: BrokerRef,
+    kept: &Kept,
+    asker: OutboundEnvelope,
+) -> Doing {
+    if let Err(why) = actor.model.take_in(kept) {
+        let refused = Some(why);
+        return Box::pin(async move { asker.send(Joined { refused }).await });
+    }
+    let before = kept.shown.clone().expanded();
+    let after = actor.model.in_force().expanded();
+    let revision = actor.model.revision;
+    let (not_taken, all_taken) = mpsc::channel(1);
+    let held = ConfigHeld {
+        revision,
+        before: Arc::new(before),
+        after: Arc::new(after),
+        why: HeldFor::Join,
+        not_taken: NotTaken { _open: not_taken },
+    };
+    actor.model.beside.push(broker.clone());
+    actor.handle().tracker().spawn(async move {
+        until_taken(all_taken, revision).await;
+        asker.send(Joined { refused: None }).await;
+    });
     Box::pin(async move { broker.broadcast(held).await })
 }
 
+/// The providers that `theirs` has and `held` does not, each with the key it
+/// goes under: a whole entry, or a further model of one that both have.
+fn providers_lacking(held: &toml::Table, theirs: &toml::Table) -> Vec<(Vec<String>, toml::Value)> {
+    fn at<'a>(table: &'a toml::Table, name: &str) -> Option<&'a toml::Table> {
+        table.get(name)?.as_table()
+    }
+    let mut lacking = Vec::new();
+    for (entry, table) in at(theirs, "providers").into_iter().flatten() {
+        let key = ["providers", entry].map(String::from).to_vec();
+        let Some(known) = at(held, "providers").and_then(|held| held.get(entry)) else {
+            lacking.push((key, table.clone()));
+            continue;
+        };
+        let models = |entry: &toml::Value| {
+            let models = entry.as_table().and_then(|entry| at(entry, "models"));
+            models.cloned().unwrap_or_default()
+        };
+        let known = models(known);
+        for (model, own) in models(table) {
+            if !known.contains_key(&model) {
+                let under = ["models".to_string(), model];
+                lacking.push((key.iter().cloned().chain(under).collect(), own));
+            }
+        }
+    }
+    lacking
+}
+
 /// Announces a change that is in use, and answers whoever asked for it.
-fn tell(broker: BrokerRef, taking: Taking) -> Doing {
+fn tell(listeners: Listeners, taking: Taking) -> Doing {
     let Taking { changed, then, .. } = taking;
     Box::pin(async move {
         // Announced before it is answered: whoever asked can then flush
         // the broker and know every listener has heard of the change.
-        broker.broadcast(changed).await;
+        listeners.hear(changed).await;
         match then {
             Then::Answer {
                 settled,
@@ -2559,21 +2892,21 @@ fn tell(broker: BrokerRef, taking: Taking) -> Doing {
                 outcome,
             } => {
                 if let Some(settled) = settled {
-                    broker.broadcast(settled).await;
+                    listeners.hear(settled).await;
                 }
                 asker.send(outcome).await;
             }
-            Then::Tell { read, tell } => tell_of_file(broker, read, tell).await,
+            Then::Tell { read, tell } => tell_of_file(&listeners, read, tell).await,
         }
     })
 }
 
 /// Tells what an edited file says, and the program as well where `tell`.
-async fn tell_of_file(broker: BrokerRef, read: FileRead, tell: bool) {
+async fn tell_of_file(listeners: &Listeners, read: FileRead, tell: bool) {
     let told = read.told.clone();
-    broker.broadcast(read).await;
+    listeners.hear(read).await;
     if tell {
-        broker.broadcast(told).await;
+        listeners.hear(told).await;
     }
 }
 
@@ -5405,6 +5738,147 @@ PATH = "/usr/bin"
                 .iter()
                 .any(|(key, _)| key == "providers.local.extra_body.metadata.user"),
             "{announced}"
+        );
+        runtime.shutdown_all().await.expect("a clean shutdown");
+    }
+
+    /// What a runtime launched from `text` has to say when it joins.
+    fn of_another(text: &str) -> Kept {
+        let config = crate::config::from_str(text).expect("a configuration");
+        Kept {
+            providers: (config.clone().expanded().providers.into_keys())
+                .map(|name| (name, false))
+                .collect(),
+            ..Kept::of(&config, None)
+        }
+    }
+
+    async fn joined(keeper: &ActorHandle, runtime: &ActorRuntime, kept: Kept) -> Joined {
+        let (broker, kept) = (runtime.broker(), Arc::new(kept));
+        keeper.ask(Join { broker, kept }).await.expect("answered")
+    }
+
+    /// The mode a person sets counts in every runtime, so their word is asked
+    /// for where it loosens the one that a runtime was launched with.
+    #[tokio::test]
+    async fn a_mode_is_judged_against_the_strictest_of_the_runtimes() {
+        let (_host, mut runtime) = ActorHost::launch().await.expect("a host");
+        let auto = "[cli]\napproval = \"auto\"\n";
+        let config = crate::config::from_str(auto).expect("a configuration");
+        let keeper = ConfigKeeper::spawn(&mut runtime, Kept::of(&config, None)).await;
+        for mode in [ApprovalMode::Deny, ApprovalMode::Ask] {
+            let kept = Kept {
+                desk_mode: Some(mode),
+                ..of_another(auto)
+            };
+            let (_beside, other) = ActorHost::launch().await.expect("a host");
+            assert_eq!(joined(&keeper, &other, kept).await.refused, None);
+        }
+        let set = |mode: ApprovalMode| {
+            let change = SettingChange::set(APPROVAL, mode.as_str());
+            ChangeSettings::for_this_run([change], Caller::Person)
+        };
+        let says = |outcome: SettingsOutcome| match outcome {
+            SettingsOutcome::Held { means, ticket, .. } => (means.join(" "), ticket),
+            other => panic!("it is not held: {other:?}"),
+        };
+
+        for mode in [ApprovalMode::Auto, ApprovalMode::Ask] {
+            let held = keeper.ask(set(mode)).await.expect("answered");
+            let (means, _) = says(held);
+            assert!(means.contains("from deny to"), "{means}");
+        }
+        let held = keeper.ask(set(ApprovalMode::Ask)).await.expect("answered");
+        let word = "ask".to_string();
+        let ticket = says(held).1;
+        let made = keeper.ask(ConfirmChange { ticket, word }).await;
+        assert!(matches!(made, Ok(SettingsOutcome::Changed { .. })));
+
+        // Now all of them ask, and it is that which a change loosens.
+        let held = keeper.ask(set(ApprovalMode::Auto)).await.expect("answered");
+        let (means, _) = says(held);
+        assert!(means.contains("from ask to auto"), "{means}");
+        // The change ends, and each has its own again.
+        let end = EndForThisRun::new(APPROVAL, Caller::Person);
+        let ended = keeper.ask(end).await.expect("answered");
+        assert!(
+            !matches!(ended, SettingsOutcome::Refused { .. }),
+            "{ended:?}"
+        );
+        let (_, ticket) = says(ended);
+        let word = "auto".to_string();
+        let ended = keeper.ask(ConfirmChange { ticket, word }).await;
+        assert!(matches!(ended, Ok(SettingsOutcome::Changed { .. })));
+        let held = keeper.ask(set(ApprovalMode::Auto)).await.expect("answered");
+        let (means, _) = says(held);
+        assert!(means.contains("from deny to auto"), "{means}");
+        runtime.shutdown_all().await.expect("a clean shutdown");
+    }
+
+    /// A provider that only the other runtime has is a setting from then
+    /// on. Where the file says the same it is the file's, although that came
+    /// too late for this runtime.
+    #[tokio::test]
+    async fn the_providers_of_a_runtime_that_joins_are_listed() {
+        let (_host, mut runtime) = ActorHost::launch().await.expect("a host");
+        let (_beside, other) = ActorHost::launch().await.expect("a host");
+        let folder = tempfile::tempdir().expect("a folder");
+        let (keeper, file, mut hears) = following(&mut runtime, folder.path(), FOLLOWED).await;
+        let more = "\n[providers.late]\ntype = \"openai-compatible\"\nmodel = \"m\"\n\
+                    base_url = \"http://127.0.0.1:1/v1\"\npricing = { input_per_mtok = 1.0, \
+                    output_per_mtok = 1.0 }\n";
+        put(&file, &format!("{FOLLOWED}{more}"));
+        let told = reloaded(&mut hears).await;
+        assert!(!told.next_start.is_empty(), "{told:?}");
+
+        let model = "\n[providers.local.models.big]\nmax_tokens = 9\n\
+                     pricing = { input_per_mtok = 1.0, output_per_mtok = 1.0 }\n";
+        let kept = of_another(&format!(
+            "{}{more}{model}",
+            FOLLOWED.replace("temperature = 0.7", "temperature = 0.1")
+        ));
+        let answer = joined(&keeper, &other, kept).await;
+
+        assert_eq!(answer.refused, None);
+        let list = listed(&keeper).await;
+        assert_eq!(list.revision, told.revision + 1);
+        let late = entry(&list, "providers.late.model");
+        assert_eq!(late.source, SettingSource::File);
+        assert_eq!(late.next, None);
+        let big = entry(&list, "providers.local.models.big.max_tokens");
+        assert_eq!(big.source, SettingSource::Host);
+        // What both have is as it was.
+        let warm = entry(&list, "providers.local.temperature");
+        assert_eq!(warm.value, Some(0.7.into()));
+        runtime.shutdown_all().await.expect("a clean shutdown");
+    }
+
+    /// The books were asked to count the provider before there was a cap in
+    /// dollars, and the cap was set before the runtime joined.
+    #[tokio::test]
+    async fn a_runtime_with_a_provider_the_cap_would_not_see_cannot_join() {
+        let (_host, mut runtime) = ActorHost::launch().await.expect("a host");
+        let (_beside, other) = ActorHost::launch().await.expect("a host");
+        let folder = tempfile::tempdir().expect("a folder");
+        let (keeper, _, _hears) = following(&mut runtime, folder.path(), FOLLOWED).await;
+        let rogue = "\n[providers.rogue]\ntype = \"openai-compatible\"\nmodel = \"m\"\n\
+                     base_url = \"http://127.0.0.1:1/v1\"\n";
+
+        let kept = of_another(&format!("{FOLLOWED}{rogue}"));
+        let why = joined(&keeper, &other, kept).await.refused;
+
+        let why = why.expect("what it spends would not count");
+        assert!(why.contains("rogue would have none"), "{why}");
+        let settings = keeper.ask(ReadSettings).await.expect("answered");
+        assert_eq!(settings.get("providers.rogue.model"), None);
+        assert_eq!(settings.revision, 0);
+
+        // And this one goes on as before.
+        let rounds = SettingChange::set(["defaults", "max_tool_rounds"], 3);
+        let outcome = save(&keeper, [rounds]).await;
+        assert!(
+            matches!(outcome, SettingsOutcome::Changed { revision: 1, .. }),
+            "{outcome:?}"
         );
         runtime.shutdown_all().await.expect("a clean shutdown");
     }

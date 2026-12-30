@@ -44,6 +44,29 @@ pub(crate) fn with_config(own: &PricingTable, config: &ActonAIConfig) -> Pricing
     prices
 }
 
+/// The prices in force once the configuration says `after`, where they are
+/// `now` until then.
+///
+/// A provider that `after` does not name keeps the price it has: it goes on
+/// running, and what it spends goes on being counted.
+pub(crate) fn following(
+    own: &PricingTable,
+    now: &PricingTable,
+    after: &ActonAIConfig,
+) -> PricingTable {
+    let mut prices = now.clone();
+    let configured = with_config(own, after);
+    for name in after.providers.keys() {
+        match configured.get(name) {
+            Some(price) => prices.insert(name.clone(), *price),
+            None => {
+                prices.remove(name);
+            }
+        }
+    }
+    prices
+}
+
 /// The providers whose price is another one under `after`, by name.
 pub(crate) fn moved(
     own: &PricingTable,
@@ -51,15 +74,13 @@ pub(crate) fn moved(
     after: &ActonAIConfig,
 ) -> Vec<String> {
     let (was, is) = (with_config(own, before), with_config(own, after));
-    let mut names: Vec<String> = before
+    let mut names: Vec<String> = after
         .providers
         .keys()
-        .chain(after.providers.keys())
         .filter(|name| was.get(name) != is.get(name))
         .cloned()
         .collect();
     names.sort_unstable();
-    names.dedup();
     names
 }
 
@@ -102,6 +123,25 @@ mod tests {
         );
         assert_eq!(now.get("two"), Some(&given));
         assert!(with_config(&own, &config("")).get("one").is_none());
+
+        // One that the configuration does not name keeps the price it has.
+        let mut counted = start.clone();
+        counted.insert("elsewhere", given);
+        let now = following(&own, &counted, &priced(4.0));
+        assert_eq!(now.get("elsewhere"), Some(&given));
+        assert_eq!(now.get("two"), Some(&given));
+        assert_eq!(
+            now.get("one"),
+            Some(&ModelPricing::from_dollars_per_mtok(4.0, 0.0))
+        );
+        let now = following(&own, &counted, &config(""));
+        assert!(now.get("one").is_none());
+        let named_nowhere = ActonAIConfig::default();
+        assert!(moved(&own, &priced(3.0), &named_nowhere).is_empty());
+        assert_eq!(
+            following(&own, &counted, &named_nowhere).get("one"),
+            counted.get("one")
+        );
 
         // Over the configuration's own price, the program's still stands.
         start.insert("one", given);

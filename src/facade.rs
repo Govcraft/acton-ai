@@ -268,6 +268,11 @@ pub(crate) struct ActonAIInner {
     /// Whether the caps came from the configuration and so follow it
     /// while the runtime runs.
     pub(crate) caps_follow_config: bool,
+    /// The prices that were set in code, when the others follow the
+    /// configuration.
+    pub(crate) own_prices: Option<PricingTable>,
+    /// Whether the settings are kept by the runtime this one works beside.
+    pub(crate) settings_are_shared: bool,
     /// Tools contributed by configured MCP servers, and the supervised actors
     /// owning their connections.
     ///
@@ -637,7 +642,9 @@ impl ActonAI {
     /// Asked of the runtime's configuration keeper, so it describes the
     /// configuration in use and not a file that happens to be nearby. Every
     /// credential is listed as `[redacted]`. See
-    /// [`config::Settings`](crate::config::Settings).
+    /// [`config::Settings`](crate::config::Settings). What
+    /// [`list_settings`](Self::list_settings) says of the approval mode goes
+    /// for this one too.
     ///
     /// # Errors
     ///
@@ -666,6 +673,13 @@ impl ActonAI {
     /// A key the file sets that has no entry here is in
     /// [`settings`](Self::settings): the two together are the whole
     /// configuration.
+    ///
+    /// For runtimes launched [`beside`](ActonAIBuilder::beside) each other it
+    /// is one list. It cannot tell the approval mode of each: the one in it is
+    /// the one they share, and a runtime may rule by another that it was
+    /// launched with. Show the one of
+    /// [`Approvals::mode`](crate::approval::desk::Approvals::mode) where it
+    /// matters which.
     ///
     /// # Errors
     ///
@@ -1174,7 +1188,10 @@ impl ActonAI {
     /// spent since the runtime started is counted, whenever the cap was
     /// set, so a cap below it refuses the next request. False for caps set
     /// on the builder with [`budget`](ActonAIBuilder::budget), for a count
-    /// shared with another runtime, and with usage tracking off.
+    /// shared with [`spend_on`](ActonAIBuilder::spend_on), and with usage
+    /// tracking off. A runtime launched
+    /// [`beside`](ActonAIBuilder::beside) another says what that one says,
+    /// where it uses its books.
     ///
     /// The prices in the configuration follow it in the same runtimes. A
     /// new price counts for everything used since the start.
@@ -1930,7 +1947,10 @@ impl ActonAI {
     /// the builder and the configuration.
     ///
     /// An application shows this so a person knows whether they will be
-    /// asked. For the sandbox, see [`sandbox_config`](Self::sandbox_config).
+    /// asked. It does not change with the approval mode while the runtime
+    /// runs: [`Approvals::mode`](crate::approval::desk::Approvals::mode) of
+    /// [`approvals`](Self::approvals) is the mode of now. For the sandbox, see
+    /// [`sandbox_config`](Self::sandbox_config).
     #[must_use]
     pub fn approval_in_force(&self) -> crate::safe_defaults::ApprovalInForce {
         self.inner.approval_in_force
@@ -2640,6 +2660,16 @@ impl ActonAI {
     pub async fn shutdown(self) -> Result<(), ActonAIError> {
         self.inner.is_shutdown.store(true, Ordering::SeqCst);
 
+        // The settings go on without this runtime.
+        if self.inner.settings_are_shared {
+            let broker = self.inner.runtime.broker();
+            crate::tell::while_running(
+                &self.inner.config_keeper,
+                crate::config::keeper::Leave { broker },
+            )
+            .await;
+        }
+
         // The socket goes first, before the actors it fronts. A listener that
         // outlived its actor would accept a connection and then fail to route
         // it, which reads to an operator as a broken process rather than a
@@ -3009,6 +3039,10 @@ struct SharedSpend {
     /// Whether that runtime asks before every request, so that this one
     /// does too.
     asks_before_requests: bool,
+    /// The prices that were set in code, when this runtime goes by the
+    /// settings of the other, and the caps and the other prices follow them
+    /// there.
+    own_prices: Option<PricingTable>,
 }
 
 impl SharedSpend {
@@ -3018,6 +3052,7 @@ impl SharedSpend {
             accountant: other.inner.accountant.clone()?,
             budget: other.inner.budget.clone(),
             asks_before_requests: other.inner.asks_before_requests,
+            own_prices: None,
         })
     }
 }
@@ -5311,10 +5346,14 @@ impl ActonAIBuilder {
         };
         // The caps follow the configuration while the runtime runs, a
         // first one too: the accountant replaces them when the keeper
-        // holds another `[budget]`. Caps the program set on the builder,
-        // or shares with another runtime, are not the configuration's.
-        let caps_follow_config =
-            shared_spend.is_none() && self.budget.is_none() && self.usage_tracking.unwrap_or(true);
+        // holds another `[budget]`. Caps the program set on the builder
+        // are not the configuration's. Those of another runtime are where
+        // this one goes by its settings.
+        let shared_prices = (shared_spend.as_ref()).and_then(|shared| shared.own_prices.clone());
+        let caps_follow_config = match &shared_spend {
+            Some(_) => shared_prices.is_some(),
+            None => self.budget.is_none() && self.usage_tracking.unwrap_or(true),
+        };
         self.config_kept.caps_live = caps_follow_config;
         // A price in the configuration that goes down makes the same use
         // count for less against a cap of the program's too, if not in
@@ -5331,11 +5370,13 @@ impl ActonAIBuilder {
         }
         // The prices follow it where the caps do, except the ones the
         // program gave.
-        let own_prices = crate::accounting::prices::of_program(
-            &self.pricing,
-            &self.config_kept.shown.clone().expanded(),
-            self.providers.keys(),
-        );
+        let own_prices = shared_prices.unwrap_or_else(|| {
+            crate::accounting::prices::of_program(
+                &self.pricing,
+                &self.config_kept.shown.clone().expanded(),
+                self.providers.keys(),
+            )
+        });
         // A cap in dollars that is set later is refused over a provider
         // that neither the program nor the configuration has a price for.
         self.config_kept.providers = self
@@ -5425,7 +5466,8 @@ impl ActonAIBuilder {
         // enforcing anything in the meantime. `resolve_audit` also creates the
         // trail's directory, so an unwritable path fails the launch rather
         // than silently dropping every entry.
-        let (tool_policy, approval_in_force, approvals) = self.resolve_tool_policy()?;
+        let (tool_policy, approval_in_force, approvals) =
+            self.resolve_tool_policy(taken.refuses)?;
         // The desk's mode is a setting like any other: the configuration's
         // keeper holds the one in force, so that a change is judged and
         // announced against it.
@@ -5435,6 +5477,9 @@ impl ActonAIBuilder {
         if let Some(mode) = approval_mode {
             self.config_kept.approval_is(mode);
         }
+        self.config_kept.desk_mode = approvals
+            .as_ref()
+            .map(|approvals| approvals.starts_under(approval_mode));
         self.config_kept.refuses_by_default = approvals
             .as_ref()
             .is_some_and(crate::approval::desk::Approvals::refuses_by_default);
@@ -6226,11 +6271,14 @@ impl ActonAIBuilder {
         }
         // Before everything the configuration shapes, so that whatever
         // comes to depend on a setting finds its keeper running.
-        let config_keeper = crate::config::keeper::ConfigKeeper::spawn(
-            &mut runtime,
-            std::mem::take(&mut self.config_kept),
-        )
-        .await;
+        let kept = std::mem::take(&mut self.config_kept);
+        let (config_keeper, joins_with) = match taken.settings {
+            Some(keeper) => (keeper, Some(kept)),
+            None => {
+                let keeper = crate::config::keeper::ConfigKeeper::spawn(&mut runtime, kept);
+                (keeper.await, None)
+            }
+        };
         // Open before anything can call a tool, and listening before
         // anything can change a setting.
         if let Some(approvals) = &approvals {
@@ -6349,7 +6397,7 @@ impl ActonAIBuilder {
                     pricing,
                 },
                 follows: limits_follow,
-                own_prices,
+                own_prices: own_prices.clone(),
                 seeds: window_seeds,
                 asked: windows_asked,
                 providers: providers.clone(),
@@ -6435,6 +6483,8 @@ impl ActonAIBuilder {
                 budget,
                 asks_before_requests,
                 caps_follow_config,
+                own_prices,
+                settings_are_shared: joins_with.is_some(),
                 mcp,
                 custom_tools: self.custom_tools,
                 telemetry,
@@ -6455,6 +6505,17 @@ impl ActonAIBuilder {
                 is_shutdown: AtomicBool::new(false),
             }),
         };
+
+        // Every actor that owns a setting runs, and nothing was sent yet.
+        if let Some(kept) = joins_with {
+            let broker = ai.inner.runtime.broker();
+            if let Err(error) = beside::go_by(ai.config_keeper(), broker, kept).await {
+                if let Err(stop) = ai.shutdown().await {
+                    tracing::warn!(error = %stop, "a runtime that failed to launch did not stop cleanly");
+                }
+                return Err(error);
+            }
+        }
 
         // Under `ResumeAuto`, the interrupted turns pick themselves back up
         // in the background — launch itself stays fast and infallible on
@@ -6626,8 +6687,12 @@ impl ActonAIBuilder {
     /// rules and a builder that sets a hook are describing two halves of one
     /// policy rather than competing for the same slot. A hook with no rules
     /// at all is still a policy — every call goes to the callback.
+    ///
+    /// `refuses` says that the settings of the runtime this one is launched
+    /// beside name the approval mode `deny`. No other mode is stricter.
     fn resolve_tool_policy(
         &mut self,
+        refuses: bool,
     ) -> Result<
         (
             Option<crate::policy::ToolPolicy>,
@@ -6663,14 +6728,9 @@ impl ActonAIBuilder {
                 (None, ApprovalInForce::Allowlist)
             }
             (None, Some(Approval::Ask(_) | Approval::Refuse)) if has_allowlist => {
-                if self
-                    .config_kept
-                    .shown
-                    .cli
-                    .as_ref()
-                    .and_then(|cli| cli.approval)
-                    == Some(crate::config::ApprovalMode::Deny)
-                {
+                let named = self.config_kept.shown.cli.as_ref();
+                let named = named.and_then(|cli| cli.approval);
+                if refuses || named == Some(crate::config::ApprovalMode::Deny) {
                     (
                         Some(Arc::new(crate::safe_defaults::refused_by_mode)
                             as Arc<dyn crate::policy::ApprovalHookFn>),
@@ -6682,8 +6742,8 @@ impl ActonAIBuilder {
             }
             (None, Some(Approval::Ask(hook))) => (Some(hook), ApprovalInForce::Asked),
             (None, Some(Approval::Desk(approvals))) => {
-                let refuses = approvals.named_under(&self.config_kept.shown)
-                    == Some(crate::config::ApprovalMode::Deny);
+                let named = approvals.named_under(&self.config_kept.shown);
+                let refuses = refuses || named == Some(crate::config::ApprovalMode::Deny);
                 desk = Some(approvals.clone());
                 let hook = move |invocation| {
                     let approvals = approvals.clone();
