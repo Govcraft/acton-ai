@@ -78,7 +78,11 @@ impl Place {
 
     /// Opens the chat `main`, as an application does.
     async fn open(&self) -> Session {
-        let opened = OpenChat::named("main")
+        self.open_named("main").await
+    }
+
+    async fn open_named(&self, name: &str) -> Session {
+        let opened = OpenChat::named(name)
             .or_create()
             .ask(&self.store)
             .await
@@ -191,6 +195,45 @@ async fn a_chat_is_answered_saved_and_opened_again() {
     let again = place.open().await;
     assert_eq!(read(&again.view().rows), said);
     assert_eq!(again.view().retry(), Some(Retry::AskAgain));
+}
+
+#[tokio::test]
+async fn a_chat_says_which_others_work_while_it_is_open() {
+    let place = Place::new(vec![Round::tool_call("call_1", "look", json!({}))]).await;
+    let (main, other) = (place.open().await, place.open_named("other").await);
+    assert!(main.view().others_at_work.is_empty());
+
+    let at_work = |who: &[&Session]| {
+        let ids: Vec<_> = who.iter().map(|chat| chat.conversation().clone()).collect();
+        move |view: &View| *view.others_at_work == *ids
+    };
+    say(&other, "one").await;
+    timeout(PATIENCE, place.looks.notified())
+        .await
+        .expect("the tool is called");
+    once(&main, at_work(&[&other])).await;
+    // Nobody hears of their own work.
+    assert!(other.view().others_at_work.is_empty());
+
+    // One that is opened later knows it from the start on.
+    let late = place.open_named("late").await;
+    once(&late, at_work(&[&other])).await;
+    // A command counts as work too.
+    say(&main, "!sleep 60").await;
+    once(&late, at_work(&[&other, &main])).await;
+    once(&other, at_work(&[&main])).await;
+
+    // A session that starts again finds the others as they are, and its own
+    // turn is over.
+    chat(&other).await.stop().await.expect("it stops");
+    once(&main, at_work(&[])).await;
+    once(&late, at_work(&[&main])).await;
+    once(&other, at_work(&[&main])).await;
+
+    // One that closes in the middle of its work is gone from the list.
+    close(&main).await;
+    once(&late, at_work(&[])).await;
+    once(&other, at_work(&[])).await;
 }
 
 #[tokio::test]

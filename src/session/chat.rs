@@ -16,6 +16,7 @@
 
 use super::asked;
 use super::back::{self, Going};
+use super::beside::{self, Beside};
 use super::broke_off::Unfinished;
 use super::choices::{self, Choices};
 use super::companions::{About, Companions, FilesAsked, Prepared};
@@ -676,7 +677,7 @@ impl Carried {
 #[acton_actor]
 pub struct ChatSession {
     setup: Option<Arc<Setup>>,
-    number: usize,
+    pub(super) number: usize,
     pub(super) rules: Rules,
     pub(super) carried: Carried,
     /// Whether this run of the actor has [taken the chat up](take_up).
@@ -702,6 +703,7 @@ pub struct ChatSession {
     pub(super) asking_person: asked::Asking,
     /// Waits for the last one to go who holds the chat open.
     pub(super) held_open: Option<BackgroundTurn>,
+    pub(super) beside: Beside,
     closing: Vec<OutboundEnvelope>,
     overdue: Option<ScheduledSend>,
     writing: Writing,
@@ -800,6 +802,7 @@ pub(super) fn configure(
     room::handlers(chat);
     back::handlers(chat);
     when_done::handlers(chat);
+    beside::handlers(chat);
 
     chat.after_start(|actor| {
         let me = actor.handle().clone();
@@ -1317,6 +1320,7 @@ impl ChatSession {
             guard: self.asking_person.guard,
             room: self.carried.gauge.room(),
             stand_in: self.stand_in(),
+            others_at_work: Arc::clone(&self.beside.others),
             ..self.rules.view()
         }
     }
@@ -1382,6 +1386,7 @@ fn take_up(actor: &mut Chat) -> Doing {
     asked::staff(actor, &mut doing);
     asked::show_facts(actor, &mut doing);
     when_done::watch(actor);
+    beside::watch(actor);
     doing.0.extend(apply(actor, |_| Event::Started).0 .0);
     doing
 }
@@ -1416,6 +1421,8 @@ pub(super) fn apply(
 
 fn carry_out(actor: &mut Chat, effects: Vec<Effect>, doing: &mut Doing) -> Answer {
     let mut answer = Answer::default();
+    // Whatever begins or ends comes by here.
+    beside::tell(actor, doing);
     let setup = actor.model.setup();
     for effect in effects {
         match effect {

@@ -862,6 +862,7 @@ impl Rules {
             last_turn: None,
             stand_in: None,
             unsaved: self.unsaved.clone(),
+            others_at_work: Arc::default(),
             room: None,
             settings: ChatSettings::default(),
             guard: Guard::default(),
@@ -1224,6 +1225,12 @@ impl Rules {
     }
 
     /// Whether something has to end before the next thing starts.
+    /// Whether a turn or a command runs, or a tool of one still lets go.
+    pub(super) fn works(&self) -> bool {
+        let runs = matches!(self.running, Some(Running::Turn(_) | Running::Command(_)));
+        runs || !self.settling.is_empty()
+    }
+
     fn is_busy(&self) -> bool {
         self.running.is_some() || self.saving.is_some() || self.going_back != GoingBack::No
     }
