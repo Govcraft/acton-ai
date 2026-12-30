@@ -464,6 +464,23 @@ The most tokens that the results of tool calls may take in the conversation's hi
 
 When a turn ends with the results over the cap, the oldest are replaced by a line saying the output was dropped, until half of the cap is left. The calls stay, and so does what the newest turn read.
 
+#### `wait_for_room()`
+
+```rust
+pub const fn wait_for_room(self) -> Self
+```
+
+Lets the requests of this conversation wait when others that are still on their way could, together with them, cross a spending cap. Without it such a request is refused and its turn fails with `OthersOnTheirWay`, though the cap is not reached. Turn it on where several conversations work at once, or one with several agents.
+
+```rust
+let conv = runtime.conversation()
+    .wait_for_room()
+    .build()
+    .await;
+```
+
+The agents its turns delegate to wait as well. A request is still refused once the cap is reached, and with a ledger file nothing waits.
+
 ### Building and running
 
 #### `build()`
