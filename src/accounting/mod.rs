@@ -49,9 +49,10 @@
 //! Two limits are worth stating plainly:
 //!
 //! - **A cap is a circuit breaker, not an exact meter.** The check is
-//!   pre-flight, so a request already in flight when the ceiling is crossed
-//!   still completes. Worst-case overshoot is one request per concurrent
-//!   prompt loop.
+//!   pre-flight, so a request that is alone on its way when the ceiling is
+//!   crossed still completes. One beside others is refused when together
+//!   they could cross it, so the worst-case overshoot is one request. With a
+//!   [`Budget::ledger`] that one is refused as well.
 //! - **Only the prompt loop is guarded.** Low-level callers that send an
 //!   [`LLMRequest`](crate::messages::LLMRequest) straight to a provider actor
 //!   bypass the check entirely. They can ask the accountant themselves with

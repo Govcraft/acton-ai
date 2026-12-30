@@ -292,7 +292,7 @@ async fn a_request_is_refused_beside_one_that_could_use_up_the_cap() {
         assert!(refused.is_budget_exceeded());
         let said = refused.to_string();
         assert!(said.contains("other requests on their way"), "{said}");
-        assert!(said.contains("$0.00 is spent"), "{said}");
+        assert!(said.contains("$0.0000 is spent"), "{said}");
     }
     assert_eq!(server.request_count(), 1);
 
@@ -343,8 +343,8 @@ async fn a_request_that_waits_goes_when_the_cap_is_raised() {
     let waiting = tokio::spawn(async move { asks.prompt("go").wait_for_room().collect().await });
 
     let raised = set(&home, &CAP, 2.00).await;
-    if let SettingsOutcome::Held { ticket, .. } = raised {
-        home.confirm_settings(ticket).await.expect("it is made");
+    if let SettingsOutcome::Held { ticket, word, .. } = raised {
+        home.confirm_change(ticket, word).await.expect("it is made");
     }
 
     let answer = waiting.await.expect("no panic");

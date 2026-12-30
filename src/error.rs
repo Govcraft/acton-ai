@@ -1653,6 +1653,47 @@ mod tests {
         assert!(error.advice().in_code.is_some());
     }
 
+    /// The cap isn't reached, so waiting comes before raising it.
+    #[test]
+    fn a_request_without_room_beside_others_says_what_they_could_use() {
+        let taken = |cap| {
+            ActonAIError::new(ActonAIErrorKind::OthersOnTheirWay(RoomTaken {
+                cap,
+                limit: 1_000_000,
+                spent: 250_000,
+                on_their_way: 500_000,
+                request: 400_000,
+            }))
+        };
+        let dollars = taken(CapOn::Dollars(BudgetScope::Total));
+        assert_eq!(
+            dollars.problem(),
+            "other requests on their way could use up what is left under the cap for total: \
+             $0.2500 is spent, they could cost up to $0.5000 and this request up to $0.4000, \
+             against a $1.0000 cap; the request was refused before it was sent"
+        );
+        let said = dollars.to_string();
+        assert!(said.contains("Send it again when the others"), "{said}");
+        assert!(said.contains("`budget.total_usd`"), "{said}");
+
+        let tokens = taken(CapOn::Tokens("local".to_string()));
+        assert_eq!(
+            tokens.problem(),
+            "other requests on their way could use up what is left under the cap for provider \
+             `local`: 250000 tokens are used, they could use up to 500000 and this request up to \
+             400000, against a cap of 1000000; the request was refused before it was sent"
+        );
+        let shared = taken(CapOn::SharedTokens("chatgpt".to_string()));
+        for (error, key) in [
+            (tokens, "`budget.provider_tokens.local`"),
+            (shared, "`budget.chatgpt_tokens`"),
+        ] {
+            let said = error.to_string();
+            assert!(said.contains(key), "{said}");
+            assert!(error.is_budget_exceeded());
+        }
+    }
+
     /// Advice for code is there to be asked for and never in the text,
     /// which is what a command or a window shows.
     #[test]

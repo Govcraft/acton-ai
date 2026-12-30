@@ -603,7 +603,7 @@ impl From<crate::record::writer::RecordError> for CliError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::accounting::BudgetScope;
+    use crate::accounting::{BudgetScope, CapOn, RoomTaken};
     use crate::error::ActonAIErrorKind;
 
     #[test]
@@ -636,6 +636,18 @@ mod tests {
                     committed_microusd: 9,
                     request_microusd: 2,
                 })
+                .into(),
+                FailureClass::LimitReached,
+                6,
+            ),
+            (
+                ActonAIError::new(ActonAIErrorKind::OthersOnTheirWay(RoomTaken {
+                    cap: CapOn::Dollars(BudgetScope::Total),
+                    limit: 10,
+                    spent: 0,
+                    on_their_way: 9,
+                    request: 2,
+                }))
                 .into(),
                 FailureClass::LimitReached,
                 6,

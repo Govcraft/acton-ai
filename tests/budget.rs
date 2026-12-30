@@ -853,19 +853,28 @@ async fn without_a_ledger(server: &MockServer, max_tokens: u64, name: &str) -> A
 
 #[tokio::test]
 async fn without_a_ledger_two_at_once_do_not_cross_the_cap() {
-    let spends = || Round::text("spent").with_usage(200_000, 0);
-    let server = MockServer::start(vec![spends(), spends()]).await;
+    // It says one word and is then silent for longer than the test runs.
+    let slow = Round::text_by_word("one two").paced(std::time::Duration::from_secs(600));
+    let server = MockServer::start(vec![slow, Round::text("here")]).await;
     let ai = without_a_ledger(&server, 50_000, "budget-at-once").await;
+    let works = ai.clone();
+    let first = tokio::spawn(async move { works.prompt("go").collect().await });
+    while server.request_count() == 0 {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
 
-    let asked = tokio::join!(ai.prompt("go").collect(), ai.prompt("go").collect());
-
-    let refused: Vec<_> = [asked.0, asked.1]
-        .into_iter()
-        .filter_map(Result::err)
-        .collect();
-    assert_eq!(refused.len(), 1, "{refused:?}");
-    assert!(refused[0].is_budget_exceeded(), "{}", refused[0]);
+    let refused = ai.prompt("go").collect().await.expect_err("no room");
+    assert!(
+        matches!(refused.kind, ActonAIErrorKind::OthersOnTheirWay(_)),
+        "{refused}"
+    );
+    assert!(refused.is_budget_exceeded());
     assert_eq!(server.request_count(), 1);
+
+    // One that is cancelled gives its share back.
+    first.abort();
+    let answer = ai.prompt("go").wait_for_room().collect().await;
+    assert_eq!(answer.expect("there is room again").text, "here");
     ai.shutdown().await.expect("clean shutdown");
 }
 

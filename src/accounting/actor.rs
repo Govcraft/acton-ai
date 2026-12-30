@@ -17,6 +17,21 @@
 //! - Token tallies are priced **at snapshot time**, so re-pricing is a
 //!   config change rather than a data migration.
 //!
+//! # Requests on their way
+//!
+//! What a request costs is known when it has ended. Until then the most it
+//! can cost is noted under its key, and a request beside it is refused when
+//! all of them together could cross a cap. One that is alone is not refused
+//! for its size.
+//!
+//! - [`ReserveBudget`] is answered at once. A `ReserveInTurn` waits in the
+//!   model, with its reply envelope, until there is room, first come first
+//!   served. It is asked about again whenever a request ends or a cap
+//!   changes.
+//! - A request is over when its provider says so with [`RoundSettled`], which
+//!   comes after its [`UsageReport`], when whoever sent it leaves, or when it
+//!   was never sent ([`ReleaseBudget`]).
+//!
 //! # With a ledger
 //!
 //! A budget that names a ledger file changes where spend comes from. The
@@ -1073,8 +1088,8 @@ impl CostAccountant {
     /// aside.
     ///
     /// Without a ledger, see [`Self::reserve_beside_others`]. With one, the
-    /// request is refused unless what is spent, what is set aside for requests in
-    /// flight, and this request's worst case all fit under every cap that
+    /// request is refused unless what is spent, what is set aside for requests
+    /// in flight, and this request's worst case all fit under every cap that
     /// applies. That is what keeps a cap from being crossed.
     ///
     /// Returns the hold to store when one was placed. The caller answers
@@ -2837,10 +2852,7 @@ mod tests {
     }
 
     async fn reserving(runtime: &mut ActorRuntime, path: &Path, cap: f64) -> CostAccountant {
-        let mut accountant = with_ledger(runtime, path, claude_pricing(), cap).await;
-        let ledger = accountant.ledger.take().unwrap();
-        accountant.ledger = Some(ledger);
-        accountant
+        with_ledger(runtime, path, claude_pricing(), cap).await
     }
 
     #[tokio::test]
