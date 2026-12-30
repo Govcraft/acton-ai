@@ -146,6 +146,11 @@ impl Bytes {
         }
     }
 
+    /// Whether the last that came is the Esc key, unless more follows.
+    const fn may_end_in_esc(&self) -> bool {
+        matches!(self.at, At::Escape | At::Packet { ending: true })
+    }
+
     /// Nothing has followed for `silent`. An escape character that stands
     /// alone is the key.
     pub(super) fn quiet(&mut self, silent: Duration) -> Option<Piece> {
@@ -442,6 +447,14 @@ impl Late {
         self.owed > 0
     }
 
+    #[cfg(test)]
+    pub(super) const fn owed_one() -> Self {
+        Self {
+            owed: 1,
+            begun: Vec::new(),
+        }
+    }
+
     /// Takes a late answer out of what the library for the keys read, and
     /// returns as much of it as came.
     pub(super) fn take_out(&mut self, events: &mut Vec<(Event, Instant)>) -> Option<Vec<u8>> {
@@ -668,11 +681,9 @@ pub(super) fn listen(
             }
             return;
         }
-        let within = if fresh.is_some() {
-            Duration::ZERO
-        } else {
-            QUIET
-        };
+        // An Esc from before must not be told of as a key from after.
+        let is_read = fresh.is_some() && !bytes.may_end_in_esc();
+        let within = if is_read { Duration::ZERO } else { QUIET };
         match read(within) {
             Ok(Some(more)) => {
                 last = Instant::now();
@@ -680,7 +691,7 @@ pub(super) fn listen(
             }
             // All that was typed before is read now, but for a key that is
             // not whole yet.
-            Ok(None) if fresh.is_some() => {
+            Ok(None) if is_read => {
                 hear(Heard::Fresh(fresh.take().unwrap_or_default()));
             }
             Ok(None) if last.elapsed() >= ALONE => pieces.extend(bytes.quiet(last.elapsed())),
@@ -697,42 +708,57 @@ pub(super) fn listen(
     }
 }
 
-/// The terminal that the library for the keys reads as well.
+/// The terminal that the library for the keys reads as well, opened once
+/// more. Reading it that way never waits longer than it is told, also when
+/// somebody else reads the terminal and is faster. Standard input would wait
+/// then until the next key.
 #[cfg(unix)]
 pub(super) struct Terminal {
-    tty: Option<std::fs::File>,
+    tty: std::os::fd::OwnedFd,
 }
 
 #[cfg(unix)]
 impl Terminal {
     pub(super) fn open() -> std::io::Result<Self> {
-        use std::io::IsTerminal as _;
+        // By its name first: macOS can't wait for `/dev/tty`. A terminal
+        // that belongs to another user, as after `su`, opens only as that.
+        let named = nix::unistd::ttyname(std::io::stdin()).ok();
+        named
+            .and_then(|name| Self::at(&name).ok())
+            .map_or_else(|| Self::at(std::path::Path::new("/dev/tty")), Ok)
+    }
 
-        let tty = if std::io::stdin().is_terminal() {
-            None
-        } else {
-            Some(std::fs::File::open("/dev/tty")?)
-        };
+    pub(super) fn at(path: &std::path::Path) -> std::io::Result<Self> {
+        use nix::fcntl::OFlag;
+
+        let how = OFlag::O_RDONLY | OFlag::O_NONBLOCK | OFlag::O_NOCTTY | OFlag::O_CLOEXEC;
+        let tty = nix::fcntl::open(path, how, nix::sys::stat::Mode::empty())?;
         Ok(Self { tty })
     }
 
-    /// What comes within `within`. Read past the standard library, which
-    /// would keep some of it for itself.
+    /// What comes within `within`.
     pub(super) fn read(&self, within: Duration) -> std::io::Result<Option<Vec<u8>>> {
         use nix::errno::Errno;
         use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
         use std::os::fd::AsFd as _;
 
-        let stdin = std::io::stdin();
-        let from = self.tty.as_ref().map_or(stdin.as_fd(), |tty| tty.as_fd());
         let within = PollTimeout::try_from(within).unwrap_or(PollTimeout::ZERO);
-        match poll(&mut [PollFd::new(from, PollFlags::POLLIN)], within) {
-            Ok(0) | Err(Errno::EINTR) => return Ok(None),
-            Ok(_) => {}
-            Err(error) => return Err(error.into()),
+        match poll(
+            &mut [PollFd::new(self.tty.as_fd(), PollFlags::POLLIN)],
+            within,
+        ) {
+            Ok(0) | Err(Errno::EINTR) => Ok(None),
+            Ok(_) => self.take(),
+            Err(error) => Err(error.into()),
         }
+    }
+
+    /// What is there now.
+    fn take(&self) -> std::io::Result<Option<Vec<u8>>> {
+        use nix::errno::Errno;
+
         let mut bytes = vec![0; PACKET];
-        match nix::unistd::read(from, &mut bytes) {
+        match nix::unistd::read(&self.tty, &mut bytes) {
             Ok(0) => Err(std::io::ErrorKind::UnexpectedEof.into()),
             Ok(count) => {
                 bytes.truncate(count);
@@ -744,9 +770,65 @@ impl Terminal {
     }
 }
 
+/// A terminal nobody types in, in the mode the chat has it in, and where it
+/// can be opened.
+#[cfg(all(test, unix))]
+pub(super) fn raw_pty() -> (nix::pty::OpenptyResult, std::path::PathBuf) {
+    use nix::sys::termios::{cfmakeraw, tcgetattr, tcsetattr, SetArg};
+
+    let pty = nix::pty::openpty(None, None).expect("a pseudo-terminal opens");
+    let mut mode = tcgetattr(&pty.slave).expect("the terminal has a mode");
+    cfmakeraw(&mut mode);
+    tcsetattr(&pty.slave, SetArg::TCSANOW, &mode).expect("the mode is set");
+    let path = nix::unistd::ttyname(&pty.slave).expect("the terminal has a name");
+    (pty, path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Somebody else can read what [`Terminal::read`] was just told is
+    /// there. Waiting for the next key then would hold up the whole chat.
+    #[cfg(unix)]
+    #[test]
+    fn reading_ends_in_time_when_somebody_else_was_faster() {
+        let (pty, path) = raw_pty();
+        let terminal = Terminal::at(&path).expect("it opens once more");
+        assert_eq!(nix::unistd::write(&pty.master, b"ab"), Ok(2));
+        let more = terminal.read(QUIET).expect("it can be read");
+        assert_eq!(more.as_deref(), Some(&b"ab"[..]));
+
+        let (says, said) = std::sync::mpsc::channel();
+        std::thread::spawn(move || says.send(terminal.take()));
+        let took = said.recv_timeout(Duration::from_secs(10));
+        let took = took.expect("it does not wait for a key");
+        assert_eq!(took.expect("that is no fault"), None);
+    }
+
+    /// An escape character may be the start of more, so it is not known to
+    /// be the key at once.
+    #[test]
+    fn an_esc_from_before_a_question_is_not_told_of_after_it() {
+        let mut typed = std::collections::VecDeque::from([b"\x1b".to_vec()]);
+        let mut fresh = Some(Told::Fresh(1));
+        let mut said = Vec::new();
+        listen(
+            None,
+            &[],
+            &mut Late::default(),
+            |within| {
+                let more = typed.pop_front();
+                if more.is_none() {
+                    std::thread::sleep(within);
+                }
+                Ok(more)
+            },
+            || fresh.take().unwrap_or(Told::Nothing),
+            |what| said.push(format!("{what:?}")),
+        );
+        assert_eq!(said, ["Fresh(1)"]);
+    }
 
     fn packet(about: &str, data: &[u8]) -> Vec<u8> {
         let data = STANDARD.encode(data);
