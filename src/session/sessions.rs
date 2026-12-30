@@ -26,14 +26,15 @@
 //! the session that runs.
 
 use super::asked::{Attend, Presence};
-use super::chat::{configure, Carried, ChatSession, Close, Opening, Setup, Stage};
+use super::chat::{configure, Carried, ChatSession, Close, Opening, Setup, Stage, CLOSE_LIMIT};
 use super::choices::ChatSettings;
 use super::companions::Companions;
 use super::ledger::{Ledger, Place};
 use super::open::OpenedChat;
 use super::row::{Row, RowId};
 use super::turn::Saved;
-use super::view::View;
+use super::view::{StillOpen, View};
+use super::when_done::{CloseWhenDone, HeldOpen, HoldOpen, StayOpen};
 use crate::approval::desk::Guard;
 use crate::audit::ContextSource;
 use crate::config::conversation::{ConversationSettings, OpensOn};
@@ -87,6 +88,8 @@ pub struct Session {
     stage: watch::Receiver<Stage>,
     /// Each [`Presence`] listens to it, which is how they are counted.
     people: tokio::sync::watch::Sender<()>,
+    /// The same for each [`HeldOpen`].
+    holders: tokio::sync::watch::Sender<()>,
     shell: Option<ActorHandle>,
     proposals: Option<ActorHandle>,
 }
@@ -152,6 +155,69 @@ impl Session {
         presence
     }
 
+    /// Has the chat close by itself once its work is over, and stops
+    /// nothing. Gives what keeps it open for now, which is
+    /// [`View::still_open`] from here on, or `None` when it closes.
+    ///
+    /// For a chat the person leaves while it works. It stays open for as
+    /// long as they are needed in it, and never closes over something the
+    /// store did not take. See [`when_done`](super::when_done).
+    pub async fn close_when_done(&self) -> Option<StillOpen> {
+        self.heard(CloseWhenDone).await?.still_open
+    }
+
+    /// Takes [`close_when_done`](Self::close_when_done) back, for a person
+    /// who returns. Gives whether the chat stays open.
+    ///
+    /// When it does not, it had begun to close, and this waits until that is
+    /// over: the chat can be opened again from the store.
+    pub async fn stay_open(&self) -> bool {
+        if let Some(answer) = self.heard(StayOpen).await {
+            if answer.stays {
+                return true;
+            }
+        } else if self.is_open() {
+            // It could not go on, and lets go of nothing.
+            return false;
+        }
+        self.left(CLOSE_LIMIT).await;
+        false
+    }
+
+    /// Keeps a chat open that is told to [close when it is
+    /// done](Self::close_when_done), until what this gives is dropped. For
+    /// work on the chat that its session does not know of. `None` when the
+    /// chat closes already.
+    ///
+    /// It is no hindrance to [`close`](Self::close).
+    pub async fn hold_open(&self) -> Option<HeldOpen> {
+        let held = HeldOpen::of(&self.holders);
+        let answer = self.heard(HoldOpen).await?;
+        answer.stays.then_some(held)
+    }
+
+    /// What the chat's actor answers, also when it has to start again before
+    /// it does. `None` when the chat has closed.
+    async fn heard<M: Request + Clone>(&self, message: M) -> Option<M::Response> {
+        loop {
+            let mut chat = self.chat.clone();
+            let next = chat.status().generation().next();
+            match self.running().await?.ask(message.clone()).await {
+                Ok(answer) => return Some(answer),
+                Err(error) => tracing::debug!(%error, "a session is asked once more"),
+            }
+            let mut stage = self.stage.clone();
+            let changes = async {
+                tokio::select! {
+                    _ = chat.wait_generation(next) => {}
+                    _ = stage.wait_for(|stage| !stage.is_open()) => {}
+                }
+            };
+            // It may also have been too busy to answer in time.
+            let _ = runtime::time::timeout(ANSWERING, changes).await;
+        }
+    }
+
     /// Closes the chat: stops what runs, saves what is not saved, and lets go
     /// of it, within `limit`. Gives the chat as it was left, in which
     /// [`View::unsaved`] names what the store does not have.
@@ -172,16 +238,7 @@ impl Session {
     }
 
     async fn closed_by(&self, close: Close, limit: Duration) -> View {
-        let mut stage = self.stage.clone();
-        // Its actors have stopped by then too. A program that ends its
-        // runtime earlier would close the mailbox that hears of it.
-        let gone = async {
-            let left = stage.wait_for(|stage| *stage == Stage::Left);
-            match runtime::time::timeout(limit + ANSWERING, left).await {
-                Ok(_) => self.gone().await,
-                Err(_) => tracing::debug!("a session did not say that it has closed"),
-            }
-        };
+        let gone = self.left(limit);
         let Some(chat) = self.running().await else {
             // Somebody else closes it, or has. One that could not go on
             // lets go of nothing.
@@ -210,6 +267,19 @@ impl Session {
                 view
             }
             () = &mut gone => self.view(),
+        }
+    }
+
+    /// Waits until the chat has closed, which it does within `limit`.
+    ///
+    /// Its actors have stopped by then too. A program that ends its runtime
+    /// earlier would close the mailbox that hears of it.
+    async fn left(&self, limit: Duration) {
+        let mut stage = self.stage.clone();
+        let left = stage.wait_for(|stage| *stage == Stage::Left);
+        match runtime::time::timeout(limit + ANSWERING, left).await {
+            Ok(_) => self.gone().await,
+            Err(_) => tracing::debug!("a session did not say that it has closed"),
         }
     }
 
@@ -531,6 +601,7 @@ impl OpenSession {
             every_image: self.every_image,
             proposals: self.settings_tool.map(|tool| tool.proposals().clone()),
             people: tokio::sync::watch::Sender::new(()),
+            holders: tokio::sync::watch::Sender::new(()),
             sessions: sessions.clone(),
             carried,
             stage: watch::Sender::new(Stage::Open),
@@ -762,7 +833,7 @@ impl Sessions {
             let name = setup.place.as_ref().map(|place| place.session.clone());
             let (view, shell) = (setup.view.subscribe(), setup.shell.clone());
             let stage = setup.stage.subscribe();
-            let people = setup.people.clone();
+            let (people, holders) = (setup.people.clone(), setup.holders.clone());
             let proposals = setup.proposals.clone();
             actor.model.started += 1;
             let number = actor.model.started;
@@ -800,6 +871,7 @@ impl Sessions {
                 view,
                 stage,
                 people,
+                holders,
                 shell,
                 proposals,
             };

@@ -95,6 +95,32 @@ pub struct View {
     pub going_back: bool,
     /// Whether the chat is closing. Nothing new is taken then.
     pub closing: bool,
+    /// Why the chat is still open, although it was told to [close when it is
+    /// done](super::when_done). `None` when it was not told, and once it
+    /// closes.
+    pub still_open: Option<StillOpen>,
+}
+
+/// What keeps a chat open that was told to [close when it is
+/// done](super::when_done). When there are several, it is the first of
+/// these.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum StillOpen {
+    /// It asks the person something: [`View::asked_calls`],
+    /// [`View::asked_settings`] or [`View::asked_files`].
+    Asks,
+    /// Something runs, or the store is being asked to keep something. It
+    /// ends by itself.
+    Works,
+    /// Messages wait in the [queue](View::queue) that do not go by
+    /// themselves, as after an answer that failed.
+    Waits,
+    /// The store did not take everything, or the chat has no store to be
+    /// kept in. Closing it would lose that.
+    NotSaved,
+    /// Somebody [holds it open](super::sessions::Session::hold_open).
+    HeldOpen,
 }
 
 impl View {

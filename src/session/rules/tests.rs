@@ -1248,3 +1248,186 @@ fn whoever_carries_on_goes_back_too() {
     let mut next = Rules::resumed(rules.view());
     assert_eq!(next.apply(Event::Started), [Effect::GoBack]);
 }
+
+fn close_when_done(rules: &mut Rules) -> Vec<Effect> {
+    rules.apply(Event::CloseWhenDone)
+}
+
+/// What keeps a chat open that was told to close when it is done.
+fn still_open(rules: &Rules) -> Option<StillOpen> {
+    let view = rules.view();
+    assert!(!view.closing);
+    view.still_open
+}
+
+#[test]
+fn a_chat_with_nothing_to_do_closes_when_it_is_told_to_when_done() {
+    for mut rules in [Rules::default(), after(Outcome::answered("1"))] {
+        assert_eq!(rules.view().still_open, None);
+        assert_eq!(close_when_done(&mut rules), [Effect::Close]);
+        let view = rules.view();
+        assert!(view.closing && view.still_open.is_none());
+        assert_eq!(close_when_done(&mut rules), []);
+    }
+}
+
+#[test]
+fn a_chat_that_closes_when_done_stops_nothing_and_sends_what_waits() {
+    let mut rules = Rules::default();
+    let (one, ..) = asked(&submit(&mut rules, "one").1);
+    submit(&mut rules, "two");
+
+    assert_eq!(close_when_done(&mut rules), []);
+    assert_eq!(still_open(&rules), Some(StillOpen::Works));
+    // It takes what it took before.
+    assert_eq!(submit(&mut rules, "three").1, []);
+
+    let row = to_save(&end(&mut rules, &one, Outcome::answered("1")));
+    let next = saved(&mut rules, row);
+    let (two, text, _) = asked(&next);
+    assert_eq!(text, "two");
+    let row = to_save(&end(&mut rules, &two, Outcome::answered("2")));
+    let next = saved(&mut rules, row);
+    let (three, text, _) = asked(&next);
+    assert_eq!(text, "three");
+
+    let ended = Event::TurnEnded {
+        turn: three.clone(),
+        outcome: Outcome::answered("3"),
+        at: at(9),
+    };
+    let row = to_save(&rules.apply(ended));
+    assert_eq!(saved(&mut rules, row), []);
+    // One of its tools still lets go.
+    assert_eq!(still_open(&rules), Some(StillOpen::Works));
+    let settled = Event::TurnSettled { turn: three };
+    assert_eq!(rules.apply(settled), [Effect::Close]);
+}
+
+#[test]
+fn a_chat_stays_open_when_it_is_told_so_before_it_closes_and_not_after() {
+    let mut rules = Rules::default();
+    let (turn, ..) = asked(&submit(&mut rules, "one").1);
+    close_when_done(&mut rules);
+    assert_eq!(rules.apply(Event::StayOpen), []);
+    assert_eq!(still_open(&rules), None);
+    let row = to_save(&end(&mut rules, &turn, Outcome::answered("1")));
+    assert_eq!(saved(&mut rules, row), []);
+    assert!(!rules.is_closing());
+
+    assert_eq!(close_when_done(&mut rules), [Effect::Close]);
+    assert_eq!(rules.apply(Event::StayOpen), []);
+    assert!(rules.is_closing());
+}
+
+#[test]
+fn a_message_that_crosses_with_the_close_goes_or_is_refused() {
+    let mut rules = after(Outcome::answered("1"));
+    let (turn, ..) = asked(&submit(&mut rules, "in time").1);
+    assert_eq!(close_when_done(&mut rules), []);
+    let row = to_save(&end(&mut rules, &turn, Outcome::answered("2")));
+    assert_eq!(saved(&mut rules, row), [Effect::Close]);
+
+    let (row, effects) = submit(&mut rules, "too late");
+    let because = Refusal::Closing;
+    assert_eq!(effects, [Effect::Refused { row, because }]);
+}
+
+#[test]
+fn a_chat_does_not_close_over_what_the_store_refused() {
+    let mut rules = Rules::default();
+    let (turn, ..) = asked(&submit(&mut rules, "one").1);
+    close_when_done(&mut rules);
+    let row = to_save(&end(&mut rules, &turn, Outcome::answered("1")));
+    assert_eq!(not_saved(&mut rules, row.clone()), []);
+    assert_eq!(still_open(&rules), Some(StillOpen::NotSaved));
+
+    // Each time it is told, it tries once more.
+    assert_eq!(to_save(&close_when_done(&mut rules)), row);
+    assert_eq!(still_open(&rules), Some(StillOpen::Works));
+    assert_eq!(not_saved(&mut rules, row.clone()), []);
+    assert_eq!(still_open(&rules), Some(StillOpen::NotSaved));
+    assert_eq!(to_save(&close_when_done(&mut rules)), row);
+    assert_eq!(saved(&mut rules, row), [Effect::Close]);
+}
+
+#[test]
+fn a_chat_with_no_store_closes_when_done_only_while_nothing_was_said() {
+    let mut empty = Rules::default().unstored();
+    assert_eq!(close_when_done(&mut empty), [Effect::Close]);
+
+    let mut rules = Rules::default().unstored();
+    let (turn, ..) = asked(&submit(&mut rules, "one").1);
+    close_when_done(&mut rules);
+    assert_eq!(end(&mut rules, &turn, Outcome::answered("1")), []);
+    assert_eq!(still_open(&rules), Some(StillOpen::NotSaved));
+}
+
+#[test]
+fn a_chat_that_closes_when_done_waits_for_the_person() {
+    let mut rules = Rules::default();
+    let (turn, ..) = asked(&submit(&mut rules, "one").1);
+    submit(&mut rules, "two");
+    close_when_done(&mut rules);
+    call_asked(&mut rules, &turn, 1, "call");
+    assert_eq!(still_open(&rules), Some(StillOpen::Asks));
+    answers(&mut rules, 1, Answers::Yes);
+    assert_eq!(still_open(&rules), Some(StillOpen::Works));
+
+    // What waits does not go after an answer that failed.
+    let failed = Outcome::failed("no server");
+    let row = to_save(&end(&mut rules, &turn, failed));
+    assert_eq!(saved(&mut rules, row), []);
+    assert_eq!(still_open(&rules), Some(StillOpen::Waits));
+    let two = rules.view().queue.waiting()[0].id.clone();
+    assert_eq!(
+        rules.apply(Event::TakenBack { row: two }),
+        [Effect::Close],
+        "nothing waits any more"
+    );
+}
+
+#[test]
+fn what_the_rules_can_not_see_keeps_a_chat_open_too() {
+    let mut rules = Rules::default();
+    let outside = |held_open, choices| Outside { held_open, choices };
+    // It is known before the event is judged.
+    rules.outside_is(outside(true, Kept::Soon));
+    assert_eq!(close_when_done(&mut rules), []);
+    assert_eq!(still_open(&rules), Some(StillOpen::Works));
+    for (choices, why) in [
+        (Kept::Refused, StillOpen::NotSaved),
+        (Kept::Yes, StillOpen::HeldOpen),
+    ] {
+        assert_eq!(rules.apply(Event::Outside(outside(true, choices))), []);
+        assert_eq!(still_open(&rules), Some(why));
+    }
+    let nothing = Event::Outside(outside(false, Kept::Yes));
+    assert_eq!(rules.apply(nothing), [Effect::Close]);
+}
+
+#[test]
+fn a_chat_that_closes_when_done_still_does_after_it_is_taken_up() {
+    let mut before = Rules::default();
+    let (turn, ..) = asked(&submit(&mut before, "one").1);
+    close_when_done(&mut before);
+
+    let mut rules = Rules::resumed(before.view());
+    assert_eq!(still_open(&rules), Some(StillOpen::Works));
+    let row = to_save(&end(&mut rules, &turn, Outcome::stopped()));
+    assert_eq!(rules.apply(Event::Started), []);
+    assert_eq!(saved(&mut rules, row), [Effect::Close]);
+
+    // With nothing left to do, it closes once it has started.
+    let mut held = Rules::default();
+    held.outside_is(Outside {
+        held_open: true,
+        ..Outside::default()
+    });
+    close_when_done(&mut held);
+    let mut rules = Rules::resumed(held.view());
+    let none = Event::Outside(Outside::default());
+    assert_eq!(rules.apply(none), []);
+    assert_eq!(still_open(&rules), Some(StillOpen::Works));
+    assert_eq!(rules.apply(Event::Started), [Effect::Close]);
+}

@@ -29,6 +29,7 @@ use super::rules::{Effect, Event, Outcome, Refusal, Rules};
 use super::sessions::SessionOver;
 use super::took;
 use super::view::{EndedTurn, View};
+use super::when_done;
 use crate::accounting::UsageSnapshot;
 use crate::approval::desk::{Answered, CallAnswered, Guard, GuardChanged};
 use crate::config::conversation::Finds;
@@ -407,6 +408,8 @@ pub(super) struct Setup {
     pub(super) every_image: bool,
     /// Everybody who is there to answer listens to it.
     pub(super) people: tokio::sync::watch::Sender<()>,
+    /// Everybody who holds the chat open listens to it.
+    pub(super) holders: tokio::sync::watch::Sender<()>,
     /// Holds the rules for the settings a model proposes. `None` when it can
     /// propose none.
     pub(super) proposals: Option<ActorHandle>,
@@ -697,6 +700,8 @@ pub struct ChatSession {
     /// from closing.
     pub(super) closes_once_saved: bool,
     pub(super) asking_person: asked::Asking,
+    /// Waits for the last one to go who holds the chat open.
+    pub(super) held_open: Option<BackgroundTurn>,
     closing: Vec<OutboundEnvelope>,
     overdue: Option<ScheduledSend>,
     writing: Writing,
@@ -767,16 +772,17 @@ pub(super) fn configure(
     number: usize,
 ) {
     chat.model.number = number;
-    let mut rules = Rules::resumed(setup.view.borrow().clone());
+    let mut view = setup.view.borrow().clone();
+    if view.settings.choosing {
+        // They may have been meant for another model.
+        view.queue.hold();
+    }
+    let mut rules = Rules::resumed(view);
     if setup.place.is_none() {
         rules = rules.unstored();
     }
     if setup.shell.is_none() {
         rules = rules.questions_only();
-    }
-    if setup.view.borrow().settings.choosing {
-        // They may have been meant for another model.
-        rules.apply(Event::Held);
     }
     chat.model.rules = rules;
     chat.model.choices = Choices::resumed(setup.view.borrow().settings.clone());
@@ -793,6 +799,7 @@ pub(super) fn configure(
     next::handlers(chat);
     room::handlers(chat);
     back::handlers(chat);
+    when_done::handlers(chat);
 
     chat.after_start(|actor| {
         let me = actor.handle().clone();
@@ -1374,6 +1381,7 @@ fn take_up(actor: &mut Chat) -> Doing {
     doing.extend(interrupt(actor));
     asked::staff(actor, &mut doing);
     asked::show_facts(actor, &mut doing);
+    when_done::watch(actor);
     doing.0.extend(apply(actor, |_| Event::Started).0 .0);
     doing
 }
@@ -1394,6 +1402,8 @@ pub(super) fn apply(
             | Event::CallAnswered { .. }
             | Event::CallDecided { .. }
     );
+    let outside = when_done::outside(&actor.model);
+    actor.model.rules.outside_is(outside);
     let effects = actor.model.rules.apply(event);
     let answer = carry_out(actor, effects, &mut doing);
     if is_news {
@@ -2102,7 +2112,7 @@ pub(super) fn close(actor: &mut Chat, doing: &mut Doing) {
 
 #[cfg(test)]
 mod tests {
-    use super::super::choices::{ChoiceMade, ChooseForConversation};
+    use super::super::choices::{ChatSettings, ChoiceMade, ChooseForConversation};
     use super::super::row::Row;
     use super::super::view::{RunningTurn, Step};
     use super::*;
@@ -2127,6 +2137,7 @@ mod tests {
             every_image: false,
             proposals: None,
             people: tokio::sync::watch::Sender::new(()),
+            holders: tokio::sync::watch::Sender::new(()),
             sessions: runtime.new_actor::<ChatSession>().start().await,
             view: watch::Sender::new(view),
             carried: watch::Sender::new(Carried::new(Ledger::default(), None)),
@@ -2200,23 +2211,30 @@ mod tests {
         let nowhere = ProviderConfig::openai_compatible("http://127.0.0.1:9/v1", "small");
         let ai = ActonAI::builder().app_name("chat-actor").provider(nowhere);
         let ai = ai.launch().await.expect("it launches");
-        // An earlier run said that the chat is over, and got no further.
-        let view = View {
-            closing: true,
-            ..View::default()
-        };
-        let setup = at_nothing(&ai, view, Stage::Leaving).await;
-        let mut stage = setup.stage.subscribe();
-        let mut chat = ai.runtime().clone().new_actor::<ChatSession>();
-        configure(&mut chat, &setup, 2);
-        chat.start().await;
+        for choosing in [false, true] {
+            // An earlier run said that the chat is over, and got no further.
+            let settings = ChatSettings {
+                choosing,
+                ..ChatSettings::default()
+            };
+            let view = View {
+                closing: true,
+                settings,
+                ..View::default()
+            };
+            let setup = at_nothing(&ai, view, Stage::Leaving).await;
+            let mut stage = setup.stage.subscribe();
+            let mut chat = ai.runtime().clone().new_actor::<ChatSession>();
+            configure(&mut chat, &setup, 2);
+            chat.start().await;
 
-        let left = stage.wait_for(|stage| *stage == Stage::Left);
-        let left = tokio::time::timeout(CLOSE_LIMIT, left).await;
-        drop(
-            left.expect("it closes by itself")
-                .expect("the chat is there"),
-        );
+            let left = stage.wait_for(|stage| *stage == Stage::Left);
+            let left = tokio::time::timeout(CLOSE_LIMIT, left).await;
+            drop(
+                left.expect("it closes by itself")
+                    .expect("the chat is there"),
+            );
+        }
     }
 
     #[tokio::test]
@@ -2261,6 +2279,7 @@ mod tests {
             every_image: false,
             proposals: None,
             people: tokio::sync::watch::Sender::new(()),
+            holders: tokio::sync::watch::Sender::new(()),
             sessions: runtime.new_actor::<ChatSession>().start().await,
             view: watch::Sender::new(View {
                 rows: Arc::from([asked]),

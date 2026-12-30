@@ -18,7 +18,7 @@ use acton_ai::session::note::{Consent, Ending};
 use acton_ai::session::open::OpenChat;
 use acton_ai::session::row::{Answer as Answered, Question, What};
 use acton_ai::session::sessions::{OpenSession, Session, Sessions};
-use acton_ai::session::view::View;
+use acton_ai::session::view::{StillOpen, View};
 use acton_ai::tools::present_plan::{PresentPlan, PRESENT_PLAN_TOOL};
 use acton_ai::tools::ToolExecutionFuture;
 use mock_llm::{provider_toml, MockServer, Round};
@@ -343,6 +343,24 @@ async fn nobody_is_asked_when_nobody_is_there() {
     assert_eq!(second.text.as_ref(), "Nor this.");
     assert_eq!(second.tools[0].consent, Consent::Unanswered);
     assert!(!second.tools[0].result.as_ref().expect("a refusal").success);
+}
+
+#[tokio::test]
+async fn a_chat_its_person_left_waits_for_their_answer_and_then_closes() {
+    let app = App::new(vec![calls("call_1", "blue"), Round::text("It is blue.")]).await;
+    let session = app.open("main").await;
+    // They can still be told of it, wherever they are.
+    let _elsewhere = session.attend().await;
+    say(&session, "change it").await;
+    let call = asked(&session).await;
+    assert_eq!(session.close_when_done().await, Some(StillOpen::Asks));
+
+    assert!(answer(&session, AnswerCall::new(call.ticket, Answer::Yes)).await);
+    let left = once(&session, |view| view.closing).await;
+    assert_eq!(last_answer(&left).text.as_ref(), "It is blue.");
+    assert!(!session.stay_open().await);
+    let saved = last_answer(&app.open("main").await.view());
+    assert_eq!(saved.text.as_ref(), "It is blue.");
 }
 
 #[tokio::test]
