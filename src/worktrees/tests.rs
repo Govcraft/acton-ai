@@ -796,7 +796,6 @@ async fn a_worktree_that_rests_keeps_its_change_without_its_files() {
     assert_eq!(shop.git(&["worktree", "list"]).lines().count(), 1);
 }
 
-#[cfg(unix)]
 /// A worktree with a change, whose step was cut off in the middle of its
 /// files. Returns the change too.
 async fn half_there(at: Cut) -> (Repository, Worktree, ChangeId) {
@@ -958,14 +957,20 @@ async fn nothing_new_begins_while_a_cut_off_merge_cannot_be_settled() {
 
 #[tokio::test]
 async fn a_worktree_goes_whatever_the_agent_did_to_it() {
-    use std::os::unix::fs::PermissionsExt as _;
     let shop = Repository::new();
     let tree = shop.begin().await;
     let outside = shop.dir.path().join("outside");
     write(&outside, "kept", "kept\n");
     write(&tree.top, "cache/file", "read-only\n");
-    let closed = std::fs::Permissions::from_mode(0o500);
-    std::fs::set_permissions(tree.top.join("cache"), closed).expect("closed");
+    // On Unix a closed folder keeps its files, on Windows a closed file
+    // stays.
+    let shut = tree
+        .top
+        .join(if cfg!(unix) { "cache" } else { "cache/file" });
+    let mut closed = std::fs::metadata(&shut).expect("there").permissions();
+    closed.set_readonly(true);
+    std::fs::set_permissions(&shut, closed).expect("closed");
+    #[cfg(unix)]
     std::os::unix::fs::symlink(&outside, tree.top.join("link")).expect("linked");
     std::fs::remove_file(tree.top.join(".git")).expect("removed");
     write(&tree.top, ".git/HEAD", "nonsense\n");
