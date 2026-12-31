@@ -12,6 +12,10 @@ use runtime::sync::watch;
 use super::files::{ChangeTask, Changed, TaskKept};
 use super::task::{Task, TaskStage};
 use super::{TaskError, TaskNow};
+use crate::accounting::allowances::{
+    AllowanceEnded, AllowanceOpened, CloseAllowance, OpenAllowance, Used,
+};
+use crate::accounting::SpendCarried;
 use crate::agents::ChosenAgent;
 use crate::approval::desk::Approvals;
 use crate::clock::TimeSource;
@@ -35,12 +39,17 @@ use crate::session::sessions::{OpenSession, Session, Sessions};
 use crate::session::view::View;
 use crate::tell;
 use crate::tools::builtins::BuiltinTools;
+use crate::types::AllowanceId;
 use crate::worktrees::{
     ListWorktrees, MakeWorktree, NotMade, RestWorktree, UseWorktree, Worktree, WorktreesConfig,
 };
 
 /// The most characters of an answer that are kept with the task.
 const MOST_SAID: usize = 4000;
+
+/// How often what a task uses is written down while it works. A program that
+/// is killed forgets what was used since.
+const KEPT_EVERY: Duration = Duration::from_secs(10);
 
 /// The built-in tools that a task that only looks goes without.
 const CHANGES_FILES: [&str; 3] = ["write_file", "edit_file", "bash"];
@@ -260,6 +269,21 @@ pub(super) struct Setup {
     pub(super) in_folder: bool,
     /// Outlives a restart of the actor.
     pub(super) runs: watch::Sender<Option<TaskRuns>>,
+    /// What the project may use, for the accountant. `None` when nobody
+    /// counts.
+    pub(super) project_may: Option<AllowanceId>,
+    /// What this run uses, once somebody counts it.
+    pub(super) counted: watch::Sender<Option<Counted>>,
+}
+
+/// What a run uses, and how much of that is in the task's file.
+#[derive(Clone, Debug)]
+pub(super) struct Counted {
+    id: AllowanceId,
+    used: tokio::sync::watch::Receiver<Used>,
+    /// What the task had used when the run began.
+    before: SpendCarried,
+    kept: SpendCarried,
 }
 
 /// To the project's actor: the task is open, or why it isn't.
@@ -270,6 +294,26 @@ pub(super) struct TaskBegan {
     pub(super) result: Result<TaskRuns, TaskError>,
     /// What its file says, when that was read.
     pub(super) task: Option<Task>,
+}
+
+/// To the project's actor: what the task used, with what it used before.
+#[acton_message]
+pub(super) struct TaskUses {
+    pub(super) number: u32,
+    pub(super) run: usize,
+    /// Whose limit it is for the accountant.
+    pub(super) id: AllowanceId,
+    /// What it had used when the run began.
+    pub(super) before: SpendCarried,
+    pub(super) used: Used,
+}
+
+/// To the project's actor: `more` was added to what the task's file says
+/// that it used.
+#[acton_message]
+pub(super) struct TaskSpent {
+    pub(super) more: SpendCarried,
+    pub(super) task: Task,
 }
 
 /// To the project's actor: what the task does now.
@@ -321,6 +365,14 @@ struct Opened {
 /// To itself: the chat does something else than before.
 #[acton_message]
 struct Seen(Pulse);
+
+/// To itself: the task used something.
+#[acton_message]
+struct UsedMore;
+
+/// To itself: what the task used goes into its file now.
+#[acton_message]
+struct KeepSpend;
 
 /// What a chat does, as far as a task goes.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -404,6 +456,10 @@ pub(super) struct TaskWork {
     ends: Option<TaskStage>,
     /// Whether it lets go of everything already.
     lets_go: bool,
+    /// Waits until the task uses something.
+    counting: Option<BackgroundTurn>,
+    /// Keeps what it used in a moment.
+    keeps: Option<ScheduledSend>,
 }
 
 type Running = ManagedActor<Started, TaskWork>;
@@ -422,7 +478,8 @@ impl TaskWork {
             if setup.runs.borrow().is_some() {
                 // It started again, and the chat went on meanwhile.
                 watch_chat(actor, None);
-                return Reply::ready();
+                let me = actor.handle().clone();
+                return Reply::pending(async move { me.send(UsedMore).await });
             }
             let opening = async move {
                 let (result, task) = setup.open().await;
@@ -456,6 +513,9 @@ impl TaskWork {
                     task,
                 };
                 tell::while_running(&setup.work, began).await;
+                if is_open {
+                    me.send(UsedMore).await;
+                }
                 if let Some(stage) = ends {
                     me.send(End { stage }).await;
                 }
@@ -495,6 +555,29 @@ impl TaskWork {
                 tell::while_running(&setup.work, is).await;
             })
         })
+        .mutate_on::<UsedMore>(|actor, _| {
+            let Some(setup) = actor.model.setup.clone() else {
+                return Reply::ready();
+            };
+            if actor.model.lets_go {
+                return Reply::ready();
+            }
+            if actor.model.keeps.is_none() {
+                actor.model.keeps = Some(actor.handle().send_after(KeepSpend, KEPT_EVERY));
+            }
+            watch_spend(actor, &setup);
+            Reply::pending(async move { setup.says_what_it_uses().await })
+        })
+        .mutate_on::<KeepSpend>(|actor, _| {
+            actor.model.keeps = None;
+            let setup = actor.model.setup.clone().filter(|_| !actor.model.lets_go);
+            Reply::pending(async move {
+                if let Some(setup) = setup {
+                    let used = setup.uses();
+                    setup.keep_spend(used).await;
+                }
+            })
+        })
         .mutate_on::<Say>(|actor, ctx| {
             let asker = ctx.reply_envelope();
             let words = ctx.message().words.clone();
@@ -521,6 +604,7 @@ impl TaskWork {
             };
             actor.model.lets_go = true;
             actor.model.watching = None;
+            actor.model.counting = None;
             Reply::pending(async move {
                 // While the chat is still this program's.
                 let mut task = setup.keep(Changed::StageIfWorking(stage)).await.ok();
@@ -529,7 +613,8 @@ impl TaskWork {
                 }
                 runs.session.close(CLOSE_LIMIT).await;
                 setup.runs.send_replace(None);
-                setup.let_go(Some(runs.ai), task.as_ref()).await;
+                let spent = setup.let_go(Some(runs.ai), task.as_ref()).await;
+                task = spent.or(task);
                 let (number, run) = (setup.number, setup.run);
                 tell::while_running(&setup.work, TaskEnded { number, run, task }).await;
             })
@@ -555,6 +640,22 @@ fn watch_chat(actor: &mut Running, known: Option<Pulse>) {
         Seen(changed.map_or(Pulse::Over, |view| Pulse::of(&view)))
     };
     actor.model.watching = Some(BackgroundTurn::start(actor.handle(), changed));
+}
+
+/// Waits until the task uses something more. What it uses now is told after
+/// this, so nothing is missed in between.
+fn watch_spend(actor: &mut Running, setup: &Setup) {
+    let used = setup.counted.borrow().as_ref().map(|it| it.used.clone());
+    let Some(mut used) = used else { return };
+    used.mark_unchanged();
+    let changed = async move {
+        if used.changed().await.is_err() {
+            // Nobody counts any more. That is told when the run ends.
+            std::future::pending::<()>().await;
+        }
+        UsedMore
+    };
+    actor.model.counting = Some(BackgroundTurn::start(actor.handle(), changed));
 }
 
 async fn say(session: &Session, words: &str) -> Result<(), TaskError> {
@@ -592,12 +693,99 @@ impl Setup {
         kept.result
     }
 
-    /// Lets go of what a run has beside its chat.
-    async fn let_go(&self, ai: Option<ActonAI>, task: Option<&Task>) {
+    /// Has the accountant count what this run uses, and returns what its
+    /// requests count under.
+    async fn count(&self, task: &Task) -> Result<Vec<AllowanceId>, TaskError> {
+        let may_use = task.budget.unwrap_or(self.project.task_budget);
+        let (Some(accountant), Some(project)) = (self.how.ai.accountant(), &self.project_may)
+        else {
+            let is_free = may_use.is_unlimited() && self.project.budget.is_unlimited();
+            return is_free.then(Vec::new).ok_or(TaskError::NobodyCounts);
+        };
+        let open = OpenAllowance {
+            name: format!("task {}", task.number),
+            may_use,
+            before: task.spent.clone(),
+        };
+        let opened: AllowanceOpened = accountant.ask(open).await.map_err(not_started)?;
+        let counted = Counted {
+            id: opened.id.clone(),
+            used: opened.used,
+            before: task.spent.clone(),
+            kept: SpendCarried::new(),
+        };
+        self.counted.send_replace(Some(counted));
+        self.says_what_it_uses().await;
+        Ok(vec![opened.id, project.clone()])
+    }
+
+    fn uses(&self) -> Option<Used> {
+        let counted = self.counted.borrow();
+        counted
+            .as_ref()
+            .map(|counted| counted.used.borrow().clone())
+    }
+
+    async fn says_what_it_uses(&self) {
+        let counted = self.counted.borrow().clone();
+        if let Some(counted) = counted {
+            let used = counted.used.borrow().clone();
+            let uses = TaskUses {
+                number: self.number,
+                run: self.run,
+                id: counted.id,
+                before: counted.before,
+                used,
+            };
+            tell::while_running(&self.work, uses).await;
+        }
+    }
+
+    /// Adds to the task's file what the run used since it was last there.
+    /// What can't be written is added the next time.
+    async fn keep_spend(&self, used: Option<Used>) -> Option<Task> {
+        let here = used?.here;
+        let kept = self.counted.borrow().as_ref()?.kept.clone();
+        let more = here.beyond(&kept);
+        if more.is_empty() {
+            return None;
+        }
+        let task = match self.keep(Changed::Spent(more.clone())).await {
+            Ok(task) => task,
+            Err(error) => {
+                tracing::warn!(%error, number = self.number, "what a task used is not kept yet");
+                return None;
+            }
+        };
+        self.counted.send_modify(|counted| {
+            if let Some(counted) = counted {
+                counted.kept = here;
+            }
+        });
+        let spent = TaskSpent {
+            more,
+            task: task.clone(),
+        };
+        tell::while_running(&self.work, spent).await;
+        Some(task)
+    }
+
+    /// Lets go of what a run has beside its chat. Returns the task when what
+    /// it used last was added to its file.
+    async fn let_go(&self, ai: Option<ActonAI>, task: Option<&Task>) -> Option<Task> {
         if let Some(ai) = ai {
             if let Err(error) = ai.shutdown().await {
                 tracing::warn!(%error, "a task's runtime did not stop cleanly");
             }
+        }
+        // Everything its runtime sent is counted by now.
+        let id = self.counted.borrow().as_ref().map(|it| it.id.clone());
+        let mut spent = None;
+        if let (Some(id), Some(accountant)) = (id, self.how.ai.accountant()) {
+            let ended: Result<AllowanceEnded, _> = accountant.ask(CloseAllowance { id }).await;
+            let used = ended.ok().and_then(|ended| ended.used);
+            spent = self.keep_spend(used.or_else(|| self.uses())).await;
+            self.counted.send_replace(None);
         }
         let worktree = task.and_then(|task| task.worktree.clone());
         if let Some(worktree) = worktree.filter(|_| !self.in_folder) {
@@ -611,6 +799,7 @@ impl Setup {
                 Err(error) => tracing::warn!(%error, "a task's worktree is not at rest"),
             }
         }
+        spent
     }
 
     /// Opens the task, and lets go of everything where that fails.
@@ -653,7 +842,9 @@ impl Setup {
                     task = failed;
                 }
             }
-            self.let_go(ai, Some(&task)).await;
+            if let Some(spent) = self.let_go(ai, Some(&task)).await {
+                task = spent;
+            }
             release(&self.how.store, &task.chat).await;
         }
         (result, Some(task))
@@ -697,7 +888,10 @@ impl Setup {
         } else {
             task.folder.clone()
         };
-        let ai = self.launch(task, &folder, has_own_folder).await?;
+        let works_for = self.count(task).await?;
+        let ai = self
+            .launch(task, &folder, has_own_folder, works_for)
+            .await?;
         *started = Some(ai.clone());
 
         let providers = ai.providers();
@@ -804,6 +998,7 @@ impl Setup {
         task: &Task,
         folder: &Path,
         is_its_own: bool,
+        works_for: Vec<AllowanceId>,
     ) -> Result<ActonAI, TaskError> {
         let approvals = match is_its_own {
             true => Approvals::as_configured().edits_freely_in(folder),
@@ -832,7 +1027,8 @@ impl Setup {
             // The person was told who works on it.
             .no_stand_ins()
             .shield_from_tools(&self.how.tasks)
-            .beside(&self.how.ai);
+            .beside(&self.how.ai)
+            .working_for(works_for);
         builder.launch().await.map_err(not_started)
     }
 

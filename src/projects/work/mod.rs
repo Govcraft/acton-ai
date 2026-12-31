@@ -20,6 +20,7 @@
 //! | see what it changed | [`LookAtTask`], [`ReadTaskDiff`] |
 //! | merge it, keep it, throw it away or close it | [`SettleTask`] |
 //! | call it something else | [`RenameTask`] |
+//! | let it use more | [`SetTaskBudget`] |
 //! | know what other programs did meanwhile | [`LookAtTasks`] |
 //! | leave the project | [`LeaveProject`] |
 //!
@@ -39,8 +40,27 @@
 //!
 //! Each task has a runtime of its own
 //! [beside](crate::facade::ActonAIBuilder::beside) the application's, with
-//! the providers that may see the project and no other. What tasks spend
-//! counts for the application's cap.
+//! the providers that may see the project and no other.
+//!
+//! # What they may spend
+//!
+//! A project can have a [budget](crate::projects::ProjectFile::budget) for
+//! all of its tasks and [one](crate::projects::ProjectFile::task_budget) for
+//! each. Both are in dollars, in tokens, or in both, and hold whichever
+//! providers a task uses. Every request has to fit in the task's, the
+//! project's and the application's, and one that doesn't is not sent: the
+//! task's answer then [fails](TaskStage::Failed) and says whose budget is used
+//! up. Requests of several tasks near a budget wait for each other. When the
+//! project's is used up, no further task begins.
+//!
+//! What a task used is in its file, so it goes on counting after the program
+//! ended and for others. A program that is killed loses what its tasks used in
+//! the last seconds, and two programs hear of each other's tasks when they
+//! write that down. So with two at work, a project can use a little more than
+//! its budget.
+//!
+//! A budget in dollars alone can't be held where a provider has no price. No
+//! task is handed out to one then, unless it is on this machine.
 //!
 //! # Several programs
 //!
@@ -67,13 +87,15 @@ pub use actor::ProjectWork;
 pub use files::UnreadableTask;
 pub use messages::{
     FollowUp, FollowedUp, HandOut, HandedOut, LeaveProject, LookAtTask, LookAtTasks, OpenTask,
-    ProjectLeft, ReadTaskDiff, RenameTask, SettleTask, StartTask, StopTask, TaskChangeLooked,
-    TaskDiffRead, TaskOpened, TaskSaid, TasksLooked, WatchTasks, WatchingTasks,
+    ProjectLeft, ReadTaskDiff, RenameTask, SetTaskBudget, SettleTask, StartTask, StopTask,
+    TaskChangeLooked, TaskDiffRead, TaskOpened, TaskSaid, TasksLooked, WatchTasks, WatchingTasks,
 };
 pub use runs::{TaskInstructions, TaskRuns, WorkConfig};
 pub use task::{Task, TaskStage};
 
 use super::folder::FoundProject;
+use crate::accounting::allowances::Used;
+use crate::accounting::Allowance;
 use crate::session::note::NewPlace;
 use crate::types::ChangeId;
 use crate::worktrees::{MergeAs, NotKept, NotMade, NotMerged, WorktreeError};
@@ -92,6 +114,44 @@ pub struct ProjectView {
     /// Why agents work in the project's own folder and not in worktrees,
     /// once that is known. `None` too when the project says that they do.
     pub no_worktrees: Option<NotMade>,
+    /// What all tasks used together, and what they may.
+    pub spending: Spending,
+}
+
+/// What a task or a project used so far, and what it may use.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Spending {
+    /// What it cost, in micro-USD, as far as there are prices.
+    pub microusd: u64,
+    /// The tokens it used, sent and received.
+    pub tokens: u64,
+    /// Whether some of the tokens have no price, so that the figure in
+    /// dollars leaves them out.
+    pub is_unpriced: bool,
+    /// Whether some of it is an estimate, because a provider didn't say.
+    pub is_estimated: bool,
+    /// What it may use.
+    pub budget: Allowance,
+}
+
+impl Spending {
+    pub(super) const fn new(used: &Used, budget: Allowance) -> Self {
+        Self {
+            microusd: used.microusd,
+            tokens: used.tokens,
+            is_unpriced: used.is_unpriced,
+            is_estimated: used.is_estimated,
+            budget,
+        }
+    }
+
+    /// Whether nothing is left of the budget.
+    #[must_use]
+    pub fn is_used_up(&self) -> bool {
+        let is_over = |most: Option<u64>, used| most.is_some_and(|most| used >= most);
+        is_over(self.budget.microusd, self.microusd) || is_over(self.budget.tokens, self.tokens)
+    }
 }
 
 impl ProjectView {
@@ -115,6 +175,8 @@ pub struct TaskView {
     /// Whether its chat was deleted. What it changed can still be looked at
     /// and merged.
     pub chat_is_gone: bool,
+    /// What it used, and what it may.
+    pub spending: Spending,
 }
 
 /// What a task does at this moment.
@@ -160,6 +222,8 @@ pub enum QueuedFor {
     Model,
     /// The task with this number works in the same files.
     Files(u32),
+    /// The project's budget is used up.
+    Budget,
 }
 
 /// What the person decided about a task.
@@ -222,6 +286,14 @@ pub enum TaskError {
         /// Its name.
         provider: String,
     },
+    /// The provider has no price, and there is a budget in dollars alone,
+    /// which would not see what it costs.
+    NoPrice {
+        /// Its name.
+        provider: String,
+    },
+    /// There is a budget, and the application counts no usage.
+    NobodyCounts,
     /// The chat would go to somebody new. Ask the person, and say
     /// [`agreed`](OpenTask::agreed) when they do.
     NewPlace(Box<NewPlace>),
@@ -291,6 +363,14 @@ impl fmt::Display for TaskError {
                 f,
                 "the provider '{provider}' is not among those that may see this project"
             ),
+            Self::NoPrice { provider } => write!(
+                f,
+                "the provider '{provider}' has no price, so a budget in dollars would not see \
+                 what it costs: give it a price, or set the budget in tokens too"
+            ),
+            Self::NobodyCounts => {
+                f.write_str("there is a budget, and this program doesn't count what is used")
+            }
             Self::NewPlace(_) => {
                 f.write_str("the task's chat would be sent to a provider that has not seen it")
             }

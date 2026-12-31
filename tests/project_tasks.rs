@@ -6,9 +6,11 @@ use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use acton_ai::accounting::Allowance;
 use acton_ai::agents::{AgentFile, AgentFolders, AgentKeeper, SaveAgent, SaveAgentTo};
 use acton_ai::agreements::Agreements;
 use acton_ai::approval::desk::Answer;
+use acton_ai::config::conversation::ConversationChoice;
 use acton_ai::config::{
     ActonAIConfig, Caller, ChangeSettings, SandboxFileConfig, SettingChange, SettingsOutcome,
 };
@@ -17,11 +19,12 @@ use acton_ai::memory::{DeleteSession, InitMemoryStore, MemoryStore, PersistenceC
 use acton_ai::prelude::*;
 use acton_ai::projects::work::{
     FollowUp, HandOut, LeaveProject, LookAtTask, LookAtTasks, OpenTask, ProjectView, ProjectWork,
-    QueuedFor, RenameTask, Settle, SettleTask, StartTask, StopTask, Task, TaskError, TaskNow,
-    TaskRuns, TaskStage, WatchTasks, WorkConfig,
+    QueuedFor, RenameTask, SetTaskBudget, Settle, SettleTask, StartTask, StopTask, Task, TaskError,
+    TaskNow, TaskRuns, TaskStage, WatchTasks, WorkConfig,
 };
 use acton_ai::projects::{LookAtProjects, ProjectFile, ProjectKeeper, SaveProject, SaveProjectTo};
 use acton_ai::session::asked::AnswerCall;
+use acton_ai::session::choices::ChooseForConversation;
 use acton_ai::worktrees::{Change, MergeAs, WorktreeError};
 use serde_json::json;
 use tokio::time::timeout;
@@ -30,7 +33,7 @@ use tokio::time::timeout;
 const PATIENCE: Duration = Duration::from_secs(30);
 
 /// Does what the last thing it was told says: `write FILE TEXT`,
-/// `run COMMAND`, `wait`, or anything to say yes to.
+/// `run COMMAND`, `spend TOKENS`, `wait`, or anything to say yes to.
 #[derive(Debug, Default)]
 struct Model {
     /// The system prompt and the tools of each request.
@@ -74,6 +77,15 @@ impl LLMClient for Model {
         }
         let mut parts = words.splitn(3, ' ');
         Ok(match (parts.next(), parts.next(), parts.next()) {
+            (Some("spend"), Some(tokens), _) => {
+                let output_tokens = tokens.parse().expect("a number");
+                let usage = Usage {
+                    output_tokens,
+                    ..Usage::default()
+                };
+                LLMClientResponse::new(format!("Done: {words}"), StopReason::EndTurn)
+                    .with_usage(usage)
+            }
             (Some("wait"), ..) => std::future::pending().await,
             (Some("write"), Some(path), Some(content)) => {
                 calls("write_file", json!({ "path": path, "content": content }))
@@ -223,6 +235,7 @@ impl App {
             agent: agent.map(str::to_string),
             words: words.to_string(),
             writes: true,
+            budget: None,
         };
         self.work.ask(asked).await.expect("it answers").result
     }
@@ -444,6 +457,7 @@ async fn without_git_one_agent_writes_at_a_time_and_asks() {
         agent: None,
         words: "hello".to_string(),
         writes: false,
+        budget: None,
     };
     let looks = app.work.ask(looks).await.expect("it answers").result;
     app.answered(looks.expect("handed out").number).await;
@@ -799,5 +813,226 @@ async fn once_changes_are_refused_no_task_makes_one() {
     app.once(refused).await;
     assert_eq!(app.change(1).await.expect("it is read").files.len(), 1);
     assert_eq!(app.change(2).await.expect("it is read").files, []);
+    app.ends().await;
+}
+
+const fn tokens(most: u64) -> Allowance {
+    Allowance {
+        microusd: None,
+        tokens: Some(most),
+    }
+}
+
+impl App {
+    async fn hands_out(&self, words: &str) -> u32 {
+        let task = self.hand_out(Some("builder"), words).await;
+        task.expect("it is handed out").number
+    }
+
+    /// Why the last answer of a task failed.
+    async fn failed(&self, number: u32) -> String {
+        let why = |view: &ProjectView| match &view.task(number)?.task.stage {
+            TaskStage::Failed { why } => Some(why.clone()),
+            _ => None,
+        };
+        let view = self.once(|view| why(view).is_some()).await;
+        why(&view).expect("it failed")
+    }
+
+    async fn gives(&self, number: u32, budget: Option<Allowance>) -> Task {
+        let given = self.work.ask(SetTaskBudget { number, budget }).await;
+        given.expect("it answers").result.expect("it is kept")
+    }
+
+    /// Writes something else into the project's file.
+    async fn changes(&self, change: impl FnOnce(&mut ProjectFile)) {
+        let looked = self.projects.ask(LookAtProjects).await;
+        let found = looked.expect("it answers").now;
+        let found = found.get("shop").expect("it is there").clone();
+        let mut project = found.project.clone();
+        change(&mut project);
+        let text = project.written_into(&found.text).expect("written");
+        let to = SaveProjectTo::Over(found.shown);
+        let saved = self.projects.ask(SaveProject { to, text }).await;
+        saved.expect("it answers").result.expect("it is saved");
+    }
+}
+
+#[tokio::test]
+async fn a_task_stops_at_its_budget_and_goes_on_when_that_is_raised() {
+    let machine = Machine::new();
+    let app = machine
+        .app(|project| project.task_budget = tokens(1_000))
+        .await;
+    let number = app.hands_out("spend 1200").await;
+    // A request that is alone may be larger than what is left.
+    app.answered(number).await;
+    let used = |view: &ProjectView| view.task(number).map(|one| one.spending.tokens);
+    let view = app.once(|view| used(view) == Some(1_200)).await;
+    let spending = view.task(number).expect("it is there").spending;
+    assert!(spending.is_used_up() && spending.budget == tokens(1_000));
+    assert_eq!(view.spending.tokens, 1_200);
+    assert!(!view.spending.is_used_up(), "the project has no budget");
+
+    app.follow_up(number, "spend 10").await.expect("it is told");
+    let why = app.failed(number).await;
+    assert!(
+        why.contains("the spending limit of task 1 is reached: 1200 of 1000 tokens"),
+        "{why}"
+    );
+
+    // Its own budget wins over what the project gives each.
+    let task = app.gives(number, Some(tokens(2_000))).await;
+    assert_eq!(task.budget, Some(tokens(2_000)));
+    app.follow_up(number, "spend 10").await.expect("it is told");
+    app.answered(number).await;
+    app.gives(number, None).await;
+    app.follow_up(number, "spend 10").await.expect("it is told");
+    app.failed(number).await;
+
+    // The project gives each more, also those that are open.
+    app.changes(|project| project.task_budget = tokens(5_000))
+        .await;
+    app.once(|view| {
+        view.task(number)
+            .is_some_and(|one| one.spending.budget == tokens(5_000))
+    })
+    .await;
+    app.follow_up(number, "spend 10").await.expect("it is told");
+    app.answered(number).await;
+
+    // What it used is with the task once it has stopped.
+    let task = app.stop(number).await.expect("it stops");
+    assert_eq!(task.spent.providers["near"].output_tokens, 1_220);
+    assert_eq!(used(&app.look().await), Some(1_220));
+    app.ends().await;
+}
+
+#[tokio::test]
+async fn no_task_begins_once_the_project_s_budget_is_used_up() {
+    let machine = Machine::new();
+    let app = machine.app(|project| project.budget = tokens(1_000)).await;
+    let first = app.hands_out("spend 1200").await;
+    app.answered(first).await;
+    let second = app.hands_out("spend 30").await;
+    let waits = |view: &ProjectView| {
+        let now = view.task(second).map(|one| one.now.clone());
+        now == Some(TaskNow::Queued(QueuedFor::Budget))
+    };
+    let view = app.once(waits).await;
+    assert!(view.spending.is_used_up());
+    // One that is open is refused, whatever it may use itself.
+    app.follow_up(first, "spend 10").await.expect("it is told");
+    let why = app.failed(first).await;
+    assert!(
+        why.contains("the spending limit of the project Shop"),
+        "{why}"
+    );
+
+    app.changes(|project| project.budget = tokens(1_250)).await;
+    app.answered(second).await;
+    let view = app.once(|view| view.spending.tokens == 1_230).await;
+    assert_eq!(view.spending.budget, tokens(1_250));
+    app.ends().await;
+}
+
+#[tokio::test]
+async fn what_tasks_used_counts_after_a_restart_and_in_other_programs() {
+    let machine = Machine::new();
+    let app = machine.app(|project| project.budget = tokens(1_000)).await;
+    app.hands_out("spend 600").await;
+    app.answered(1).await;
+    app.ends().await;
+
+    let app = machine.app(|_| {}).await;
+    let view = app.look().await;
+    let one = view.task(1).expect("it is there").spending;
+    assert_eq!(one.tokens, 600);
+    // The project's own is told in a moment.
+    app.once(|view| view.spending.tokens == 600).await;
+    // It counts on from there, once.
+    app.follow_up(1, "spend 100").await.expect("it is told");
+    app.answered(1).await;
+    app.once(|view| view.spending.tokens == 700).await;
+
+    // Another program has the same project open, and uses the rest.
+    let other = machine.app(|_| {}).await;
+    other.hands_out("spend 500").await;
+    other.answered(2).await;
+    other.stop(2).await.expect("it stops");
+    app.look().await;
+    let view = app.once(|view| view.spending.is_used_up()).await;
+    // What is open here is in its file when it stops, or seconds later.
+    assert_eq!(view.spending.tokens, 1_200);
+    app.stop(1).await.expect("it stops");
+    app.once(|view| view.spending.tokens == 1_200).await;
+    other.look().await;
+    other.once(|view| view.spending.tokens == 1_200).await;
+    other.ends().await;
+    app.ends().await;
+}
+
+#[tokio::test]
+async fn tasks_near_the_budget_take_turns_and_go_over_it_by_one_request_at_most() {
+    let machine = Machine::new();
+    let app = machine
+        .app(|project| {
+            project.tasks_at_once = Some(4);
+            // Each request may use 4,096 tokens for its answer.
+            project.budget = tokens(10_000);
+        })
+        .await;
+    for _ in 0..4 {
+        app.hands_out("spend 4000").await;
+    }
+    let is_done = |view: &ProjectView| {
+        let mut ends = view.tasks.iter().map(|one| match &one.task.stage {
+            TaskStage::Answered { .. } => true,
+            TaskStage::Failed { why } => why.contains("the project Shop"),
+            _ => one.now == TaskNow::Queued(QueuedFor::Budget),
+        });
+        ends.len() == 4 && ends.all(|ended| ended) && view.spending.is_used_up()
+    };
+    let view = app.once(is_done).await;
+    assert_eq!(
+        view.spending.tokens, 12_000,
+        "three went, and not the fourth"
+    );
+    app.ends().await;
+}
+
+#[tokio::test]
+async fn a_budget_in_dollars_needs_a_price_or_a_provider_on_this_machine() {
+    let machine = Machine::new();
+    let budget = Allowance {
+        microusd: Some(1_000_000),
+        tokens: None,
+    };
+    let app = machine.app(|project| project.budget = budget).await;
+    let provider = "mine".to_string();
+    assert_eq!(
+        app.hand_out(None, "look").await,
+        Err(TaskError::NoPrice { provider })
+    );
+    app.hands_out("spend 500").await;
+    app.answered(1).await;
+    let view = app.once(|view| view.spending.tokens == 500).await;
+    assert!(view.spending.is_unpriced && view.spending.microusd == 0);
+
+    // Its chat goes on with another provider, whose cost nobody would see.
+    let runs = app.open(1).await.expect("it is open");
+    let chat = runs.session.running().await.expect("it runs");
+    let moves = ConversationChoice::provider_named("mine");
+    let place = app.ai.provider_info("mine").expect("it is there").location;
+    let moves = ChooseForConversation::new(moves).agreed_to(place);
+    chat.ask(moves).await.expect("it answers");
+    app.follow_up(1, "spend 10").await.expect("it is told");
+    let why = app.failed(1).await;
+    assert!(why.contains("the provider 'mine' has no price"), "{why}");
+    app.changes(|project| project.budget.tokens = Some(1_000))
+        .await;
+    app.once(|view| view.spending.budget.tokens.is_some()).await;
+    app.follow_up(1, "spend 10").await.expect("it is told");
+    app.answered(1).await;
     app.ends().await;
 }

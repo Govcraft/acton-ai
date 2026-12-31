@@ -1038,8 +1038,10 @@ async fn nothing_new_begins_while_a_cut_off_merge_cannot_be_settled() {
         matches!(&not, Err(NotMerged::Failed(why)) if is_cut(why)),
         "{not:?}"
     );
-    let not = running.throw_away(&tree, Some(&change.id)).await;
-    assert!(not.as_ref().is_err_and(is_cut), "{not:?}");
+    for named in [Some(&change.id), None] {
+        let not = running.throw_away(&tree, named).await;
+        assert!(not.as_ref().is_err_and(is_cut), "{not:?}");
+    }
 
     std::fs::remove_file(&lock).expect("the other one is done");
     running.make().await.expect("made");

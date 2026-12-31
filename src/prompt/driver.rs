@@ -283,7 +283,7 @@ impl TurnDriver {
             return true;
         };
         let providers = self.candidates.iter();
-        let asked = providers.map(|(name, _)| check_budget(&books.accountant, name));
+        let asked = providers.map(|(name, _)| check_budget(books, name));
         let answers = futures::future::join_all(asked).await;
         answers.iter().any(Result::is_ok)
     }
@@ -405,7 +405,7 @@ impl TurnDriver {
         }
 
         if let Some(books) = &self.books {
-            check_budget(&books.accountant, name)
+            check_budget(books, name)
                 .await
                 .map_err(Unserved::Rejected)?;
         }

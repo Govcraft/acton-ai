@@ -426,6 +426,31 @@ pub enum ActonAIErrorKind {
     /// [`PromptBuilder::wait_for_room`](crate::prompt::PromptBuilder::wait_for_room).
     /// [`ActonAIError::is_budget_exceeded`] is true for this kind too.
     OthersOnTheirWay(RoomTaken),
+    /// What a part of the work may use is used up, such as a task of a
+    /// [project](crate::projects::work), so the request was refused before
+    /// it was sent.
+    ///
+    /// The caps of the configuration are not the reason. Whoever has the
+    /// work in hand raises the limit.
+    /// [`ActonAIError::is_budget_exceeded`] is true for this kind too.
+    AllowanceSpent {
+        /// Whose limit it is, as a person calls it, and what it is counted
+        /// in.
+        cap: CapOn,
+        /// The limit.
+        limit: u64,
+        /// What is spent of it.
+        spent: u64,
+    },
+    /// A part of the work has a limit in dollars alone, and the provider has
+    /// no price, so the limit would not see what it costs. The request was
+    /// refused before it was sent.
+    AllowanceNeedsPrice {
+        /// Whose limit it is, as a person calls it.
+        allowance: String,
+        /// The provider.
+        provider: String,
+    },
     /// The turn used every tool round it was allowed and the model still
     /// had not finished.
     ///
@@ -1049,6 +1074,7 @@ impl ActonAIError {
                 | ActonAIErrorKind::TokenCapWouldBeExceeded { .. }
                 | ActonAIErrorKind::SignInTokenCapReached { .. }
                 | ActonAIErrorKind::SignInTokenCapWouldBeExceeded { .. }
+                | ActonAIErrorKind::AllowanceSpent { .. }
                 | ActonAIErrorKind::OthersOnTheirWay(_)
         )
     }
@@ -1058,7 +1084,9 @@ impl ActonAIError {
     pub fn class(&self) -> FailureClass {
         use ActonAIErrorKind as Kind;
         match &self.kind {
-            Kind::Configuration { .. } | Kind::PricesMissing { .. } => FailureClass::Configuration,
+            Kind::Configuration { .. }
+            | Kind::PricesMissing { .. }
+            | Kind::AllowanceNeedsPrice { .. } => FailureClass::Configuration,
             Kind::SignInRequired { .. } => FailureClass::SignInRequired,
             Kind::ProviderError { .. }
             | Kind::StreamError { .. }
@@ -1069,6 +1097,7 @@ impl ActonAIError {
             | Kind::TokenCapWouldBeExceeded { .. }
             | Kind::SignInTokenCapReached { .. }
             | Kind::SignInTokenCapWouldBeExceeded { .. }
+            | Kind::AllowanceSpent { .. }
             | Kind::OthersOnTheirWay(_)
             | Kind::ToolRoundsExceeded { .. }
             | Kind::ToolCallCutOff {
@@ -1294,18 +1323,28 @@ impl fmt::Display for ActonAIError {
 }
 
 /// Says why a request does not fit beside those on their way.
-fn write_room_taken(f: &mut fmt::Formatter<'_>, taken: &RoomTaken) -> fmt::Result {
-    let whose = match &taken.cap {
+/// What a cap is on, as a person calls it.
+fn whose(cap: &CapOn) -> String {
+    match cap {
         CapOn::Dollars(scope) => scope.to_string(),
         CapOn::Tokens(provider) => format!("provider `{provider}`"),
+        CapOn::AllowanceDollars(name) | CapOn::AllowanceTokens(name) => name.clone(),
         // The one cap that providers share is the ChatGPT sign-in's.
         _ => "the ChatGPT sign-in".to_string(),
-    };
+    }
+}
+
+const fn is_in_dollars(cap: &CapOn) -> bool {
+    matches!(cap, CapOn::Dollars(_) | CapOn::AllowanceDollars(_))
+}
+
+fn write_room_taken(f: &mut fmt::Formatter<'_>, taken: &RoomTaken) -> fmt::Result {
+    let whose = whose(&taken.cap);
     write!(
         f,
         "other requests on their way could use up what is left under the cap for {whose}: "
     )?;
-    if matches!(taken.cap, CapOn::Dollars(_)) {
+    if is_in_dollars(&taken.cap) {
         write!(
             f,
             "{} is spent, they could cost up to {} and this request up to {}, against a {} cap",
@@ -1442,6 +1481,26 @@ impl ActonAIError {
                      request was refused before it was sent",
                 )
             }
+            ActonAIErrorKind::AllowanceSpent { cap, limit, spent } => {
+                let whose = whose(cap);
+                write!(f, "the spending limit of {whose} is reached: ")?;
+                if is_in_dollars(cap) {
+                    let (spent, limit) = (Usd::from_microusd(*spent), Usd::from_microusd(*limit));
+                    write!(f, "{spent} of {limit} is spent")?;
+                } else {
+                    write!(f, "{spent} of {limit} tokens are used")?;
+                }
+                write!(f, "; the request was refused before it was sent")
+            }
+            ActonAIErrorKind::AllowanceNeedsPrice {
+                allowance,
+                provider,
+            } => write!(
+                f,
+                "the spending limit of {allowance} is in dollars, and the provider '{provider}' has \
+                 no price, so the limit would not see what it costs. Give the provider a price, \
+                 or set a limit in tokens too"
+            ),
             ActonAIErrorKind::OthersOnTheirWay(taken) => write_room_taken(f, taken),
             ActonAIErrorKind::ToolRoundsExceeded { limit } => {
                 write!(

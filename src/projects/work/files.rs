@@ -15,6 +15,7 @@ use acton_reactive::prelude::*;
 
 use super::task::{Task, TaskStage};
 use super::TaskError;
+use crate::accounting::{Allowance, SpendCarried};
 use crate::owner_only;
 use crate::tell;
 use crate::types::{ConversationId, WorktreeId};
@@ -81,6 +82,10 @@ pub(super) enum Changed {
     /// Its chat begins.
     Begins(ConversationId),
     Title(String),
+    /// It may use this.
+    Budget(Option<Allowance>),
+    /// It used this as well.
+    Spent(SpendCarried),
 }
 
 /// The task as its file says from now on.
@@ -264,6 +269,7 @@ fn make_change(folder: &Path, number: u32, change: Changed) -> Result<Task, Task
     match change {
         Changed::Nothing => {}
         Changed::Title(title) => task.title = title,
+        Changed::Spent(more) => task.spent.add(&more),
         _ if task.stage.is_over() => return Err(TaskError::IsOver),
         Changed::Stage(stage) => {
             task.stage = stage;
@@ -275,6 +281,7 @@ fn make_change(folder: &Path, number: u32, change: Changed) -> Result<Task, Task
                 task.stage = stage;
             }
         }
+        Changed::Budget(budget) => task.budget = budget,
         Changed::Worktree(worktree) => task.worktree = Some(worktree),
         Changed::Begins(conversation) => {
             task.conversation = Some(conversation);
@@ -306,6 +313,8 @@ pub(super) mod tests {
             worktree: None,
             chat: "shop".to_string(),
             conversation: None,
+            budget: None,
+            spent: SpendCarried::new(),
             made_at: 0,
             stage: TaskStage::Waiting,
             ends_as: None,

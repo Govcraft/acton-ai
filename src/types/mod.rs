@@ -7,6 +7,7 @@
 
 mod agent_file_id;
 mod agent_id;
+mod allowance_id;
 mod batch_id;
 mod change_id;
 mod check_id;
@@ -34,6 +35,7 @@ mod worktree_id;
 
 pub use agent_file_id::{AgentFileId, InvalidAgentFileId};
 pub use agent_id::{AgentId, InvalidAgentId};
+pub(crate) use allowance_id::AllowanceId;
 pub use batch_id::{BatchId, InvalidBatchId};
 pub use change_id::{ChangeId, InvalidChangeId};
 pub use check_id::{CheckId, InvalidCheckId};

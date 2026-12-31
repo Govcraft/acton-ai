@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 use serde_yaml::Value;
 
+use crate::accounting::{dollars_to_microusd, Allowance};
 use crate::agents::is_name;
 use crate::front_matter::{self, is_line, is_same_text, scalar, NoSettings, Parts};
 
@@ -15,8 +16,12 @@ const TEAM: &str = "team";
 const PROVIDERS: &str = "providers";
 const TASKS_AT_ONCE: &str = "tasks_at_once";
 const WORKTREES: &str = "worktrees";
+const BUDGET_USD: &str = "budget_usd";
+const BUDGET_TOKENS: &str = "budget_tokens";
+const TASK_BUDGET_USD: &str = "task_budget_usd";
+const TASK_BUDGET_TOKENS: &str = "task_budget_tokens";
 /// Every setting that is known here, in the order a new file gets them.
-const KNOWN: [&str; 7] = [
+const KNOWN: [&str; 11] = [
     NAME,
     GOAL,
     FOLDERS,
@@ -24,6 +29,10 @@ const KNOWN: [&str; 7] = [
     PROVIDERS,
     TASKS_AT_ONCE,
     WORKTREES,
+    BUDGET_USD,
+    BUDGET_TOKENS,
+    TASK_BUDGET_USD,
+    TASK_BUDGET_TOKENS,
 ];
 
 /// The most characters of a name, which stands in lists.
@@ -32,6 +41,8 @@ const MOST_IN_A_NAME: usize = 100;
 const MOST_IN_A_GOAL: usize = 1024;
 /// The most tasks that one project may have at work.
 const MOST_AT_ONCE: u8 = 16;
+/// The most dollars a budget can have. More is a slip of the keyboard.
+const MOST_DOLLARS: f64 = 1_000_000.0;
 
 /// What a project is, as its file says.
 ///
@@ -79,6 +90,12 @@ pub struct ProjectFile {
     /// [worktree](crate::worktrees) of its own. It does unless the file says
     /// `worktrees: false`.
     pub worktrees: bool,
+    /// What all of its tasks together may use, from the first one on. No
+    /// task begins once that is used up, and no request is sent. Raise it to
+    /// go on.
+    pub budget: Allowance,
+    /// What each task may use that was given no budget of its own.
+    pub task_budget: Allowance,
     /// What everybody who works on it is told.
     pub instructions: String,
     /// The settings in the file that mean nothing here, by name. They stay
@@ -99,6 +116,8 @@ impl ProjectFile {
             providers: None,
             tasks_at_once: None,
             worktrees: true,
+            budget: Allowance::default(),
+            task_budget: Allowance::default(),
             instructions: String::new(),
             unknown: Vec::new(),
         }
@@ -223,6 +242,10 @@ impl ProjectFile {
             PROVIDERS => self.providers = Some(front_matter::list_in(value)?),
             TASKS_AT_ONCE => self.tasks_at_once = Some(value.as_u64()?.try_into().ok()?),
             WORKTREES => self.worktrees = value.as_bool()?,
+            BUDGET_USD => self.budget.microusd = Some(dollars_in(value)?),
+            BUDGET_TOKENS => self.budget.tokens = Some(value.as_u64()?),
+            TASK_BUDGET_USD => self.task_budget.microusd = Some(dollars_in(value)?),
+            TASK_BUDGET_TOKENS => self.task_budget.tokens = Some(value.as_u64()?),
             _ => return None,
         }
         Some(())
@@ -242,6 +265,10 @@ impl ProjectFile {
             PROVIDERS => self.providers.as_deref().map(front_matter::list),
             TASKS_AT_ONCE => self.tasks_at_once.map(|most| most.to_string()),
             WORKTREES => (!self.worktrees).then(|| false.to_string()),
+            BUDGET_USD => self.budget.microusd.map(dollars),
+            BUDGET_TOKENS => self.budget.tokens.map(|most| most.to_string()),
+            TASK_BUDGET_USD => self.task_budget.microusd.map(dollars),
+            TASK_BUDGET_TOKENS => self.task_budget.tokens.map(|most| most.to_string()),
             _ => None,
         }
     }
@@ -259,6 +286,8 @@ impl ProjectFile {
         let is_provider = |name: &String| is_text(name, usize::MAX) && !name.contains("://");
         let agents = self.team.iter().flatten();
         let providers = self.providers.iter().flatten();
+        // Nothing can be done for nothing, so a zero is a mistake.
+        let is_some = |most: Option<u64>| most != Some(0);
         let checks = [
             (NAME, is_text(&self.name, MOST_IN_A_NAME)),
             (
@@ -272,6 +301,10 @@ impl ProjectFile {
                 TASKS_AT_ONCE,
                 (self.tasks_at_once).is_none_or(|most| (1..=MOST_AT_ONCE).contains(&most)),
             ),
+            (BUDGET_USD, is_some(self.budget.microusd)),
+            (BUDGET_TOKENS, is_some(self.budget.tokens)),
+            (TASK_BUDGET_USD, is_some(self.task_budget.microusd)),
+            (TASK_BUDGET_TOKENS, is_some(self.task_budget.tokens)),
         ];
         let wrong = checks.into_iter().find(|(_, is_right)| !is_right);
         wrong.map(|(setting, _)| setting)
@@ -302,6 +335,26 @@ impl ProjectFile {
     }
 }
 
+/// An amount in dollars, in micro-USD.
+fn dollars_in(value: &Value) -> Option<u64> {
+    let dollars = value.as_f64()?;
+    (0.0..=MOST_DOLLARS)
+        .contains(&dollars)
+        .then(|| dollars_to_microusd(dollars))
+}
+
+/// An amount in micro-USD as a person writes it in dollars: `5`, `2.50`.
+fn dollars(microusd: u64) -> String {
+    let (whole, rest) = (microusd / 1_000_000, microusd % 1_000_000);
+    match rest {
+        0 => whole.to_string(),
+        cents if cents % 10_000 == 0 => format!("{whole}.{:02}", cents / 10_000),
+        rest => format!("{whole}.{rest:06}")
+            .trim_end_matches('0')
+            .to_string(),
+    }
+}
+
 const fn takes(setting: &str) -> ProjectTakes {
     match setting.as_bytes() {
         b"folders" => ProjectTakes::Folders,
@@ -309,6 +362,8 @@ const fn takes(setting: &str) -> ProjectTakes {
         b"providers" => ProjectTakes::Providers,
         b"tasks_at_once" => ProjectTakes::Number { most: MOST_AT_ONCE },
         b"worktrees" => ProjectTakes::YesOrNo,
+        b"budget_usd" | b"task_budget_usd" => ProjectTakes::Dollars,
+        b"budget_tokens" | b"task_budget_tokens" => ProjectTakes::Tokens,
         _ => ProjectTakes::Line,
     }
 }
@@ -367,6 +422,10 @@ pub enum ProjectTakes {
     },
     /// `true` or `false`.
     YesOrNo,
+    /// An amount in dollars, more than nothing.
+    Dollars,
+    /// A number of tokens, from 1 on.
+    Tokens,
 }
 
 impl From<ProjectFileErrorKind> for ProjectFileError {
@@ -404,6 +463,8 @@ impl fmt::Display for ProjectTakes {
             }
             Self::Number { most } => write!(f, "a whole number from 1 to {most}"),
             Self::YesOrNo => f.write_str("true or false"),
+            Self::Dollars => f.write_str("an amount in dollars, such as 5 or 2.50"),
+            Self::Tokens => f.write_str("a number of tokens, such as 2000000"),
         }
     }
 }
@@ -450,6 +511,9 @@ folders:
 team: builder, reviewer
 providers: [local, chatgpt/gpt-6-luna]
 tasks_at_once: 3
+budget_usd: 20.0
+task_budget_usd: 2.5
+task_budget_tokens: 2000000
 links: [paper.pdf]
 ---
 
@@ -467,6 +531,10 @@ One change for each pull request.
         assert!(project.has_on_its_team("builder") && !project.has_on_its_team("scout"));
         assert_eq!(project.tasks_at_once, Some(3));
         assert!(project.worktrees);
+        let all = (project.budget.microusd, project.budget.tokens);
+        assert_eq!(all, (Some(20_000_000), None));
+        let each = (project.task_budget.microusd, project.task_budget.tokens);
+        assert_eq!(each, (Some(2_500_000), Some(2_000_000)));
         assert_eq!(project.instructions, "One change for each pull request.");
         assert_eq!(project.unknown, ["links"]);
 
@@ -514,6 +582,16 @@ One change for each pull request.
                 "worktrees: often",
                 "line 2: `worktrees` takes true or false",
             ),
+            (
+                "budget_usd: 0",
+                "line 2: `budget_usd` takes an amount in dollars",
+            ),
+            ("budget_usd: -1", "line 2: `budget_usd` takes an amount"),
+            ("task_budget_usd: .nan", "line 2: `task_budget_usd` takes"),
+            (
+                "task_budget_tokens: 1.5",
+                "line 2: `task_budget_tokens` takes a number of tokens",
+            ),
             ("team: [a", "line 2: the settings can't be read"),
         ] {
             let error = ProjectFile::parse(&format!("---\n{line}\n---\n"), "x");
@@ -533,6 +611,8 @@ One change for each pull request.
         project.folders.truncate(1);
         project.team = None;
         project.worktrees = false;
+        project.budget.microusd = Some(22_250_000);
+        project.task_budget.tokens = None;
         let changed = project.written_into(STATS).expect("written");
         assert_eq!(
             changed,
@@ -544,6 +624,8 @@ folders: [~/code/stats-lib]
 providers: [local, chatgpt/gpt-6-luna]
 tasks_at_once: 3
 worktrees: false
+budget_usd: 22.25
+task_budget_usd: 2.5
 links: [paper.pdf]
 ---
 
@@ -567,8 +649,13 @@ One change for each pull request.
         );
         project.folders = vec!["~/tea, shop".into(), "~".into()];
         project.providers = Some(Vec::new());
+        project.budget.microusd = Some(1);
+        project.task_budget.microusd = Some(1_500_100);
+        project.task_budget.tokens = Some(u64::MAX);
         project.instructions = "Be kind.\n\n---\nAnd brief.".to_string();
         let text = project.to_text().expect("written");
+        assert!(text.contains("\nbudget_usd: 0.000001\n"), "{text}");
+        assert!(text.contains("\ntask_budget_usd: 1.5001\n"), "{text}");
         assert_eq!(ProjectFile::parse(&text, "x"), Ok(project.clone()));
 
         project.folders = vec!["tea".into()];

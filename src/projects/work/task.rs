@@ -5,6 +5,7 @@ use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
 
+use crate::accounting::{Allowance, SpendCarried};
 use crate::types::{ConversationId, ProjectTaskId, WorktreeId};
 
 /// The most characters of a title that is made of what was asked.
@@ -40,6 +41,13 @@ pub struct Task {
     pub chat: String,
     /// The chat, once it began.
     pub conversation: Option<ConversationId>,
+    /// What it may use. `None` for what the project gives each task.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget: Option<Allowance>,
+    /// What its agent used so far, by provider. While it works, a program
+    /// adds to this every few seconds.
+    #[serde(default, skip_serializing_if = "SpendCarried::is_empty")]
+    pub spent: SpendCarried,
     /// When it was handed out, in seconds since 1970.
     pub(super) made_at: u64,
     /// How far it is.

@@ -15,9 +15,11 @@ use super::files::{AddTask, ChangeTask, Changed, ReadTasks, TaskKept};
 use super::runs::{release, GIT_LIMIT};
 use super::task::{title_of, Task, TaskStage};
 use super::{HandOut, Settle, TaskError, WorkConfig};
+use crate::accounting::{Allowance, SpendCarried};
 use crate::agents::{AgentsLooked, ChosenAgent, LookAtAgents};
 use crate::memory::{ClaimSession, ListChats, OpenIn, SessionClaim};
-use crate::projects::FoundProject;
+use crate::projects::{FoundProject, ProjectFile};
+use crate::providers::ProviderLocation;
 use crate::tell;
 use crate::types::{ChangeId, ProjectTaskId, WorktreeId};
 use crate::worktrees::{
@@ -70,6 +72,7 @@ pub(super) async fn hand_out(
     if !project.project.may_be_seen_by(&provider) {
         return Err(TaskError::MayNotSee { provider });
     }
+    how.can_count(&project.project, asked.budget, &provider)?;
     let secrets = how.ai.secrets().await;
     let words = secrets.taken_out_of(&asked.words);
     let words = words.unwrap_or(asked.words);
@@ -86,6 +89,8 @@ pub(super) async fn hand_out(
         worktree: None,
         chat: project.key.clone(),
         conversation: None,
+        budget: asked.budget,
+        spent: SpendCarried::new(),
         made_at: u64::try_from(made_at).unwrap_or(0),
         stage: TaskStage::Waiting,
         ends_as: None,
@@ -99,6 +104,33 @@ pub(super) async fn hand_out(
 }
 
 impl WorkConfig {
+    /// Whether the limits on a task hold with `provider`: somebody counts,
+    /// and what it costs is known where dollars are all that is counted.
+    ///
+    /// A further model that nothing asked for yet is told when it is used.
+    fn can_count(
+        &self,
+        project: &ProjectFile,
+        budget: Option<Allowance>,
+        provider: &str,
+    ) -> Result<(), TaskError> {
+        let limits = [budget.unwrap_or(project.task_budget), project.budget];
+        if limits.iter().all(Allowance::is_unlimited) {
+            return Ok(());
+        }
+        if self.ai.accountant().is_none() {
+            return Err(TaskError::NobodyCounts);
+        }
+        let info = self.ai.provider_info(provider);
+        let costs = info.is_some_and(|info| info.location != ProviderLocation::ThisMachine);
+        let is_blind = costs && !self.ai.is_priced(provider);
+        if is_blind && limits.iter().any(Allowance::needs_prices) {
+            let provider = provider.to_string();
+            return Err(TaskError::NoPrice { provider });
+        }
+        Ok(())
+    }
+
     pub(super) async fn look(
         &self,
         files: &ActorHandle,

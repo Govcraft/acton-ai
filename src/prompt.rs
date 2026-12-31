@@ -38,6 +38,7 @@
 //!     .await?;
 //! ```
 
+use crate::accounting::allowances::{CheckUnder, ReserveUnder};
 use crate::accounting::{Books, BudgetDecision, CheckBudget, ReleaseBudget, ReserveBudget};
 use crate::audit::{RecordTurn, RecordTurnDurably, TurnAuditOutcome, TurnRecord};
 use crate::checkpoint::{
@@ -2818,7 +2819,7 @@ impl CompactionGate {
         // than erroring the turn: the caller's own dispatch will run the same
         // check and produce the caller-facing answer.
         if let Some(books) = &self.books {
-            if let Err(error) = check_budget(&books.accountant, &self.provider_name).await {
+            if let Err(error) = check_budget(books, &self.provider_name).await {
                 tracing::warn!(
                     error = %error,
                     "budget refused the summarization request; \
@@ -2977,6 +2978,7 @@ fn outcome_for(error: &ActonAIError) -> &'static str {
         | Kind::TokenCapWouldBeExceeded { .. }
         | Kind::SignInTokenCapReached { .. }
         | Kind::SignInTokenCapWouldBeExceeded { .. }
+        | Kind::AllowanceSpent { .. }
         | Kind::OthersOnTheirWay(_) => "budget_exceeded",
         Kind::ToolRoundsExceeded { .. } => "tool_rounds_exceeded",
         // A team watching a fleet wants these apart from the round limit:
@@ -2984,7 +2986,9 @@ fn outcome_for(error: &ActonAIError) -> &'static str {
         Kind::NoProgress { .. } => "no_progress",
         Kind::EmptyAnswer { .. } => "empty_answer",
         Kind::ToolCallCutOff { .. } => "tool_call_cut_off",
-        Kind::Configuration { .. } | Kind::PricesMissing { .. } => "configuration",
+        Kind::Configuration { .. }
+        | Kind::PricesMissing { .. }
+        | Kind::AllowanceNeedsPrice { .. } => "configuration",
         Kind::LaunchFailed { .. } => "launch_failed",
         Kind::PromptFailed { .. } => "prompt_failed",
         Kind::StreamError { .. } => "stream_error",
@@ -3011,9 +3015,11 @@ fn outcome_for(error: &ActonAIError) -> &'static str {
 /// the round trip to a local actor. A denial names the scope that has to
 /// change; unpriced usage is reported as the configuration problem it is,
 /// naming the providers to price and the flag that accepts the blind spot.
-async fn check_budget(accountant: &ActorHandle, provider: &str) -> Result<(), ActonAIError> {
-    let decision = accountant
-        .ask(CheckBudget::for_provider(provider))
+async fn check_budget(books: &Books, provider: &str) -> Result<(), ActonAIError> {
+    let check = CheckBudget::for_provider(provider);
+    let decision = books
+        .accountant
+        .ask(CheckUnder(check, books.under(provider)))
         .await
         .map_err(|e| {
             ActonAIError::provider_error(format!(
@@ -3088,15 +3094,16 @@ pub(crate) async fn reserve_budget(
         key: request.correlation_id.to_string(),
         input_tokens: input_token_estimate(request),
     };
+    let under = books.under(provider);
     let answer = if let Some(room) = room {
-        let answer = room.ask(&books.accountant, reservation).await;
+        let answer = room.ask(&books.accountant, reservation, under).await;
         if matches!(answer, Err(AskError::NoReply)) {
             // The accountant stopped, and with it everything that waited.
             return Err(ActonAIError::runtime_shutdown());
         }
         answer
     } else {
-        books.accountant.ask(reservation).await
+        books.accountant.ask(ReserveUnder(reservation, under)).await
     };
     let decision = answer.map_err(|e| {
         ActonAIError::provider_error(format!(
@@ -3236,6 +3243,20 @@ fn refusal(decision: BudgetDecision) -> Result<(), ActonAIError> {
                 request_tokens,
             },
         )),
+        BudgetDecision::AllowanceSpent { cap, limit, spent } => Err(ActonAIError::new(
+            crate::error::ActonAIErrorKind::AllowanceSpent { cap, limit, spent },
+        )),
+        BudgetDecision::AllowanceNeedsPrice {
+            allowance,
+            provider,
+        } => Err(ActonAIError::new(
+            crate::error::ActonAIErrorKind::AllowanceNeedsPrice {
+                allowance,
+                provider,
+            },
+        )),
+        // Whoever closed it stopped the runtime first.
+        BudgetDecision::AllowanceClosed => Err(ActonAIError::runtime_shutdown()),
         BudgetDecision::OthersOnTheirWay(taken) => Err(ActonAIError::new(
             crate::error::ActonAIErrorKind::OthersOnTheirWay(taken),
         )),

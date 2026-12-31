@@ -3,7 +3,7 @@
 //! can still finish after a threshold is reached.
 
 use crate::pricing::{dollars_to_microusd, microusd_to_usd, PricingTable, Usd};
-use crate::room::RoomTaken;
+use crate::room::{CapOn, RoomTaken};
 use acton_llm::Usage;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -626,7 +626,7 @@ pub struct Spend {
     /// Providers that recorded usage no pricing could be found for, sorted.
     unpriced: Vec<String>,
     /// Tokens counted per provider, priced or not. See [`counted_tokens`].
-    tokens: BTreeMap<String, u64>,
+    pub(crate) tokens: BTreeMap<String, u64>,
 }
 
 /// The tokens a report counts for against a token cap: input, cached input
@@ -862,6 +862,27 @@ pub enum BudgetDecision {
     /// out if it were alone. [`room_taken`](crate::room_taken) decides it,
     /// and [`decide`] never returns it.
     OthersOnTheirWay(RoomTaken),
+    /// What the part of the work that the request belongs to may use is used
+    /// up. See [`Allowance::reached`](crate::Allowance::reached).
+    AllowanceSpent {
+        /// Which limit, and what it is counted in.
+        cap: CapOn,
+        /// The limit.
+        limit: u64,
+        /// What is spent of it.
+        spent: u64,
+    },
+    /// The part of the work that the request belongs to has a limit in
+    /// dollars alone, which would not see what the provider costs.
+    AllowanceNeedsPrice {
+        /// What a person calls the part of the work.
+        allowance: String,
+        /// The provider without a price.
+        provider: String,
+    },
+    /// The part of the work that the request belongs to is over, and nobody
+    /// counts for it any more.
+    AllowanceClosed,
     /// The budget keeps a ledger file and a write to it failed, so spend
     /// would be forgotten by the next process. [`decide`] never returns
     /// this; whoever owns the file does.
