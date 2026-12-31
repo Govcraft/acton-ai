@@ -507,7 +507,7 @@ mod tests {
         let providers = [here, far];
         let mut kept_here = chat("here", back.rows.clone());
         let own = ConversationSettings::default();
-        let own = own.running_as(&as_on(Some("here")), &providers);
+        let own = own.running_as(as_on(Some("here")), &providers);
         kept_here.settings.own = Arc::new(own.expect("it can"));
         assert_eq!(kept_here.sent_elsewhere_as(None, &providers), Some(place));
 

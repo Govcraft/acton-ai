@@ -16,6 +16,8 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use crate::agents::{AgentSource, RanAs};
+use crate::approval::make_safe;
 use crate::messages::Usage;
 use crate::record::{DecidedAlike, TurnReceipt, Verdict};
 use crate::types::TurnId;
@@ -229,6 +231,9 @@ impl Receipt {
         );
         let mut lines = vec![head];
 
+        if let Some(agent) = &self.took.agent {
+            lines.push(row("agent", said_of_agent(agent, home.as_deref())));
+        }
         for (index, by) in self.took.answered_by.iter().enumerate() {
             lines.push(row(
                 if index == 0 { "model" } else { "" },
@@ -387,6 +392,20 @@ const fn decided(verdict: Verdict) -> &'static str {
     }
 }
 
+/// Which agent answered, which version of it, and where its file is.
+fn said_of_agent(agent: &RanAs, home: Option<&Path>) -> Line {
+    let from = agent.from.as_ref().map(|from| {
+        let whose = match from.source {
+            AgentSource::Project => "the project's, ",
+            _ => "",
+        };
+        format!(" · {whose}{}", make_safe(&from_home(&from.path, home)))
+    });
+    let version = format!(" · version …{}", agent.id.short());
+    let about = [Some(version), from].into_iter().flatten();
+    Line::plain(make_safe(&agent.name)).with(Tone::Dim, about.collect::<String>())
+}
+
 /// A directory as a person would write it: `~` for their home.
 pub(super) fn from_home(directory: &Path, home: Option<&Path>) -> String {
     match home.and_then(|home| directory.strip_prefix(home).ok()) {
@@ -475,6 +494,7 @@ fn round_usd(microusd: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agents::{AgentFile, AgentFrom};
     use crate::approval::desk::DecidedBy;
     use crate::policy::Decider;
     use crate::record::{AnsweredBy, DecidedCall, Setup};
@@ -563,6 +583,29 @@ mod tests {
             ..Usage::default()
         };
         assert_eq!(tokens(&plain), "14,210 in · 1,932 out");
+    }
+
+    #[test]
+    fn an_agent_is_said_with_its_version_and_its_file() {
+        let agent = AgentFile::new("pirate", "Talks like one.");
+        let version = agent.id().short();
+        let at = home().join(".agents").join("agents").join("pirate.md");
+        let said = |source| {
+            let from: AgentFrom = serde_json::from_value(serde_json::json!({
+                "source": source,
+                "path": at,
+            }))
+            .expect("it reads");
+            said_of_agent(&RanAs::new(&agent, Some(from)), Some(&home())).text()
+        };
+        let place = from_home(&at, Some(&home()));
+        assert_eq!(
+            said("own"),
+            format!("pirate · version …{version} · {place}")
+        );
+        assert!(said("project").ends_with(&format!(" · the project's, {place}")));
+        let made_by_code = said_of_agent(&RanAs::new(&agent, None), None).text();
+        assert_eq!(made_by_code, format!("pirate · version …{version}"));
     }
 
     #[test]

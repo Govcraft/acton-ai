@@ -9,6 +9,7 @@ use serde_json::Value;
 
 use super::files::FilesCopy;
 use super::{RunSet, RunsConfig, SentWith, ToolsRun};
+use crate::agents::RanAs;
 use crate::case::text_of;
 use crate::config::{redact, ActonAIConfig, ApprovalMode, ToolPolicyFileConfig};
 use crate::facade::ActonAI;
@@ -35,6 +36,8 @@ pub(super) struct Sent {
     pub(super) sampling: Option<SamplingParams>,
     /// The most tool rounds the turn could take.
     pub(super) max_rounds: Option<usize>,
+    /// The agent it ran as.
+    pub(super) agent: Option<RanAs>,
 }
 
 impl Sent {
@@ -57,9 +60,11 @@ impl Sent {
         let max_rounds = meta["settings"]["max_tool_rounds"]
             .as_u64()
             .and_then(|rounds| usize::try_from(rounds).ok());
+        let agent = RanAs::of_meta(meta);
         let Some(first) = first else {
             return Self {
                 max_rounds,
+                agent,
                 ..Self::default()
             };
         };
@@ -83,6 +88,7 @@ impl Sent {
             system,
             sampling,
             max_rounds,
+            agent,
         }
     }
 }
@@ -155,6 +161,7 @@ impl From<&SentWith> for Sent {
             system: Some(next.system.clone().unwrap_or_default()),
             sampling: Some(next.sampling.clone()),
             max_rounds: Some(next.max_tool_rounds),
+            agent: next.agent.clone(),
         }
     }
 }

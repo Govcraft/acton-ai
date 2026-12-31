@@ -478,7 +478,7 @@ async fn a_question_that_was_stopped_on_its_way_has_the_news_of_who_answers() {
     agree().await;
     at_rest(&session, 2).await;
 
-    let pirate = ConversationChoice::agent(&AgentFile::new("pirate", "Talks like one."));
+    let pirate = ConversationChoice::agent(AgentFile::new("pirate", "Talks like one."));
     let taken = ChooseForConversation::new(pirate);
     let taken = chat(&session).await.ask(taken).await;
     assert_eq!(taken.expect("it answers"), ChoiceMade::Kept);

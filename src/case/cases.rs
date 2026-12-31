@@ -19,6 +19,7 @@ use super::{
     Expect, KeptCase, MadeCase, Observed, TakenId,
 };
 use crate::facade::ActonAI;
+use crate::memory::note::Noted;
 use crate::memory::SessionDeleted;
 use crate::messages::Usage;
 use crate::record::{ReadRecord, RecordsErrorKind, RunRecord, StoredRecord};
@@ -137,6 +138,9 @@ pub struct Proposal {
     /// How many of their results the case would hold a line for, because
     /// all of them were too much: see [`MadeCase::results_replaced`].
     pub results_replaced: usize,
+    /// What the case would hold that the model was told besides the person's
+    /// messages: see [`MadeCase::told`].
+    pub told: Vec<Noted>,
     /// What asking the model used, to show. It is on the books already.
     /// Nothing, for a check of the person's own.
     pub usage: Usage,
@@ -145,7 +149,7 @@ pub struct Proposal {
 impl Proposal {
     /// Of keeping `made`, a case made from `record`.
     fn of(check: CheckId, turn: TurnId, record: &RunRecord, made: MadeCase, usage: Usage) -> Self {
-        let carries = made.carries();
+        let (carries, told) = (made.carries(), made.told());
         let Case { id, expect, .. } = made.case;
         Self {
             check,
@@ -155,6 +159,7 @@ impl Proposal {
             expect,
             carries,
             results_replaced: made.results_replaced,
+            told,
             usage,
         }
     }

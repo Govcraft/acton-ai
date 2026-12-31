@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use acton_ai::again::{PlanTurn, RunPlan, RunsAgain, RunsConfig, StartRuns};
-use acton_ai::agents::AgentFile;
+use acton_ai::agents::{AgentFile, AgentFolders, AgentKeeper, AgentSource, LookAtAgents};
 use acton_ai::case::{Case, CaseOptions, Cases, CasesConfig, Said, Speaker};
 use acton_ai::config::conversation::ConversationChoice;
 use acton_ai::config::{ActonAIConfig, SandboxFileConfig};
@@ -16,7 +16,10 @@ use acton_ai::memory::{
     PersistenceConfig, COMPACTION_NOTICE, COMPACTION_PROMPT,
 };
 use acton_ai::prelude::*;
-use acton_ai::record::{KeepConversation, ReadRecord, RecordsConfig, RunRecord, TurnRecords};
+use acton_ai::record::{
+    KeepConversation, ReadRecord, RecordsConfig, RunRecord, Setup, SetupPart, TurnReceipt,
+    TurnRecords,
+};
 use acton_ai::session::back::{GoBack, WhereTo};
 use acton_ai::session::chat::{Clear, Submit, TryAgain, CLOSE_LIMIT};
 use acton_ai::session::choices::{ChoiceMade, ChooseForConversation};
@@ -354,6 +357,99 @@ async fn another_try_is_sent_what_the_first_was() {
         assert_eq!(app.model.last(), sent);
         assert_eq!((questions(&view).len(), noted(&view)), (number, 1));
     }
+    session.close(CLOSE_LIMIT).await;
+}
+
+/// The note would have to stand behind the question that is asked again.
+#[tokio::test]
+async fn another_try_as_somebody_else_is_told_with_the_message_after_it() {
+    let app = App::new().await;
+    let session = app.open().await;
+    say(&session, "one").await;
+    app.model.refuses.store(true, Ordering::SeqCst);
+    let rows = say(&session, "two").await.rows.len();
+    take(&session, Some(&agent("pirate", "Arrr."))).await;
+    chat(&session).await.send(TryAgain).await;
+    let done = |view: &View| view.turn.is_none() && view.rows.len() > rows;
+    once(&session, done).await;
+    assert_eq!(app.model.told(), [""; 0]);
+    // Its record names who answered, not who was asked at first.
+    assert_eq!(ran_as(&app.record(&session).await), Some("pirate".into()));
+
+    say(&session, "three").await;
+    assert_eq!(app.model.told().len(), 1);
+    session.close(CLOSE_LIMIT).await;
+}
+
+/// Who answered a turn, by its record.
+fn ran_as(record: &RunRecord) -> Option<String> {
+    let receipt = TurnReceipt::of(&TurnId::new(), record);
+    receipt.agent.map(|agent| agent.name)
+}
+
+#[tokio::test]
+async fn the_record_of_an_answer_names_its_agent_and_the_version_and_the_file() {
+    let app = App::new().await;
+    let folder = app.dir.path().join("own");
+    std::fs::create_dir_all(&folder).expect("a folder");
+    let file = folder.join("pirate.md");
+    let answers = AgentFolders::new(app.dir.path().join("answers.jsonl"));
+    let mut runtime = app.ai.runtime().clone();
+    let keeper = AgentKeeper::spawn(&mut runtime, answers.with_own_in(&folder)).await;
+    let write = async |says: &str| {
+        let text = format!("---\nname: pirate\ndescription: Talks.\n---\n{says}\n");
+        std::fs::write(&file, text).expect("a file");
+        let found = keeper.ask(LookAtAgents).await.expect("it answers").now;
+        ConversationChoice::agent(found.get("pirate").expect("it is there"))
+    };
+    let first = write("Arrr.").await;
+    let second = write("Arrr, matey.").await;
+    let session = app.open().await;
+    let mut seen = Vec::new();
+    for choice in [
+        Some(ConversationChoice::Agent(None)),
+        Some(first),
+        None,
+        Some(second),
+    ] {
+        if let Some(choice) = choice {
+            let choose = ChooseForConversation::new(choice);
+            let made = chat(&session).await.ask(choose).await;
+            assert_eq!(made.expect("it answers"), ChoiceMade::Kept);
+        }
+        say(&session, "how are you?").await;
+        seen.push(app.record(&session).await);
+    }
+    let agents: Vec<_> = seen
+        .iter()
+        .map(|record| TurnReceipt::of(&TurnId::new(), record).agent)
+        .collect();
+    let [None, Some(one), Some(same), Some(newer)] = &agents[..] else {
+        panic!("nobody, and then the pirate: {agents:?}");
+    };
+    assert_eq!((one, &*one.name), (same, "pirate"));
+    assert_eq!(newer.name, one.name);
+    assert_ne!(newer.id, one.id);
+    let from = one.from.as_ref().expect("a file");
+    assert_eq!(from.source, AgentSource::Own);
+    assert!(from.path.ends_with("pirate.md"), "{from:?}");
+
+    // What changed is named, and only where something did.
+    let setups: Vec<Setup> = seen
+        .iter()
+        .map(|record| Setup::of_record(record).remove(0))
+        .collect();
+    assert_eq!(setups[0].part(SetupPart::Agent), None);
+    assert_eq!(setups[1].part(SetupPart::Agent), Some("pirate"));
+    assert_eq!(setups[1].id(), setups[2].id());
+    assert_ne!(setups[0].id(), setups[1].id());
+
+    // A case is shared, and where the file was isn't.
+    let case = Case::from_record(&seen[1], CaseOptions::new()).expect("a case");
+    let line: serde_json::Value = serde_json::from_str(&case.line()).expect("it is JSON");
+    let meta = &line["meta"];
+    assert_eq!(meta["agent"]["id"], one.id.to_string());
+    assert_eq!(meta["agent"].get("from"), None);
     session.close(CLOSE_LIMIT).await;
 }
 

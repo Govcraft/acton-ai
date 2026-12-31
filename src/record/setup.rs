@@ -33,6 +33,9 @@ use crate::types::SetupId;
 pub enum SetupPart {
     /// The version of this library.
     Version,
+    /// The agent a chat ran as, by name. What it says is in the other parts.
+    /// A setup of nobody in particular doesn't have it.
+    Agent,
     /// The kind of provider and its address, and whether it is asked over
     /// OpenAI's Responses API.
     Provider,
@@ -54,6 +57,7 @@ impl SetupPart {
     /// Every part, in the order they are best named to a person.
     pub const ALL: &'static [Self] = &[
         Self::Version,
+        Self::Agent,
         Self::Provider,
         Self::Model,
         Self::SystemPrompt,
@@ -67,7 +71,10 @@ impl SetupPart {
     /// Of the others it holds a digest, good only for comparing.
     #[must_use]
     pub const fn is_shown(self) -> bool {
-        matches!(self, Self::Version | Self::Provider | Self::Model)
+        matches!(
+            self,
+            Self::Version | Self::Agent | Self::Provider | Self::Model
+        )
     }
 
     /// The part's name in a record. The id is made from these names, so
@@ -75,6 +82,7 @@ impl SetupPart {
     const fn name(self) -> &'static str {
         match self {
             Self::Version => "acton-ai",
+            Self::Agent => "agent",
             Self::Provider => "provider",
             Self::Model => "model",
             Self::SystemPrompt => "system prompt",
@@ -175,6 +183,10 @@ impl Setup {
             parts.insert(part.name().to_string(), value);
         };
         part(SetupPart::Version, text(&meta["acton_ai_version"]));
+        // Only where there is one, so that no other code moves.
+        if let Some(agent) = meta["agent"]["name"].as_str() {
+            part(SetupPart::Agent, agent.to_string());
+        }
         // Chat Completions goes unsaid. It is what a setup without a word
         // about it always meant.
         let over = asked

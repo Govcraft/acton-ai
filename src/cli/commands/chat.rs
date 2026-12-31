@@ -314,7 +314,7 @@ pub async fn execute<'a>(
                 return Ok(());
             };
             can_run(&found.agent, &providers)?;
-            Some(found.agent)
+            Some(found)
         }
         None => None,
     };
@@ -339,10 +339,10 @@ pub async fn execute<'a>(
     // Claimed until the store stops: the session is this process's alone
     // for as long as it writes to it.
     let mut opened = chat_session::open(&store, &choice, &project, new_chat_prompt).await?;
-    if let Some(agent) = &agent {
+    if let Some(found) = &agent {
         let providers = rt.ai.providers();
-        let runs = opened.run_as(agent, &providers);
-        runs.map_err(|why| cannot_run(agent, &why, &providers))?;
+        let runs = opened.run_as(found, &providers);
+        runs.map_err(|why| cannot_run(&found.agent, &why, &providers))?;
     }
     let earlier_chat_note = if opened.created && opened.session.project.is_some() {
         chat_session::earlier_chat_note(

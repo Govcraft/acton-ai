@@ -7,6 +7,7 @@
 //! [did without](super::view::View::went_without).
 
 use super::view::Without;
+use crate::agents::RanAs;
 use crate::agreements::FileShown;
 use crate::audit::ContextSource;
 use crate::config::tool::Asker;
@@ -67,6 +68,8 @@ pub(super) struct About {
     pub(super) message: Arc<str>,
     /// The provider it is put to, when that is known.
     pub(super) provider: Option<String>,
+    /// Whom it is put to as.
+    pub(super) agent: Option<RanAs>,
     /// Whether it stands at the end of the history already.
     pub(super) again: bool,
     /// The session, which shows what the question waits for.
@@ -209,6 +212,7 @@ async fn recorder_of(
     let (conversation, turn) = (about.conversation.clone(), about.turn.clone());
     let began = TurnBegan::new(conversation, turn, &*about.message)
         .asking(about.provider.clone())
+        .running_as(about.agent.clone())
         .context_sources(sources.iter().cloned());
     let ready = records.ask_with_timeout(began, RECORD_REPLY).await;
     let ready = ready.map_err(|error| error.to_string())?.recorder;

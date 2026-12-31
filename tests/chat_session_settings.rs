@@ -1246,7 +1246,7 @@ async fn an_agent_that_names_no_provider_leaves_the_chat_where_the_person_moved_
     assert_eq!(moved, ChoiceMade::Kept);
 
     let notes = AgentFile::new("notes", "Keeps notes.");
-    let reviewer = ConversationChoice::agent(&reviewer("one"));
+    let reviewer = ConversationChoice::agent(reviewer("one"));
     for (choices, says) in [
         (vec![ConversationChoice::agent(&notes)], 2),
         (vec![reviewer, ConversationChoice::agent(&notes)], 4),
@@ -1271,7 +1271,7 @@ async fn an_agent_whose_provider_is_not_there_is_not_run_on_another() {
     let app = App::new(&two(&one, &one), &folder).await;
     let session = app.open().await;
 
-    let gone = ConversationChoice::agent(&reviewer("gone"));
+    let gone = ConversationChoice::agent(reviewer("gone"));
     let name = "gone".to_string();
     let refused = ChoiceMade::Refused(NotChosen::NoProvider { name });
     assert_eq!(choose(&session, gone.clone()).await, refused);
@@ -1284,7 +1284,7 @@ async fn an_agent_whose_provider_is_not_there_is_not_run_on_another() {
 
     // The same before a chat is open.
     let providers = app.ai.providers();
-    let opened = ConversationSettings::default().running_as(&reviewer("gone"), &providers);
+    let opened = ConversationSettings::default().running_as(reviewer("gone"), &providers);
     assert!(matches!(opened, Err(NotChosen::NoProvider { .. })));
     session.close(CLOSE_LIMIT).await;
     app.ai.shutdown().await.expect("it shuts down");
@@ -1293,7 +1293,7 @@ async fn an_agent_whose_provider_is_not_there_is_not_run_on_another() {
     // this machine, and is asked about all the same.
     let app = App::new(&two(&one, &one), &folder).await;
     let session = app.open().await;
-    let there = ConversationChoice::agent(&reviewer("other"));
+    let there = ConversationChoice::agent(reviewer("other"));
     assert_eq!(choose(&session, there).await, ChoiceMade::Kept);
     session.close(CLOSE_LIMIT).await;
     app.ai.shutdown().await.expect("it shuts down");
@@ -1322,7 +1322,7 @@ async fn a_further_model_that_an_agent_names_is_added_for_it() {
     // Two in a row, so that the second comes while the first is added.
     let chat = session.running().await.expect("it runs");
     for model in ["other/vast", "other/huge"] {
-        let choice = ConversationChoice::agent(&reviewer(model));
+        let choice = ConversationChoice::agent(reviewer(model));
         chat.send(ChooseForConversation::new(choice)).await;
     }
     say(&session, "is it right?").await;
@@ -1337,7 +1337,7 @@ async fn a_further_model_that_an_agent_names_is_added_for_it() {
     // A chat that is not open yet begins as one.
     session.close(CLOSE_LIMIT).await;
     let providers = app.ai.providers();
-    let settings = ConversationSettings::default().running_as(&reviewer("one/tiny"), &providers);
+    let settings = ConversationSettings::default().running_as(reviewer("one/tiny"), &providers);
     let settings = settings.expect("it can be asked for");
     assert_eq!(settings.provider(), Some("one/tiny"));
 }
@@ -1380,7 +1380,9 @@ async fn a_chat_goes_to_a_new_place_only_where_the_person_agreed_to_it() {
     say(&session, "a secret").await;
     answered(&session, 2).await;
 
-    let runs = |agent: Option<AgentFile>| ConversationChoice::Agent(agent.map(Box::new));
+    let runs = |agent: Option<AgentFile>| {
+        ConversationChoice::Agent(agent.map(|agent| Box::new(agent.into())))
+    };
     for choice in [to_away(), runs(Some(reviewer("away")))] {
         assert_eq!(choose(&session, choice).await, not_agreed());
     }
