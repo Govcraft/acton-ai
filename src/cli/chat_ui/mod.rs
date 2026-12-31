@@ -48,6 +48,7 @@ mod viewer;
 
 pub(crate) use agents_md::{left_out, AgentsDesk, FileQuestion, Said};
 pub(crate) use back_view::outcome_lines;
+pub(crate) use receipt::{grouped, usd};
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::Arc;

@@ -12,11 +12,13 @@ mod agents;
 mod chat_session;
 pub mod chat_ui;
 pub mod commands;
+mod editor;
 pub mod error;
 mod first_run;
 pub mod output;
 mod overrides;
 mod own_files;
+mod projects;
 use crate::heap::on_heap;
 use crate::project;
 mod chat_changes;
@@ -304,6 +306,26 @@ pub enum Commands {
     )]
     Agent(commands::agent::AgentArgs),
 
+    /// List, make, change and remove projects: a goal, a folder, and who
+    /// works on it.
+    #[command(
+        long_about = "A project is what you work on: a goal, the folder it is about, the \
+                            agents that work on it, the providers that may see it, what its tasks \
+                            may use, and what everybody is told. Each is a file in \
+                            ~/.agents/projects, which other applications built on acton-ai read \
+                            too.\n\n\
+                            Examples:\n  \
+                              acton-ai project new \"stats-lib 1.0\" --goal \"Ship 1.0.\" \\\n    \
+                                --team builder,reviewer --budget-usd 20\n  \
+                              acton-ai project list\n  \
+                              acton-ai project edit stats-lib-1-0 --task-budget-usd 2.50\n  \
+                              acton-ai project edit stats-lib-1-0\n\n\
+                            Without options, `project edit` opens the file in your $VISUAL or \
+                            $EDITOR. A change that somebody else made to the file meanwhile is \
+                            never overwritten."
+    )]
+    Project(commands::project::ProjectArgs),
+
     /// Show the resolved configuration file and effective values.
     #[command(long_about = "Display which configuration file the CLI loaded (or \
                             was overridden to load via --config), the full search \
@@ -436,6 +458,9 @@ pub async fn run(mut cli: Cli) -> i32 {
         }
         Commands::Agent(args) => {
             on_heap(|| commands::agent::execute(args, &output, source, provider, &cli.trust)).await
+        }
+        Commands::Project(args) => {
+            on_heap(|| commands::project::execute(args, &output, source, provider)).await
         }
         Commands::Config(args) => commands::config::execute(args, &output, source, provider),
         Commands::Settings(args) => {

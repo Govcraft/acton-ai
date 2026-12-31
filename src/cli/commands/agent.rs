@@ -5,8 +5,8 @@
 //! reads the files and changes them, as it does for any front end, so what
 //! this command saves is what a chat and an application find.
 
-use std::io::{IsTerminal as _, Read as _};
-use std::path::{Path, PathBuf};
+use std::io::Read as _;
+use std::path::Path;
 
 use serde::Serialize;
 
@@ -17,6 +17,7 @@ use crate::agents::{
 };
 use crate::approval::make_safe;
 use crate::cli::agents::{answers_on, can_run, not_built_in, not_usable, tools_of, AgentDesk};
+use crate::cli::editor;
 use crate::cli::error::CliError;
 use crate::cli::output::{OutputMode, OutputWriter};
 use crate::cli::settings::tilde;
@@ -193,7 +194,7 @@ pub async fn execute<'a>(
 /// The providers a chat started here would have. Nobody is asked, and `None`
 /// when the configuration can't be read: an agent can be put right without
 /// it.
-fn providers(config: ConfigSource<'_>) -> Option<Vec<ProviderInfo>> {
+pub(super) fn providers(config: ConfigSource<'_>) -> Option<Vec<ProviderInfo>> {
     let (mut config, ..) = config
         .listed()
         .inspect_err(|error| tracing::warn!(%error, "the providers are not known"))
@@ -502,44 +503,18 @@ impl Command<'_> {
         text: &str,
         needs: &str,
     ) -> Result<(), CliError> {
-        let editor = editor().filter(|_| std::io::stdin().is_terminal());
-        let editor = editor.ok_or_else(|| {
-            CliError::request(format!(
-                "{needs}. With VISUAL or EDITOR set, this opens your editor at a terminal"
-            ))
-        })?;
-        // Goes with the folder, unless there is something to keep in it.
-        let folder = drafts()?;
         // A broken file is found by the end of its path, so what was typed
         // for a name can be a path, and even that of the file itself.
-        let file = draft_of(name);
-        let path = folder.path().join(&file);
-        std::fs::write(&path, text)?;
-        let is_done = edit(editor, path.clone()).await?;
-        let now = std::fs::read_to_string(&path)?;
-        let is_same = now == text;
-        if !is_done && is_same {
-            return Err(CliError::request("the editor failed. Nothing was saved"));
-        }
-        if is_same {
+        let Some(edited) = editor::edited(text, "agent", name, needs).await? else {
             self.output.status("Nothing was changed.")?;
             return Ok(());
-        }
-        let why = if is_done {
-            match self.saved(to, now).await {
-                Ok(Ok(found)) => return self.say_saved(&found).await,
-                Ok(Err(why)) => refused(&why).to_string(),
-                Err(why) => why.to_string(),
-            }
-        } else {
-            // An editor's way to say no, as `:cq` is in Vim.
-            "nothing was saved, because the editor ended with an error".to_string()
         };
-        let kept = folder.keep().join(&file);
-        Err(CliError::request(format!(
-            "{why}. What you wrote is in {}",
-            kept.display()
-        )))
+        let why = match self.saved(to, edited.text.clone()).await {
+            Ok(Ok(found)) => return self.say_saved(&found).await,
+            Ok(Err(why)) => refused(&why).to_string(),
+            Err(why) => why.to_string(),
+        };
+        Err(edited.kept(&why))
     }
 
     async fn remove(&self, name: &str, force: bool) -> Result<(), CliError> {
@@ -577,48 +552,4 @@ fn refused(why: &AgentChangeError) -> CliError {
         "nothing was saved: {}",
         make_safe(&why.to_string())
     ))
-}
-
-/// A folder for what the person writes in their editor. What is kept of it
-/// has to be there after a restart, which clears the folder for temporary
-/// files on many systems.
-fn drafts() -> std::io::Result<tempfile::TempDir> {
-    let mut named = tempfile::Builder::new();
-    named.prefix("agent-");
-    let Some(data) = dirs::data_dir() else {
-        return named.tempdir();
-    };
-    let drafts = data.join("acton-ai").join("drafts");
-    crate::owner_only::create_dir_all(&drafts)?;
-    named.tempdir_in(drafts)
-}
-
-/// The name of the file in the drafts for what was typed as an agent's name,
-/// which can be a path.
-fn draft_of(name: &str) -> String {
-    let last = std::path::Path::new(name).file_name();
-    let last = last.map_or("agent".into(), std::ffi::OsStr::to_string_lossy);
-    format!("{last}.md")
-}
-
-/// The person's editor, as they name it for every program.
-fn editor() -> Option<String> {
-    let named = |variable| std::env::var(variable).ok();
-    let mut named = ["VISUAL", "EDITOR"].into_iter().filter_map(named);
-    named.find(|editor| !editor.trim().is_empty())
-}
-
-/// Opens `file` in `editor` and waits for it to be closed. Returns whether
-/// it went well.
-async fn edit(editor: String, file: PathBuf) -> Result<bool, CliError> {
-    // It can come with options, as in `code --wait`.
-    let mut words = editor.split_whitespace();
-    let program = words.next().unwrap_or_default().to_string();
-    let mut command = tokio::process::Command::new(&program);
-    command.args(words).arg(file);
-    let status = command.status().await;
-    let status = status.map_err(|error| {
-        CliError::request(format!("the editor '{program}' did not start: {error}"))
-    })?;
-    Ok(status.success())
 }

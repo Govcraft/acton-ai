@@ -1,0 +1,135 @@
+//! The person's projects, as the commands use them.
+//!
+//! Which projects there are is the library's to know, in the
+//! [`ProjectKeeper`]. Here is how one is found by what the person typed or by
+//! the folder they are in, and what a terminal says about one.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use acton_reactive::prelude::*;
+
+use super::chat_ui::{grouped, usd};
+use super::error::CliError;
+use super::program_name;
+use super::settings::tilde;
+use crate::accounting::Allowance;
+use crate::approval::make_safe;
+use crate::projects::{own_folder, FoundProject, LookAtProjects, ProjectKeeper, ProjectList};
+
+/// How long the keeper gets for a look or a change. The files are small and
+/// on this machine.
+const KEEPER_REPLY: Duration = Duration::from_secs(10);
+
+/// The person's projects, for one run of a command.
+#[derive(Debug, Clone)]
+pub(crate) struct ProjectDesk {
+    keeper: ActorHandle,
+}
+
+impl ProjectDesk {
+    /// Starts the keeper over the person's projects.
+    ///
+    /// # Errors
+    ///
+    /// When there is no home folder to have them in.
+    pub(crate) async fn open(runtime: &mut ActorRuntime) -> Result<Self, CliError> {
+        let folder = own_folder().ok_or_else(|| {
+            CliError::configuration("there is no home folder to keep projects in")
+        })?;
+        Ok(Self {
+            keeper: ProjectKeeper::spawn(runtime, folder).await,
+        })
+    }
+
+    /// Asks the keeper one thing.
+    pub(crate) async fn ask<M>(&self, request: M) -> Result<M::Response, CliError>
+    where
+        M: Request + ActonMessage + 'static,
+    {
+        let answer = self.keeper.ask_with_timeout(request, KEEPER_REPLY).await;
+        answer.map_err(|error| {
+            CliError::request(format!("the projects could not be looked at: {error}"))
+        })
+    }
+
+    /// The projects as their files are now.
+    pub(crate) async fn look(&self) -> Result<Arc<ProjectList>, CliError> {
+        Ok(self.ask(LookAtProjects).await?.now)
+    }
+
+    /// The project that the person calls `name`.
+    ///
+    /// # Errors
+    ///
+    /// Says why there is none.
+    pub(crate) async fn find(&self, name: &str) -> Result<FoundProject, CliError> {
+        let now = self.look().await?;
+        named(&now, name)
+            .cloned()
+            .ok_or_else(|| not_one(&now, name))
+    }
+}
+
+/// The project whose file is called `name`, or the only one that has it for
+/// a name.
+fn named<'a>(list: &'a ProjectList, name: &str) -> Option<&'a FoundProject> {
+    list.get(name).or_else(|| {
+        let mut called = list.iter().filter(|found| found.project.name == name);
+        called.next().filter(|_| called.next().is_none())
+    })
+}
+
+/// Why the person's word `name` is no project.
+pub(crate) fn not_one(list: &ProjectList, name: &str) -> CliError {
+    let file = format!("{name}.md");
+    let mut problems = list.problems().iter();
+    if let Some(problem) = problems.find(|problem| problem.path.ends_with(&file)) {
+        let path = make_safe(&tilde(&problem.path));
+        let why = make_safe(&problem.why.to_string());
+        return CliError::request(format!("{path} is not used: {why}"));
+    }
+    let keys: Vec<_> = list
+        .iter()
+        .filter(|found| found.project.name == name)
+        .map(|found| found.key.as_str())
+        .collect();
+    if !keys.is_empty() {
+        let keys = keys.join(", ");
+        return CliError::request(format!(
+            "several projects are called that. Say one of {keys}"
+        ));
+    }
+    CliError::request(format!(
+        "there is no project '{}'. `{} project list` lists yours",
+        make_safe(name),
+        program_name()
+    ))
+}
+
+/// Where a project's folder is, for the person to read. `None` when it
+/// names none.
+pub(crate) fn folders(found: &FoundProject) -> Option<String> {
+    let folders = found.project.folders.iter();
+    let folders: Vec<_> = folders.map(|folder| make_safe(&tilde(folder))).collect();
+    (!folders.is_empty()).then(|| folders.join(", "))
+}
+
+/// Which of a project's folders are not on this machine.
+pub(crate) fn missing(found: &FoundProject) -> Vec<String> {
+    let home = dirs::home_dir().unwrap_or_default();
+    let folders = found.project.folders_at(&home).into_iter();
+    let gone = folders.filter(|folder| !folder.is_dir());
+    gone.map(|folder| make_safe(&tilde(&folder)).to_string())
+        .collect()
+}
+
+/// A limit in words, as in `$2.50 or 2,000,000 tokens`. `None` for no limit.
+pub(crate) fn limit(most: Allowance) -> Option<String> {
+    let dollars = most.microusd.map(usd);
+    let tokens = most
+        .tokens
+        .map(|tokens| format!("{} tokens", grouped(tokens)));
+    let both: Vec<_> = dollars.into_iter().chain(tokens).collect();
+    (!both.is_empty()).then(|| both.join(" or "))
+}
