@@ -37,6 +37,9 @@ pub struct Worktree {
     /// New files in the person's folder that are too large to copy, by their
     /// way from the top. They aren't here.
     pub too_large: Vec<PathBuf>,
+    /// Files that `.worktreeinclude` names and that aren't here, by their
+    /// way from the top: something else is in their place.
+    pub not_copied: Vec<PathBuf>,
     /// The bytes its files take on disk, with those that git ignores. `None`
     /// when nobody asked.
     pub room: Option<u64>,
@@ -145,6 +148,9 @@ pub enum WorktreeError {
     Busy,
     /// The worktree has changed since the look.
     ChangedSince,
+    /// A merge was cut off, and what it left can't be put in order yet. Holds
+    /// why. Until that works nothing is merged, made or thrown away.
+    CutOffMerge(String),
     /// A step failed. Holds what to tell the person.
     Failed(String),
 }
@@ -247,6 +253,9 @@ impl std::fmt::Display for WorktreeError {
             Self::NoSuchWorktree => f.write_str("there is no such worktree any more"),
             Self::Busy => f.write_str("another program works on the worktrees of this folder"),
             Self::ChangedSince => f.write_str("the worktree has changed since the look"),
+            Self::CutOffMerge(why) => {
+                write!(f, "a merge that was cut off can't be put in order: {why}")
+            }
             Self::Failed(why) => f.write_str(why),
         }
     }

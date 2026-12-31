@@ -47,6 +47,8 @@ pub(super) enum Cut {
     FilesWritten,
     IndexMade,
     BranchMoved,
+    FilesGoing,
+    FilesComing,
 }
 
 /// What a look found, by git's names for it.
@@ -83,9 +85,9 @@ impl Steps {
         let place = Place::of(all, &theirs.own)?;
         let mut closed = closed.to_vec();
         // Where the home folder is a repository, the worktrees lie in it.
-        closed.push(std::fs::canonicalize(all)?);
+        closed.push(dunce::canonicalize(all)?);
         let closed = closed.iter().filter_map(|path| {
-            let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.clone());
+            let path = dunce::canonicalize(path).unwrap_or_else(|_| path.clone());
             let inside = path.strip_prefix(&theirs.top).ok()?;
             (!inside.as_os_str().is_empty()).then(|| inside.to_path_buf())
         });
@@ -130,6 +132,8 @@ impl Steps {
             own: None,
             empty: Vec::new(),
             too_large: Vec::new(),
+            not_copied: Vec::new(),
+            is_partial: false,
             rests_since: None,
             goes: false,
         };
@@ -161,7 +165,7 @@ impl Steps {
         };
         let mut empty = self.repositories_in(&start).await?;
         self.check_out(about, &start).await?;
-        self.copy_included(&self.place.files(&about.id)).await?;
+        about.not_copied = self.copy_included(&self.place.files(&about.id)).await?;
         for left in left_out {
             match left {
                 LeftOut::Repository(path) => empty.push(path),
@@ -183,12 +187,12 @@ impl Steps {
     async fn check_out(&self, about: &mut About, commit: &str) -> Result<(), WorktreeError> {
         let files = self.place.files(&about.id);
         let git = self.theirs.git(["worktree", "add", "--quiet", "--detach"]);
-        // Twice, for one whose files are gone: git holds on to that.
+        // Twice, for one that git still knows by its locked entry.
         let git = git.args(["--force", "--force", "--lock"]).arg(&files);
         git.arg(commit).read().await?;
         let mark = std::fs::read(files.join(".git"))?;
         let own = mark.strip_prefix(b"gitdir: ").unwrap_or(&mark);
-        let own = std::fs::canonicalize(path_of(own.trim_ascii_end()))?;
+        let own = dunce::canonicalize(path_of(own.trim_ascii_end()))?;
         if !own.starts_with(self.theirs.shared.join("worktrees")) {
             return Err(WorktreeError::Failed(format!(
                 "git keeps the worktree at an unexpected place, {}",
@@ -206,19 +210,87 @@ impl Steps {
     /// use.
     pub(super) async fn take_up(&self, id: &WorktreeId) -> Result<Worktree, WorktreeError> {
         let mut about = self.about(id)?;
-        if !self.place.files(id).is_dir() {
-            let start = about.start.clone().ok_or(WorktreeError::NoSuchWorktree)?;
+        let start = about.start.clone().ok_or(WorktreeError::NoSuchWorktree)?;
+        if !self.has_files(&about) {
             let commit = about.change.clone().unwrap_or_else(|| start.clone());
-            self.check_out(&mut about, &commit).await?;
-            // To the agent its changes are changes, as they were before.
-            let own = about.own.clone().ok_or(WorktreeError::NoSuchWorktree)?;
-            let files = self.theirs.beside(self.place.files(id), own);
-            files.git(["reset", "--quiet", &start]).read().await?;
-            self.copy_included(&self.place.files(id)).await?;
+            self.partly(&mut about, true)?;
+            self.drop_files(id).await?;
+            match about.own.clone().filter(|own| own.is_dir()) {
+                Some(own) => self.put_files(&about, own, &commit).await?,
+                None => self.check_out(&mut about, &commit).await?,
+            }
+            self.stop_halfway(Cut::FilesComing, id)?;
+            about.not_copied = self.copy_included(&self.place.files(id)).await?;
+            self.partly(&mut about, false)?;
         }
+        self.begin_at(&about, &start).await?;
         about.rests_since = None;
         self.place.save(&about)?;
         Ok(self.shown(&about))
+    }
+
+    /// Puts the files of `commit` in the empty folder of a worktree that git
+    /// knows. Its `HEAD` goes on holding the change.
+    async fn put_files(
+        &self,
+        about: &About,
+        own: PathBuf,
+        commit: &str,
+    ) -> Result<(), WorktreeError> {
+        let top = self.place.files(&about.id);
+        crate::owner_only::create_dir_all(&top)?;
+        let mut mark = b"gitdir: ".to_vec();
+        mark.extend(as_git_reads(&own));
+        mark.push(b'\n');
+        std::fs::write(top.join(".git"), mark)?;
+        // What an index says of files that are gone is in the way.
+        match std::fs::remove_file(own.join("index")) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                return Err(error.into());
+            }
+            _ => {}
+        }
+        let files = self.theirs.beside(top, own);
+        let asked = ["read-tree", "--reset", "-u", commit];
+        files.git(asked).read().await?;
+        Ok(())
+    }
+
+    /// Has the worktree say that it begins at `start`, so that to the agent
+    /// its changes are changes. They are in the index: a file that git
+    /// ignores is part of them only there. A `HEAD` that the agent moved
+    /// stays where it is.
+    async fn begin_at(&self, about: &About, start: &str) -> Result<(), WorktreeError> {
+        let own = about.own.clone().filter(|own| own.is_dir());
+        let (Some(own), Some(change)) = (own, &about.change) else {
+            return Ok(());
+        };
+        let files = self.theirs.beside(self.place.files(&about.id), own);
+        let head = files.git(["rev-parse", "-q", "--verify", "HEAD"]);
+        if String::from_utf8_lossy(&head.said().await?.out).trim() == change {
+            let back = ["update-ref", "--no-deref", "HEAD", start];
+            files.git(back).read().await?;
+        }
+        Ok(())
+    }
+
+    /// Whether the worktree has its files, all of them.
+    fn has_files(&self, about: &About) -> bool {
+        !about.is_partial && self.place.files(&about.id).is_dir()
+    }
+
+    /// Writes down whether the files are on their way in or out.
+    fn partly(&self, about: &mut About, is_partial: bool) -> Result<(), WorktreeError> {
+        about.is_partial = is_partial;
+        self.place.save(about)?;
+        Ok(())
+    }
+
+    /// Takes away what is left of files that were on their way in or out
+    /// when a program was killed. The change has them.
+    pub(super) async fn drop_partial(&self, about: &mut About) -> Result<(), WorktreeError> {
+        self.drop_files(&about.id).await?;
+        self.partly(about, false)
     }
 
     /// Finds what is in the worktree now, and has git hold on to it.
@@ -233,9 +305,8 @@ impl Steps {
             Some(change) => self.tree_of(change).await.ok(),
             None => None,
         };
-        let files = self.place.files(id);
-        let (tree, left_out) = if files.is_dir() {
-            self.agents_files(&about).await?
+        let (tree, left_out) = if self.has_files(&about) {
+            self.agents_files(&about, &start).await?
         } else {
             let was = was.clone().ok_or(WorktreeError::NoSuchWorktree)?;
             (was, Vec::new())
@@ -261,7 +332,11 @@ impl Steps {
 
     /// The files in the worktree as a tree of git's, and what is new there
     /// and not in it.
-    async fn agents_files(&self, about: &About) -> Result<(String, Vec<LeftOut>), WorktreeError> {
+    async fn agents_files(
+        &self,
+        about: &About,
+        start: &str,
+    ) -> Result<(String, Vec<LeftOut>), WorktreeError> {
         let own = about.own.clone().filter(|own| own.is_dir());
         let own = own.unwrap_or_else(|| self.theirs.shared.clone());
         let files = self.theirs.beside(self.place.files(&about.id), own);
@@ -272,6 +347,11 @@ impl Steps {
             true => scratch.path().join("agents"),
             false => copy_index(&files, scratch.path(), "agents")?,
         };
+        if !index.exists() {
+            // Without one, a file that git tracks and ignores is ignored.
+            let fill = ["read-tree", start];
+            files.git(fill).index(&index).read().await?;
+        }
         // A repository of the person's inside theirs is an empty folder
         // here, and stays what it is.
         let left_out = add_all(&files, &index, &about.empty).await?;
@@ -404,7 +484,9 @@ impl Steps {
         let files = self.theirs.beside(self.place.files(id), own.clone());
         let hold = ["update-ref", "--no-deref", "HEAD", &looked.change];
         files.git(hold).read().await?;
-        self.drop_files(id).await?;
+        let mut about = looked.about;
+        self.partly(&mut about, true)?;
+        self.drop_partial(&mut about).await?;
         Ok(true)
     }
 
@@ -418,7 +500,20 @@ impl Steps {
         Ok(())
     }
 
+    /// Ends a step in the middle of the files where a test asks for it.
+    #[cfg_attr(not(test), allow(clippy::unused_self, clippy::unnecessary_wraps))]
+    fn stop_halfway(&self, at: Cut, id: &WorktreeId) -> Result<(), WorktreeError> {
+        #[cfg(test)]
+        if self.cut == Some(at) {
+            std::fs::remove_file(self.place.files(id).join("long.txt"))?;
+            return Err(WorktreeError::Failed("cut off".to_string()));
+        }
+        let _ = (at, id);
+        Ok(())
+    }
+
     async fn drop_files(&self, id: &WorktreeId) -> Result<(), WorktreeError> {
+        self.stop_halfway(Cut::FilesGoing, id)?;
         let (place, id) = (self.place.clone(), id.clone());
         let dropped = tokio::task::spawn_blocking(move || place.drop_files(&id)).await;
         dropped.map_err(std::io::Error::other)??;
@@ -464,8 +559,11 @@ impl Steps {
         Worktree {
             id: about.id.clone(),
             made_for: about.made_for.clone(),
-            folder: top.join(&about.inside),
-            has_files: top.is_dir(),
+            folder: match about.inside.as_os_str().is_empty() {
+                true => top.clone(),
+                false => top.join(&about.inside),
+            },
+            has_files: self.has_files(about),
             top,
             made_from: about.top.join(&about.inside),
             branch: about.branch.clone(),
@@ -473,6 +571,7 @@ impl Steps {
             rests_since: about.rests_since.map(moment),
             empty: about.empty.clone(),
             too_large: about.too_large.clone(),
+            not_copied: about.not_copied.clone(),
             room: None,
         }
     }
@@ -557,12 +656,12 @@ impl Steps {
     }
 
     /// Copies the files that git ignores and the person wants in every
-    /// worktree.
-    async fn copy_included(&self, files: &Path) -> Result<(), WorktreeError> {
+    /// worktree. Returns those that have something else in their place.
+    async fn copy_included(&self, files: &Path) -> Result<Vec<PathBuf>, WorktreeError> {
         let top = &self.theirs.top;
         let list = top.join(INCLUDED);
         if !std::fs::symlink_metadata(&list).is_ok_and(|about| about.is_file()) {
-            return Ok(());
+            return Ok(Vec::new());
         }
         let ignored = ["ls-files", "-z", "--others", "--ignored"];
         let named = self.theirs.git(ignored).arg("--exclude-from").arg(&list);
@@ -575,34 +674,66 @@ impl Steps {
         let paths: Vec<PathBuf> = both.map(path_of).filter(is_open).collect();
         let (from, to) = (top.clone(), files.to_path_buf());
         let copying = tokio::task::spawn_blocking(move || {
+            let mut not_copied = Vec::new();
             for path in paths {
-                copy_one(&from.join(&path), &to.join(&path)).map_err(|error| {
+                let copied = copy_one(&from.join(&path), &to, &path).map_err(|error| {
                     std::io::Error::new(
                         error.kind(),
                         format!("{} was not copied: {error}", path.display()),
                     )
                 })?;
+                if !copied {
+                    not_copied.push(path);
+                }
             }
-            Ok::<_, std::io::Error>(())
+            Ok::<_, std::io::Error>(not_copied)
         });
-        copying.await.map_err(std::io::Error::other)??;
-        Ok(())
+        Ok(copying.await.map_err(std::io::Error::other)??)
     }
 }
 
-/// Copies one file, or one link as the link it is.
-fn copy_one(from: &Path, to: &Path) -> std::io::Result<()> {
-    let about = std::fs::symlink_metadata(from)?;
-    if let Some(folder) = to.parent() {
-        std::fs::create_dir_all(folder)?;
+/// Copies one file, or one link as the link it is, to `path` below `top`.
+/// `false` when something is there already, or something that isn't a folder
+/// is on the way: a link there can lead anywhere.
+fn copy_one(from: &Path, top: &Path, path: &Path) -> std::io::Result<bool> {
+    let taken = |error: std::io::Error| match error.kind() {
+        std::io::ErrorKind::AlreadyExists => Ok(false),
+        _ => Err(error),
+    };
+    let mut to = top.to_path_buf();
+    for folder in path.parent().into_iter().flat_map(Path::components) {
+        to.push(folder);
+        if let Err(error) = std::fs::create_dir(&to) {
+            taken(error)?;
+            if !std::fs::symlink_metadata(&to)?.is_dir() {
+                return Ok(false);
+            }
+        }
     }
+    let to = top.join(path);
+    let about = std::fs::symlink_metadata(from)?;
     if about.is_symlink() {
         #[cfg(unix)]
-        std::os::unix::fs::symlink(std::fs::read_link(from)?, to)?;
-    } else if about.is_file() {
-        std::fs::copy(from, to)?;
+        let copied = std::os::unix::fs::symlink(std::fs::read_link(from)?, to);
+        #[cfg(not(unix))]
+        let copied = Err(std::io::ErrorKind::AlreadyExists.into());
+        return copied.map_or_else(taken, |()| Ok(true));
     }
-    Ok(())
+    if !about.is_file() {
+        return Ok(false);
+    }
+    // Only a file that isn't there is made, also not one a link leads to.
+    let made = std::fs::File::options()
+        .write(true)
+        .create_new(true)
+        .open(to);
+    let mut made = match made {
+        Ok(made) => made,
+        Err(error) => return taken(error),
+    };
+    std::io::copy(&mut std::fs::File::open(from)?, &mut made)?;
+    made.set_permissions(about.permissions())?;
+    Ok(true)
 }
 
 /// A copy of the index of `checkout` to work with, so that its own stays as

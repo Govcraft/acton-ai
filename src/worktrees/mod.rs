@@ -32,16 +32,20 @@
 //!
 //! A program can be killed in the middle. The next [`Worktrees`] for the
 //! folder then either puts the files back or finishes the merge, and says
-//! which in [`MergeSettled`]. Until it does, git's lock on the index can keep
-//! the person from committing. It is held only while files are written, and
-//! nobody but its owner takes it away.
+//! which in [`MergeSettled`]. Where it can't yet, because another git command
+//! is at work, nothing is merged, made or thrown away:
+//! [`WorktreeError::CutOffMerge`]. Until it does, git's lock on the index can
+//! keep the person from committing. It is held only while files are written,
+//! and nobody but its owner takes it away.
 //!
 //! # What is no part of it
 //!
 //! Files that git ignores come along only when `.worktreeinclude` names them,
-//! never come back, and go with the worktree's files. New files over 100 MB
-//! and folders that are repositories of their own stay where they are:
-//! [`Worktree`] and [`Change`] name them.
+//! never come back, and go with the worktree's files. Where a change has
+//! something else in their place, such as a link, they aren't copied, and
+//! [`Worktree::not_copied`] names them. New files over 100 MB and folders
+//! that are repositories of their own stay where they are: [`Worktree`] and
+//! [`Change`] name them.
 //!
 //! # Whose programs run
 //!

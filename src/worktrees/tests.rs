@@ -45,7 +45,7 @@ impl Repository {
     }
 
     fn top(&self) -> PathBuf {
-        let dir = self.dir.path().canonicalize().expect("it is there");
+        let dir = dunce::canonicalize(self.dir.path()).expect("it is there");
         dir.join("shop")
     }
 
@@ -790,13 +790,172 @@ async fn a_worktree_that_rests_keeps_its_change_without_its_files() {
     assert_eq!(text.expect("there"), "by the agent\n");
     assert_eq!(
         git_in(&again.folder, &["status", "--porcelain"]),
-        " M short.txt"
+        "M  short.txt"
     );
     shop.merge(&again, as_commit()).await.expect("merged");
     assert_eq!(shop.git(&["worktree", "list"]).lines().count(), 1);
 }
 
 #[cfg(unix)]
+/// A worktree with a change, whose step was cut off in the middle of its
+/// files. Returns the change too.
+async fn half_there(at: Cut) -> (Repository, Worktree, ChangeId) {
+    let shop = Repository::new();
+    let tree = shop.begin().await;
+    write(&tree.folder, "short.txt", "by the agent\n");
+    let mut steps = shop.steps().await;
+    let looked = steps.look(&tree.id).await.expect("looked at");
+    if at == Cut::FilesComing {
+        steps.fold(&tree.id).await.expect("folded");
+    }
+    steps.cut = Some(at);
+    let cut = match at {
+        Cut::FilesComing => steps.take_up(&tree.id).await.map(|_| ()),
+        _ => steps.fold(&tree.id).await.map(|_| ()),
+    };
+    assert_eq!(cut, Err(WorktreeError::Failed("cut off".to_string())));
+    assert!(tree.top.join("short.txt").exists());
+    assert!(!tree.top.join("long.txt").exists());
+    (shop, tree, looked.id)
+}
+
+#[tokio::test]
+async fn files_that_are_half_gone_or_half_back_are_no_change() {
+    for at in [Cut::FilesGoing, Cut::FilesComing] {
+        // The same program looks again.
+        let (shop, tree, change) = half_there(at).await;
+        let steps = shop.steps().await;
+        let looked = steps.look(&tree.id).await.expect("looked at");
+        assert_eq!(looked.id, change, "{at:?}");
+        assert!(!steps.shown(&looked.about).has_files);
+        let back = steps.take_up(&tree.id).await.expect("they come back");
+        assert!(back.has_files && back.folder.join("long.txt").exists());
+        let looked = steps.look(&tree.id).await.expect("looked at");
+        assert_eq!(looked.id, change, "{at:?}");
+
+        // Another one starts.
+        let (shop, tree, change) = half_there(at).await;
+        let running = Running::over(shop.config()).await;
+        let looked = running.look(&tree).await.expect("looked at");
+        assert_eq!(looked.id, change, "{at:?}");
+        assert!(!tree.top.exists());
+        running.merge(&tree, &change).await.expect("merged");
+        assert_eq!(shop.read("short.txt"), "by the agent\n");
+        assert_eq!(shop.read("long.txt"), lines(1..=20));
+    }
+}
+
+#[tokio::test]
+async fn an_ignored_file_that_the_agent_added_stays_in_the_change() {
+    let shop = Repository::new();
+    let tree = shop.begin().await;
+    write(&tree.folder, "target/keep", "wanted\n");
+    git_in(&tree.top, &["add", "--force", "target/keep"]);
+    let steps = shop.steps().await;
+    let looked = steps.look(&tree.id).await.expect("looked at");
+    steps.fold(&tree.id).await.expect("folded");
+    steps.take_up(&tree.id).await.expect("taken up");
+    let again = steps.look(&tree.id).await.expect("looked at");
+    assert_eq!(again.id, looked.id);
+    shop.merge(&tree, as_commit()).await.expect("merged");
+    assert_eq!(shop.read("target/keep"), "wanted\n");
+}
+
+#[tokio::test]
+async fn a_tracked_file_that_git_ignores_is_not_deleted_without_an_index() {
+    let shop = Repository::new();
+    shop.write("target/keep", "tracked\n");
+    shop.git(&["add", "--force", "target/keep"]);
+    shop.git(&["commit", "--quiet", "-m", "tracked and ignored"]);
+    for is_whole in [true, false] {
+        let tree = shop.begin().await;
+        write(&tree.folder, "short.txt", "by the agent\n");
+        let steps = shop.steps().await;
+        let about = steps.about(&tree.id).expect("known");
+        let own = about.own.expect("git knows it");
+        match is_whole {
+            true => std::fs::remove_dir_all(&own).expect("gone"),
+            false => std::fs::remove_file(own.join("index")).expect("gone"),
+        }
+        let looked = steps.look(&tree.id).await.expect("looked at");
+        let files = steps.files_between(&looked.start, &looked.change).await;
+        let names: Vec<_> = files.expect("listed").into_iter().collect();
+        let names: Vec<_> = names.into_iter().map(|file| file.path).collect();
+        assert_eq!(names, paths(&["short.txt"]));
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn an_included_file_is_never_written_through_a_link() {
+    use std::os::unix::fs::symlink;
+    let shop = Repository::new();
+    shop.write(".gitignore", ".env\nconfig/.env\n");
+    shop.write(".worktreeinclude", ".env\n");
+    shop.write("config/app.toml", "port = 1\n");
+    shop.commit("a list");
+    shop.write(".env", "KEY=secret\n");
+    shop.write("config/.env", "KEY=other\n");
+    let outside = shop.all().with_file_name("outside");
+    std::fs::create_dir(&outside).expect("made");
+    write(&outside, "target", "somebody's\n");
+
+    let tree = shop.begin().await;
+    assert_eq!(tree.not_copied, paths(&[]));
+    // Git has a link by a name that it ignores when somebody adds it.
+    std::fs::remove_file(tree.top.join(".env")).expect("removed");
+    symlink(outside.join("target"), tree.top.join(".env")).expect("linked");
+    git_in(&tree.top, &["add", "--force", ".env"]);
+    std::fs::remove_dir_all(tree.top.join("config")).expect("removed");
+    symlink(&outside, tree.top.join("config")).expect("linked");
+    let steps = shop.steps().await;
+    steps.fold(&tree.id).await.expect("folded");
+    let again = steps.take_up(&tree.id).await.expect("taken up");
+
+    let kept = std::fs::read_to_string(outside.join("target"));
+    assert_eq!(kept.expect("there"), "somebody's\n");
+    assert!(!outside.join(".env").exists());
+    assert!(std::fs::symlink_metadata(tree.top.join(".env")).is_ok_and(|at| at.is_symlink()));
+    let mut not = again.not_copied;
+    not.sort();
+    assert_eq!(not, paths(&[".env", "config/.env"]));
+}
+
+#[tokio::test]
+async fn nothing_new_begins_while_a_cut_off_merge_cannot_be_settled() {
+    let (shop, tree, before) = cut_off(Cut::FilesWritten).await;
+    // Somebody else's lock has taken the place of ours.
+    let lock = shop.top().join(".git/index.lock");
+    std::fs::write(&lock, "another git command").expect("written");
+    let running = Running::over(shop.config()).await;
+    let none = running.make().await;
+    let is_cut = |error: &WorktreeError| matches!(error, WorktreeError::CutOffMerge(_));
+    assert!(
+        matches!(&none, Err(NotMade::Failed(why)) if is_cut(why)),
+        "{none:?}"
+    );
+    let change = running.look(&tree).await.expect("looked at");
+    assert!(
+        matches!(&change.fits, Err(NotMerged::Failed(why)) if is_cut(why)),
+        "{change:?}"
+    );
+    let not = running.merge(&tree, &change.id).await;
+    assert!(
+        matches!(&not, Err(NotMerged::Failed(why)) if is_cut(why)),
+        "{not:?}"
+    );
+    let worktree = tree.id.clone();
+    let not = running.worktrees.ask(ThrowAway { worktree }).await;
+    let not = not.expect("an answer").result;
+    assert!(not.as_ref().is_err_and(is_cut), "{not:?}");
+
+    std::fs::remove_file(&lock).expect("the other one is done");
+    running.make().await.expect("made");
+    assert_eq!(running.heard_settled().await, [(tree.id.clone(), false)]);
+    assert_eq!(shop.status(), before);
+    running.merge(&tree, &change.id).await.expect("merged");
+}
+
 #[tokio::test]
 async fn a_worktree_goes_whatever_the_agent_did_to_it() {
     use std::os::unix::fs::PermissionsExt as _;
@@ -1136,6 +1295,9 @@ async fn two_agents_work_at_once_and_the_person_merges_one_and_throws_the_other_
     thrown.expect("an answer").result.expect("gone");
     assert_eq!(running.list().await, []);
     assert!(!other.folder.exists());
+    // Git may keep the folder they were in, and nothing in it.
+    let known = std::fs::read_dir(shop.top().join(".git/worktrees"));
+    assert_eq!(known.map_or(0, |known| known.count()), 0);
 
     let heard = running.heard.changed.lock().expect("whole").clone();
     assert_eq!(heard, [1, 2, 1, 0]);

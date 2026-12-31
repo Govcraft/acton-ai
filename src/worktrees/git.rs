@@ -95,7 +95,8 @@ impl Checkout {
         else {
             return Ok(None);
         };
-        let really = |path: PathBuf| std::fs::canonicalize(&path).unwrap_or(path);
+        // On Windows without the `\\?\` that git has no use for.
+        let really = |path: PathBuf| dunce::canonicalize(&path).unwrap_or(path);
         let (top, folder) = (really(top), really(folder.to_path_buf()));
         let Ok(inside) = folder.strip_prefix(&top).map(Path::to_path_buf) else {
             return Ok(None);
@@ -426,7 +427,7 @@ fn is_git_lfs(command: &str, checkout: &Checkout) -> bool {
             path.is_absolute()
                 && path.file_stem() == Some(OsStr::new("git-lfs"))
                 && !path.starts_with(&checkout.top)
-                && std::fs::canonicalize(path).is_ok_and(|path| !path.starts_with(&checkout.top))
+                && dunce::canonicalize(path).is_ok_and(|path| !path.starts_with(&checkout.top))
         }
     }
 }

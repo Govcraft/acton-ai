@@ -538,8 +538,16 @@ fn go_on(actor: &mut ManagedActor<Started, Worktrees>) {
     });
 }
 
-/// What a step is told when it can't begin.
 impl Asked {
+    /// Whether it has to wait for a merge that was cut off to be settled.
+    const fn needs_order(&self) -> bool {
+        matches!(
+            self,
+            Self::Make(_) | Self::Merge(_) | Self::Keep(_) | Self::Throw(_)
+        )
+    }
+
+    /// What is said when it can't begin.
     fn refused(&self, why: NotMade) -> Said {
         match self {
             Self::Make(_) => Said::Made(WorktreeMade { result: Err(why) }),
@@ -590,13 +598,23 @@ impl WorktreesConfig {
             Ok(held) => held,
             Err(error) => return (asked.refused(error.into()), None),
         };
-        steps.put_in_order(settled).await;
-        let said = self.do_it(&steps, asked).await;
+        let said = match steps.put_in_order(settled).await {
+            // The next merge would write over what is written down of this
+            // one, and a worktree would begin with half of it.
+            Err(why) if asked.needs_order() => asked.refused(why.into()),
+            unsettled => self.do_it(&steps, asked, unsettled).await,
+        };
         let now = steps.list(false).await.ok();
         (said, now.map(|now| (steps.theirs.top.clone(), now)))
     }
 
-    async fn do_it(&self, steps: &Steps, asked: Asked) -> Said {
+    /// Does what was asked. `unsettled` says what keeps every merge back.
+    async fn do_it(
+        &self,
+        steps: &Steps,
+        asked: Asked,
+        unsettled: Result<(), WorktreeError>,
+    ) -> Said {
         match asked {
             Asked::Make(MakeWorktree { made_for }) => Said::Made(WorktreeMade {
                 result: self.make(steps, made_for).await,
@@ -610,7 +628,7 @@ impl WorktreesConfig {
                 Said::Rests(WorktreeRests { result })
             }
             Asked::Look(LookAtChange { worktree }) => Said::Looked(ChangeLooked {
-                result: look(steps, &worktree).await.map(Arc::new),
+                result: look(steps, &worktree, unsettled).await.map(Arc::new),
             }),
             Asked::Diff(read) => Said::Diff(DiffRead {
                 result: match looked(steps, &read.worktree, &read.change).await {
@@ -691,8 +709,15 @@ impl WorktreesConfig {
     }
 }
 
-async fn look(steps: &Steps, id: &WorktreeId) -> Result<Change, WorktreeError> {
+async fn look(
+    steps: &Steps,
+    id: &WorktreeId,
+    unsettled: Result<(), WorktreeError>,
+) -> Result<Change, WorktreeError> {
     let looked = steps.look(id).await?;
+    if let Err(why) = unsettled {
+        return steps.change_of(&looked, Err(why.into())).await;
+    }
     let scratch = steps.place.scratch()?;
     let fits = match steps.try_on(&looked, scratch.path()).await {
         Ok(fit) => steps.judge(&looked, &fit).await,
@@ -731,35 +756,30 @@ impl Steps {
         Ok(worktrees)
     }
 
-    /// Puts in order what a program left that was killed in a step.
-    async fn put_in_order(&self, settled: &mut Vec<MergeSettled>) {
+    /// Puts in order what a program left that was killed in a step. Fails
+    /// while a merge that was cut off can't be settled.
+    async fn put_in_order(&self, settled: &mut Vec<MergeSettled>) -> Result<(), WorktreeError> {
         self.place.drop_scratch();
-        let Ok((known, unknown)) = self.place.all() else {
-            return;
-        };
+        let (known, unknown) = self.place.all()?;
+        let mut unsettled = Ok(());
         for mut about in known {
             if self.place.merge(&about.id).exists() {
                 match self.settle(&about.id).await {
-                    Ok(how) => {
-                        let (is_merged, left) = match how {
-                            Settled::Merged => (true, Vec::new()),
-                            Settled::PutBack(left) => (false, left),
-                        };
-                        let worktree = about.id.clone();
-                        settled.push(MergeSettled {
-                            worktree,
-                            is_merged,
-                            left,
-                        });
-                    }
+                    Ok(how) => settled.push(told(about.id, how)),
                     Err(error) => {
                         tracing::warn!(id = %about.id, %error, "a merge waits to be settled");
+                        unsettled = Err(WorktreeError::CutOffMerge(error.to_string()));
                     }
                 }
-            } else if !is_there(&about) {
-                if let Err(error) = self.away(&mut about).await {
-                    tracing::warn!(id = %about.id, %error, "part of a worktree is left");
-                }
+                continue;
+            }
+            let tidied = match (is_there(&about), about.is_partial) {
+                (false, _) => self.away(&mut about).await,
+                (true, true) => self.drop_partial(&mut about).await,
+                (true, false) => Ok(()),
+            };
+            if let Err(error) = tidied {
+                tracing::warn!(id = %about.id, %error, "part of a worktree is left");
             }
         }
         for id in unknown {
@@ -767,6 +787,19 @@ impl Steps {
                 tracing::warn!(%id, %error, "part of a worktree is left");
             }
         }
+        unsettled
+    }
+}
+
+fn told(worktree: WorktreeId, how: Settled) -> MergeSettled {
+    let (is_merged, left) = match how {
+        Settled::Merged => (true, Vec::new()),
+        Settled::PutBack(left) => (false, left),
+    };
+    MergeSettled {
+        worktree,
+        is_merged,
+        left,
     }
 }
 

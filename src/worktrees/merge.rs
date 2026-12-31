@@ -30,9 +30,9 @@ use super::kept::write_whole;
 use super::steps::{commit, Cut, Index, Looked, Steps};
 use crate::types::WorktreeId;
 
-/// How often a merge looks for the lock on the index, and how long it waits
-/// in between: three seconds in all.
-const LOOKS_AT_LOCK: u32 = 60;
+/// How often a step looks for the lock on the index, and how long it waits
+/// in between: three seconds in all, and less in a test that waits in vain.
+const LOOKS_AT_LOCK: u32 = if cfg!(test) { 20 } else { 60 };
 const BETWEEN_LOOKS: Duration = Duration::from_millis(50);
 
 /// What a merge has written down about itself.
@@ -501,10 +501,13 @@ impl Steps {
             }
             Err(error) => return Err(error.into()),
         };
-        if !self.is_ours_to_lock(&notes)? {
-            return Err(WorktreeError::Failed(
-                "another git command is at work in the folder".to_string(),
-            ));
+        let mut looks = 0;
+        while !self.is_ours_to_lock(&notes)? {
+            if looks == LOOKS_AT_LOCK {
+                return Err(WorktreeError::Failed(NotMerged::GitIsBusy.to_string()));
+            }
+            looks += 1;
+            tokio::time::sleep(BETWEEN_LOOKS).await;
         }
         let is_merged = match &plan.commit {
             Some(commit) => {

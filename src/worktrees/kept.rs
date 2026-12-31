@@ -55,6 +55,14 @@ pub(super) struct About {
     pub(super) empty: Vec<PathBuf>,
     /// New files of the person's that were too large to copy.
     pub(super) too_large: Vec<PathBuf>,
+    /// Files of the person's that would have been copied, had nothing else
+    /// been in their place.
+    #[serde(default)]
+    pub(super) not_copied: Vec<PathBuf>,
+    /// Whether its files are on their way in or out, so that what is there
+    /// says nothing.
+    #[serde(default)]
+    pub(super) is_partial: bool,
     /// Since when nobody works in it.
     pub(super) rests_since: Option<u64>,
     /// Whether it is on its way out.
@@ -73,7 +81,7 @@ impl Place {
         owner_only::create_dir_all(&root)?;
         // A worktree's path is compared with what git says of it.
         Ok(Self {
-            root: std::fs::canonicalize(root)?,
+            root: dunce::canonicalize(root)?,
         })
     }
 

@@ -122,6 +122,7 @@ toml = "0.8"
 toml_edit = "0.22"
 libsql = { version = "0.10", default-features = false, features = ["core"] }
 dirs = "6"
+dunce = "1"
 chrono = "0.4.43"
 
 # Built-in tools
