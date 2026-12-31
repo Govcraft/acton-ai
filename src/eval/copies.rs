@@ -26,7 +26,7 @@ use crate::record::shelf::{self, OpenMark, MARK};
 /// How the name of a folder with copies begins.
 const COPIES: &str = "acton-ai-eval-";
 
-/// How it begins until the folder is marked.
+/// How it begins when the folder could not be marked.
 const NOT_MARKED: &str = ".acton-ai-eval-";
 
 /// Why a job that can change files can't have a copy of them.
@@ -162,23 +162,31 @@ struct Marked {
 }
 
 impl Marked {
-    /// Makes one in `place`. It has the name that [`clear_left`] looks for
-    /// only once it is marked, so none is taken for one that was left.
+    /// Makes one in `place`. Only one that is marked keeps the name that
+    /// [`clear_left`] looks for, so none in use is taken for one that was
+    /// left. It is not named after it is marked: Windows renames no folder
+    /// with an open file in it. A [`clear_left`] that finds it before the
+    /// mark is held may remove it, and then the mark is taken in a new one.
     fn new_in(place: &Path) -> std::io::Result<Self> {
         let id = "copies".create_type_id::<V7>().to_string();
-        let new = place.join(format!("{NOT_MARKED}{id}"));
-        crate::owner_only::create_dir_all(&new)?;
-        let mut made = Self {
-            mark: OpenMark::take(&new),
-            path: new,
-            cleared: false,
-        };
-        if made.mark.is_some() {
-            let named = place.join(format!("{COPIES}{id}"));
-            std::fs::rename(&made.path, &named)?;
-            made.path = named;
+        let named = place.join(format!("{COPIES}{id}"));
+        crate::owner_only::create_dir_all(&named)?;
+        if let Some(mark) = OpenMark::take(&named) {
+            return Ok(Self {
+                path: named,
+                mark: Some(mark),
+                cleared: false,
+            });
         }
-        Ok(made)
+        // Nothing but the mark's file is in it.
+        let _ = std::fs::remove_dir_all(&named);
+        let path = place.join(format!("{NOT_MARKED}{id}"));
+        crate::owner_only::create_dir_all(&path)?;
+        Ok(Self {
+            path,
+            mark: None,
+            cleared: false,
+        })
     }
 
     /// Removes the folder with all that is in it, the mark last: when this
@@ -198,7 +206,6 @@ impl Marked {
         }
         match self.mark.take() {
             Some(mark) => shelf::unmark(&self.path, mark),
-            // The file is there where it could be made and not locked.
             None => std::fs::remove_dir_all(&self.path)?,
         }
         Ok(())

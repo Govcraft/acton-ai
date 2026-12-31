@@ -58,7 +58,7 @@ impl Place {
 
     /// Where the record called `name` in the results is written.
     pub(super) fn record_file(&self, name: &str) -> PathBuf {
-        self.works_in.join(name)
+        named_in(&self.works_in, name)
     }
 
     /// The results that the evaluation found in its folder.
@@ -118,11 +118,11 @@ impl Place {
         }
         let trials = results.cases.iter().flat_map(|case| &case.trials);
         for name in trials.filter_map(|trial| trial.record.as_ref()) {
-            let (new, place) = (self.works_in.join(name), self.out.join(name));
+            let (new, place) = (named_in(&self.works_in, name), named_in(&self.out, name));
             let failed =
                 |error: io::Error| format!("'{}' could not be replaced: {error}", place.display());
             if place.symlink_metadata().is_ok() {
-                moved.step(&place, aside.join(name)).map_err(failed)?;
+                moved.step(&place, named_in(&aside, name)).map_err(failed)?;
             }
             moved.step(&new, place.clone()).map_err(failed)?;
         }
@@ -150,6 +150,13 @@ impl Place {
             let _ = std::fs::remove_dir(folder);
         }
     }
+}
+
+/// The file in `folder` that the results call `name`. They separate folders
+/// with a `/` on every system. A person reads this path in a message, so it has
+/// the system's own separator.
+fn named_in(folder: &Path, name: &str) -> PathBuf {
+    folder.join(Path::new(name).components().collect::<PathBuf>())
 }
 
 /// What became of the results.

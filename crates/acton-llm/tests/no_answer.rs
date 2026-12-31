@@ -95,8 +95,10 @@ async fn a_server_that_is_not_there_was_not_reached() {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("a port");
     let address = format!("http://{}", listener.local_addr().expect("its address"));
     drop(listener);
+    // Windows tries for two seconds before it says that nobody is there.
+    let enough = Duration::from_secs(60);
     for config in clients(&address) {
-        let client = build_client(&config.with_timeout(ALLOWED)).expect("a client");
+        let client = build_client(&config.with_timeout(enough)).expect("a client");
         let asked = client
             .send_request(ClientRequest::new(&[Message::user("Hello")]))
             .await;

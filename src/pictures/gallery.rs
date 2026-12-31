@@ -960,7 +960,8 @@ mod tests {
         let is_read = |hung: &[Hung]| matches!(hung[0].standing, Standing::Shown(_));
         let hung = until(&mut feed, &id, is_read).await;
         assert_eq!(hung.len(), 4);
-        assert_eq!(&*hung[0].path, "out/my plot.png");
+        let path = Path::new("out").join("my plot.png");
+        assert_eq!(Path::new(&*hung[0].path), path);
 
         // A tool makes the last one before the answer is over.
         std::fs::write(project.folder.path().join("later.png"), png(5, 5)).expect("it is written");
