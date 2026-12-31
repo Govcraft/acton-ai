@@ -18,7 +18,7 @@ acton-core = { version = "12.0.0", default-features = false, features = ["secure
 [dev-dependencies]
 acton-ai-testkit = { path = "../../crates/acton-ai-testkit" }
 acton-ai = { path = "../..", default-features = false, features = ["tls-ring"] }
-acton-reactive = { version = "12.0.0", features = ["portable", "distributed", "ordered"] }
+acton-reactive = { version = "12.1.0", features = ["portable", "distributed", "ordered"] }
 anyhow = "1.0.105"
 axum = "0.8.9"
 base64 = "0.23.1"

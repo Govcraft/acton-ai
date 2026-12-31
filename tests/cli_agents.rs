@@ -248,6 +248,18 @@ async fn an_agents_file_is_changed_in_the_persons_editor() {
     assert_eq!(kept(&drawn), "half done\n");
     let after = std::fs::read_to_string(place.own("reviewer")).expect("it is there");
     assert_eq!(after, text);
+
+    // One that can't be read is found by the end of its path, so by all of
+    // it too. The editor gets a copy all the same.
+    let broken = place.own("reviewer");
+    std::fs::write(&broken, "---\nname: [\n---\n").expect("it is written");
+    let mut command = place.command(&["agent", "edit"]);
+    command.arg(broken.with_extension(""));
+    command.env("EDITOR", place.home.path().join("leaves"));
+    let drawn = words(&on_a_terminal(command, &[]).await);
+    assert_eq!(kept(&drawn), "half done\n");
+    let after = std::fs::read_to_string(&broken).expect("it is there");
+    assert_eq!(after, "---\nname: [\n---\n");
 }
 
 #[tokio::test]
@@ -581,5 +593,41 @@ async fn an_open_chat_changes_who_it_runs_as() {
         if screen == "pinned" {
             assert!(drawn.contains("shop · shipper · scripted"), "{drawn}");
         }
+    }
+}
+
+/// The agent answers on this machine, and the person's own provider doesn't.
+/// To leave the agent then sends the chat away, which is asked first.
+#[tokio::test]
+async fn going_back_to_no_agent_asks_before_the_chat_goes_elsewhere() {
+    for screen in ["pinned", "classic"] {
+        let local = MockServer::start(Vec::new()).await;
+        let other = MockServer::start(vec![Round::text("Line 3."), Round::text("Line 4.")]).await;
+        let place = place(&local, &other);
+        place.run(REVIEWER).await;
+        let config = place.shop.join("acton-ai.toml");
+        let text = std::fs::read_to_string(&config).expect("it is there");
+        let text = text.replace(
+            "default_provider = \"local\"",
+            "default_provider = \"away\"",
+        );
+        std::fs::write(&config, text).expect("config is written");
+        place
+            .run(&["chat", "--agent", "reviewer", "-m", "a secret"])
+            .await;
+
+        let mut command = place.command(&["chat"]);
+        command.env("ACTON_AI_CHAT_UI", screen);
+        let talk: &[(&[&str], Then)] = &[
+            (&["shop"], Then::Enter("/agent none")),
+            (&["models.example.com", "Go on with"], Then::Answer(b"n")),
+            (&["stays where it is"], Then::Enter("more")),
+            (&["Line 4."], Then::Enter("/exit")),
+        ];
+        let drawn = match screen {
+            "pinned" => on_a_terminal(command, talk).await,
+            _ => at_a_prompt(command, talk).await,
+        };
+        assert_eq!(other.requests().len(), 2, "{screen}: {}", words(&drawn));
     }
 }

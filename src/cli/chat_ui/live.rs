@@ -1333,7 +1333,6 @@ pub(super) async fn run(
         () = chat_is_ended() => (None, true),
     };
     let is_cut_off = is_ended || *lost.borrow();
-    let _stopping = crate::cli::runtime::Stopping::begins();
 
     if let Some(ticking) = ticking {
         ticking.cancel();

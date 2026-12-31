@@ -17,12 +17,11 @@ use crate::agents::AgentFile;
 use crate::agreements::FileShown;
 use crate::approval::desk::Guard;
 use crate::clock::EventTime;
-use crate::config::conversation::{ConversationSettings, Finds};
 use crate::config::tool::ProposeSetting;
 use crate::error::ActonAIError;
 use crate::input::{MessageQueue, Waiting};
 use crate::llm::StoodIn;
-use crate::providers::{MoveMeans, ProviderInfo, ProviderLocation};
+use crate::providers::{ProviderInfo, ProviderLocation};
 use crate::record::{HistoryRoom, Recorded};
 use crate::session::note::Ending;
 use crate::stream::CollectedResponse;
@@ -153,37 +152,23 @@ impl View {
     }
 
     /// Where the next message would take the whole chat if it ran as `agent`,
-    /// when that is somewhere else than now. `providers` are those of the
-    /// runtime. Ask the person before you
-    /// [choose](super::choices::ChooseForConversation) the agent then: they
-    /// may know it and not where it answers.
+    /// or as no agent any more, when that is somewhere else than now.
+    /// `providers` are those of the runtime. Ask the person before you
+    /// [choose](super::choices::ChooseForConversation) it then: they may know
+    /// the agent and not where it answers.
     ///
     /// `None` while there is nothing to send, and for an agent no chat can
     /// run as here, which the choice is refused for.
     #[must_use]
     pub fn sent_elsewhere_as(
         &self,
-        agent: &AgentFile,
+        agent: Option<&AgentFile>,
         providers: &[ProviderInfo],
     ) -> Option<ProviderLocation> {
-        if self.rows.is_empty() {
-            return None;
-        }
-        let finds = Finds::new(providers);
-        let own = ConversationSettings::clone(&self.settings.own);
-        let own = own.running_as(agent, providers).ok()?;
-        let next = finds.answering(&own.opens_on(&finds))?;
-        // With nothing that answers now, any other place is a new one.
-        let is_new = finds.answering(&self.settings.provider).map_or(
-            next.location != ProviderLocation::ThisMachine,
-            |now| {
-                let means = now.moving_to(&next, &own.sampling());
-                let elsewhere =
-                    |means: &MoveMeans| matches!(means, MoveMeans::SentElsewhere { .. });
-                means.iter().any(elsewhere)
-            },
-        );
-        is_new.then_some(next.location)
+        let has_something = !self.rows.is_empty();
+        has_something
+            .then(|| self.settings.sent_elsewhere_as(agent, providers))
+            .flatten()
     }
 
     /// Whether the last answer is where the plan is: it was asked for under
@@ -457,7 +442,7 @@ impl Retry {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::conversation::OpensOn;
+    use crate::config::conversation::{ConversationSettings, OpensOn};
     use crate::llm::{ProviderConfig, SamplingParams};
     use crate::session::note::Returned;
     use crate::session::row::Question;
@@ -495,27 +480,40 @@ mod tests {
 
         let full = chat("here", said.clone());
         assert_eq!(
-            full.sent_elsewhere_as(&as_on(Some("far")), &providers),
-            Some(place)
+            full.sent_elsewhere_as(Some(&as_on(Some("far"))), &providers),
+            Some(place.clone())
         );
         assert_eq!(
-            full.sent_elsewhere_as(&as_on(Some("here")), &providers),
+            full.sent_elsewhere_as(Some(&as_on(Some("here"))), &providers),
             None
         );
         // It stays where the chat is.
-        assert_eq!(full.sent_elsewhere_as(&as_on(None), &providers), None);
+        assert_eq!(full.sent_elsewhere_as(Some(&as_on(None)), &providers), None);
         assert_eq!(
-            full.sent_elsewhere_as(&as_on(Some("gone")), &providers),
+            full.sent_elsewhere_as(Some(&as_on(Some("gone"))), &providers),
             None
         );
         let back = chat("far", said);
         assert_eq!(
-            back.sent_elsewhere_as(&as_on(Some("here")), &providers),
+            back.sent_elsewhere_as(Some(&as_on(Some("here"))), &providers),
             None
         );
+        assert_eq!(back.sent_elsewhere_as(None, &providers), None);
+
+        // The agent kept the chat here, and the person's own provider is
+        // somewhere else.
+        let [here, mut far] = providers;
+        far.is_default = true;
+        let providers = [here, far];
+        let mut kept_here = chat("here", back.rows.clone());
+        let own = ConversationSettings::default();
+        let own = own.running_as(&as_on(Some("here")), &providers);
+        kept_here.settings.own = Arc::new(own.expect("it can"));
+        assert_eq!(kept_here.sent_elsewhere_as(None, &providers), Some(place));
+
         let empty = chat("here", Arc::default());
         assert_eq!(
-            empty.sent_elsewhere_as(&as_on(Some("far")), &providers),
+            empty.sent_elsewhere_as(Some(&as_on(Some("far"))), &providers),
             None
         );
     }

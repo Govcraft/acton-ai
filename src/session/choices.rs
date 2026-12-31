@@ -13,6 +13,7 @@ use super::note::AnsweredBy;
 use super::open::STORE_REPLY;
 use super::rules::{Event, Kept};
 use super::when_done;
+use crate::agents::AgentFile;
 use crate::config::conversation::{
     provider_called, unfit, ConversationChoice, ConversationSettings, Finds, NotChosen, OpensOn,
 };
@@ -22,7 +23,7 @@ use crate::config::{ConfigChanged, ConfigReloaded, ListSettings, SettingsList};
 use crate::facade::{AddModel, ModelAdded, ProvidersChanged};
 use crate::memory::SaveSessionSettings;
 use crate::prompt::BackgroundTurn;
-use crate::providers::ProviderInfo;
+use crate::providers::{MoveMeans, ProviderInfo, ProviderLocation};
 use crate::types::ConversationId;
 use acton_reactive::prelude::*;
 use std::sync::Arc;
@@ -71,6 +72,38 @@ impl ChatSettings {
             provider,
             ..Self::default()
         }
+    }
+
+    /// As [`View::sent_elsewhere_as`](super::view::View::sent_elsewhere_as),
+    /// for a front end that keeps what was said in another form: it doesn't
+    /// look whether there is anything to send.
+    #[must_use]
+    pub fn sent_elsewhere_as(
+        &self,
+        agent: Option<&AgentFile>,
+        providers: &[ProviderInfo],
+    ) -> Option<ProviderLocation> {
+        let finds = Finds::new(providers);
+        let mut own = ConversationSettings::clone(&self.own);
+        match agent {
+            Some(agent) => own = own.running_as(agent, providers).ok()?,
+            // What came with the agent goes with it, its provider too.
+            None => {
+                own.follow(ConversationChoice::Agent(None));
+            }
+        }
+        let next = finds.answering(&own.opens_on(&finds))?;
+        // With nothing that answers now, any other place is a new one.
+        let is_new = finds.answering(&self.provider).map_or(
+            next.location != ProviderLocation::ThisMachine,
+            |now| {
+                let means = now.moving_to(&next, &own.sampling());
+                let elsewhere =
+                    |means: &MoveMeans| matches!(means, MoveMeans::SentElsewhere { .. });
+                means.iter().any(elsewhere)
+            },
+        );
+        is_new.then_some(next.location)
     }
 }
 
