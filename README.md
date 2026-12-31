@@ -4,7 +4,9 @@ Acton AI is a Rust framework and CLI for building AI agents. Define tools as Rus
 
 [Acton Reactive](https://govcraft.github.io/acton-reactive/) supervises each agent, prompt, and tool call. You can set tool timeouts, switch providers on failure, or let an [ESP32 control the agent loop](#run-the-agent-loop-on-an-esp32) while a host handles inference.
 
-[Guides](https://govcraft.github.io/acton-ai/) · [Rust API](https://docs.rs/acton-ai/) · [Examples](https://github.com/Govcraft/acton-ai/tree/main/examples) · [CLI downloads](https://github.com/Govcraft/acton-ai/releases/latest) · [Upgrade to 0.44](https://govcraft.github.io/acton-ai/docs/upgrading-to-0-44)
+If you would rather chat in a window than in a terminal, [Acton AI Desktop](https://github.com/Govcraft/acton-ai-desktop) is an app on the same engine. It is an early version that you build from source.
+
+[Guides](https://govcraft.github.io/acton-ai/) · [Rust API](https://docs.rs/acton-ai/) · [Examples](https://github.com/Govcraft/acton-ai/tree/main/examples) · [CLI downloads](https://github.com/Govcraft/acton-ai/releases/latest) · [Desktop app](https://github.com/Govcraft/acton-ai-desktop) · [Upgrade to 0.44](https://govcraft.github.io/acton-ai/docs/upgrading-to-0-44)
 
 ## What the chat shows you
 
