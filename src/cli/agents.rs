@@ -225,13 +225,14 @@ impl AgentDesk {
             return Ok(vec!["This chat runs as no agent.".to_string()]);
         };
         // An agent on this machine can have kept the chat here.
-        if let Some(location) = view.sent_elsewhere_as(None, &ai.providers()) {
-            let question = FileQuestion::about_no_agent(goes_to(&location));
+        let goes = view.sent_elsewhere_as(None, &ai.providers());
+        if let Some(location) = &goes {
+            let question = FileQuestion::about_no_agent(goes_to(location));
             if ask(question).await != Said::Use {
                 return Ok(Vec::new());
             }
         }
-        let made = choose(chat, ConversationChoice::Agent(None)).await?;
+        let made = choose(chat, ConversationChoice::Agent(None), goes).await?;
         if let ChoiceMade::Refused(why) = made {
             return Err(CliError::request(why.to_string()));
         }
@@ -280,7 +281,7 @@ impl AgentDesk {
         } else if goes.is_some() && ask(FileQuestion::about_move(found, wants)).await != Said::Use {
             return Ok(Vec::new());
         }
-        let made = choose(chat, ConversationChoice::agent(agent)).await?;
+        let made = choose(chat, ConversationChoice::agent(agent), goes).await?;
         let unsaved = match made {
             ChoiceMade::Refused(why) => return Err(cannot_run(agent, &why, &providers)),
             ChoiceMade::UntilClosed { why } => why,
@@ -300,10 +301,21 @@ impl AgentDesk {
     }
 }
 
-async fn choose(chat: &Session, choice: ConversationChoice) -> Result<ChoiceMade, CliError> {
+/// Has the chat take `choice`. `agreed` is where the person was told that it
+/// sends the chat.
+async fn choose(
+    chat: &Session,
+    choice: ConversationChoice,
+    agreed: Option<ProviderLocation>,
+) -> Result<ChoiceMade, CliError> {
+    let choose = ChooseForConversation::new(choice);
+    let choose = match agreed {
+        Some(place) => choose.agreed_to(place),
+        None => choose,
+    };
     let closed = || CliError::request("the chat has closed");
     let running = chat.running().await.ok_or_else(closed)?;
-    let made = running.ask(ChooseForConversation::new(choice)).await;
+    let made = running.ask(choose).await;
     made.map_err(|_| closed())
 }
 

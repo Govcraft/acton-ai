@@ -577,6 +577,18 @@ if let ChoiceMade::Refused(why) = chat.ask(choice).await? {
 }
 ```
 
+A provider or an agent can take the chat somewhere else, and with the next message everything said so far goes there. The session refuses that with `NotChosen::SentElsewhere { to }` until the choice names the place. Ask the person, then choose again:
+
+```rust
+if let ChoiceMade::Refused(NotChosen::SentElsewhere { to }) = &made {
+    if window.ask(&format!("Send this chat to {}?", to.host().unwrap_or("another place"))).await {
+        chat.ask(choose.agreed_to(to.clone())).await?;
+    }
+}
+```
+
+`view.sent_elsewhere_as(agent, &providers)` says it beforehand for an agent, and `ProviderInfo::location` for a provider. Pass on the place the person was shown. A chat with nothing in it, and a move to this machine, need no yes.
+
 Nothing overtakes a choice. While `view.settings.choosing` is true, nothing goes to a model, and what the person sends waits in the queue. If a move to another provider is refused, the messages that waited stay in the queue. `view.settings.not_made` says why, and `SendNext` sends the first one to the provider the chat is still on. A turn that is running when the chat moves finishes on the provider it started with, and messages sent after the move go to the new one.
 
 A chat keeps the provider that answers its first question. When the default changes later, new chats start on the new one, and chats that are already going stay with their model. In a chat with no provider of its own the default answers, or the one your front end names with `OpenSession::standing_in`.
@@ -585,7 +597,7 @@ The provider a chat keeps can be gone when it is opened again. `view.settings.pr
 
 - `OpensOn::ToAdd`: a further model that nobody saved. The session adds it again, and what the person says waits meanwhile. If it is refused, `view.settings.not_added` says why, and the model counts as gone. A front end that lists every model it uses passes `OpenSession::with_every_model_listed`, and then nothing is added.
 - `OpensOn::Instead`: the provider that stands in is on this machine, or nothing was said in the chat yet. The chat goes on, so tell the person.
-- `OpensOn::AskFirst`: what stands in is not on this machine. Nothing is sent until the person has chosen a provider, with `ChooseForConversation`. The choice is kept with the chat.
+- `OpensOn::AskFirst`: what stands in is not on this machine. Nothing is sent until the person has chosen a provider, with `ChooseForConversation` and the place they agreed to. The choice is kept with the chat.
 
 **Settings the model proposes.** Start a `SettingsTool` with `Asker::of_the_chat()`, install it in the conversation, and pass it to `OpenSession::with_settings_tool`. What the model proposes is then in `view.asked_settings`, and `AnswerSetting` answers it: no, for this chat, or saved as the default. The session makes the change. Add `.saying(words)` to a no when the person wrote something with it: the session adds the words to the running turn as their next message, so the model acts on them, and they are shown and saved as theirs.
 

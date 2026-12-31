@@ -21,6 +21,7 @@ use acton_ai::memory::{
     ReleaseSession,
 };
 use acton_ai::prelude::*;
+use acton_ai::providers::ProviderLocation;
 use acton_ai::session::asked::{AnswerSetting, SettingAnswer};
 use acton_ai::session::back::GoBack;
 use acton_ai::session::chat::{Clear, SendNext, Submit, CLOSE_LIMIT};
@@ -1335,4 +1336,157 @@ async fn a_further_model_that_an_agent_names_is_added_for_it() {
     let settings = ConversationSettings::default().running_as(&reviewer("one/tiny"), &providers);
     let settings = settings.expect("it can be asked for");
     assert_eq!(settings.provider(), Some("one/tiny"));
+}
+
+/// Two providers on this machine, and one that is somewhere else.
+fn with_one_away(one: &MockServer, other: &MockServer) -> String {
+    let away = "[providers.away]\ntype = \"openai-compatible\"\n\
+                base_url = \"http://api.example.com/v1\"\nmodel = \"theirs\"\n";
+    format!("{}{away}", two(one, other))
+}
+
+fn away() -> ProviderLocation {
+    let host = "api.example.com".to_string();
+    ProviderLocation::Hosted { host }
+}
+
+fn not_agreed() -> ChoiceMade {
+    ChoiceMade::Refused(NotChosen::SentElsewhere { to: away() })
+}
+
+async fn choose_agreed(session: &Session, choice: ConversationChoice) -> ChoiceMade {
+    let chat = session.running().await.expect("it runs");
+    let choose = ChooseForConversation::new(choice).agreed_to(away());
+    chat.ask(choose).await.expect("it answers")
+}
+
+#[tokio::test]
+async fn a_chat_goes_to_a_new_place_only_where_the_person_agreed_to_it() {
+    let one = MockServer::start(vec![Round::text("Hello.")]).await;
+    let other = MockServer::start(Vec::new()).await;
+    let folder = tempfile::tempdir().expect("a folder");
+    let app = App::new(&with_one_away(&one, &other), &folder).await;
+    let session = app.open().await;
+
+    // With nothing said there is nothing to send.
+    let to_away = || provider(&app.ai, "away");
+    assert_eq!(choose(&session, to_away()).await, ChoiceMade::Kept);
+    let home = choose(&session, provider(&app.ai, "one")).await;
+    assert_eq!(home, ChoiceMade::Kept);
+    say(&session, "a secret").await;
+    answered(&session, 2).await;
+
+    let runs = |agent: Option<AgentFile>| ConversationChoice::Agent(agent.map(Box::new));
+    for choice in [to_away(), runs(Some(reviewer("away")))] {
+        assert_eq!(choose(&session, choice).await, not_agreed());
+    }
+    let chat = session.running().await.expect("it runs");
+    let configured = ChooseForConversation::as_configured(to_away());
+    let made = chat.ask(configured).await.expect("it answers");
+    assert_eq!(made, not_agreed());
+    // A yes to another place is none to this one.
+    let host = "api.example.org".to_string();
+    let elsewhere = ProviderLocation::Hosted { host };
+    let choose_it = ChooseForConversation::new(to_away()).agreed_to(elsewhere);
+    let made = chat.ask(choose_it).await.expect("it answers");
+    assert_eq!(made, not_agreed());
+    let on = |name: &str| OpensOn::Chosen(name.to_string());
+    assert_eq!(session.view().settings.provider, on("one"));
+
+    // On this machine nobody has to agree.
+    let made = choose(&session, runs(Some(reviewer("other")))).await;
+    assert_eq!(made, ChoiceMade::Kept);
+    let made = choose_agreed(&session, runs(Some(reviewer("away")))).await;
+    assert_eq!(made, ChoiceMade::Kept);
+    assert_eq!(session.view().settings.provider, on("away"));
+}
+
+/// A front end decides whether to ask from the last view it had, which can
+/// be older than what the chat has been told since.
+#[tokio::test]
+async fn a_choice_right_behind_another_is_held_to_where_the_chat_is_by_then() {
+    let one = MockServer::start(vec![Round::text("Hello.")]).await;
+    let other = MockServer::start(Vec::new()).await;
+    let folder = tempfile::tempdir().expect("a folder");
+    let app = App::new(&with_one_away(&one, &other), &folder).await;
+    let session = app.open().await;
+    let chat = session.running().await.expect("it runs");
+    let to = |name: &str| ChooseForConversation::new(provider(&app.ai, name));
+
+    // The first message is on its way, and no view has it yet.
+    chat.send(Submit::new(Question::new("a secret"))).await;
+    let made = chat.ask(to("away")).await.expect("it answers");
+    assert_eq!(made, not_agreed());
+    answered(&session, 2).await;
+
+    // The view still says that the chat is there, and it has gone back.
+    chat.send(to("away").agreed_to(away())).await;
+    chat.send(to("other")).await;
+    let made = chat.ask(to("away")).await.expect("it answers");
+    assert_eq!(made, not_agreed());
+    let settings = session.view().settings;
+    assert_eq!(settings.provider, OpensOn::Chosen("other".to_string()));
+}
+
+#[tokio::test]
+async fn a_chat_that_was_just_opened_again_is_not_sent_away_unasked() {
+    let one = MockServer::start(vec![Round::text("Hello.")]).await;
+    let other = MockServer::start(Vec::new()).await;
+    let folder = tempfile::tempdir().expect("a folder");
+    let app = App::new(&with_one_away(&one, &other), &folder).await;
+    let session = app.open().await;
+    say(&session, "a secret").await;
+    answered(&session, 2).await;
+    session.close(CLOSE_LIMIT).await;
+
+    let session = app.open().await;
+    let to_away = || provider(&app.ai, "away");
+    assert_eq!(choose(&session, to_away()).await, not_agreed());
+    assert_eq!(choose_agreed(&session, to_away()).await, ChoiceMade::Kept);
+}
+
+/// The chat's own model is gone, and nothing is sent to the one that would
+/// stand in before the person has said so. An agent there is no yes.
+#[tokio::test]
+async fn an_agent_does_not_send_a_chat_where_the_person_was_still_to_be_asked() {
+    let server = MockServer::start(vec![Round::text("Hello.")]).await;
+    let folder = tempfile::tempdir().expect("a folder");
+    on_a_model_nobody_saved(&server, &folder).await;
+    let config = "default_provider = \"away\"\n[providers.away]\ntype = \"openai-compatible\"\n\
+                  base_url = \"http://api.example.com/v1\"\nmodel = \"theirs\"\n";
+    let app = App::new(config, &folder).await;
+    let session = app.open().await;
+    let settings = session.view().settings;
+    assert!(matches!(settings.provider, OpensOn::AskFirst { .. }));
+
+    let agent = reviewer("away");
+    let providers = app.ai.providers();
+    assert_eq!(
+        session.view().sent_elsewhere_as(Some(&agent), &providers),
+        Some(away())
+    );
+    let choice = ConversationChoice::agent(&agent);
+    assert_eq!(choose(&session, choice.clone()).await, not_agreed());
+    let made = choose_agreed(&session, choice).await;
+    assert_eq!(made, ChoiceMade::Kept);
+}
+
+/// What was meant for the new place waits, and goes when the person says.
+#[tokio::test]
+async fn a_message_behind_a_choice_nobody_agreed_to_is_held() {
+    let one = MockServer::start(vec![Round::text("Hello.")]).await;
+    let other = MockServer::start(Vec::new()).await;
+    let folder = tempfile::tempdir().expect("a folder");
+    let app = App::new(&with_one_away(&one, &other), &folder).await;
+    let session = app.open().await;
+    say(&session, "a secret").await;
+    answered(&session, 2).await;
+
+    choose_and_say(&session, provider(&app.ai, "away"), "and more").await;
+    let view = once(&session, |view| view.settings.not_made.is_some()).await;
+    let why = NotChosen::SentElsewhere { to: away() };
+    assert_eq!(view.settings.not_made.as_deref(), Some(&why));
+    assert_eq!(view.queue.waiting().len(), 1);
+    assert!(view.turn.is_none());
+    assert_eq!(one.requests().len(), 1);
 }

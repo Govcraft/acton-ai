@@ -209,6 +209,14 @@ pub enum NotChosen {
     },
     /// The configuration did not say in time what the setting takes.
     NoAnswer,
+    /// It would send what was said somewhere else than now, and the choice
+    /// does not say that the person agreed to that place. Name it, ask them,
+    /// and choose again with
+    /// [`agreed_to`](crate::session::choices::ChooseForConversation::agreed_to).
+    SentElsewhere {
+        /// Where the chat would go.
+        to: ProviderLocation,
+    },
     /// The chat has closed. What it keeps stays as it is.
     Closed,
 }
@@ -223,6 +231,11 @@ impl fmt::Display for NotChosen {
             }
             Self::NoProvider { name } => write!(f, "there is no provider '{name}'"),
             Self::NoAnswer => f.write_str("the configuration did not answer"),
+            Self::SentElsewhere { to } => {
+                f.write_str("it sends the whole chat to ")?;
+                f.write_str(to.host().unwrap_or("a place that is not known"))?;
+                f.write_str(", and nobody has agreed to that")
+            }
             Self::Closed => f.write_str("the chat has closed"),
         }
     }
@@ -266,7 +279,9 @@ pub enum OpensOn {
     /// that has a provider of its own. Nobody has picked that for this
     /// conversation, so send nothing until the person has. Their yes is kept
     /// with [`ConversationSettings::starting_on`], or in an open
-    /// [chat session](crate::session) by choosing the provider.
+    /// [chat session](crate::session) by choosing the provider and naming
+    /// the place they
+    /// [agreed to](crate::session::choices::ChooseForConversation::agreed_to).
     AskFirst {
         /// The provider that is gone.
         gone: String,
