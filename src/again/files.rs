@@ -875,9 +875,11 @@ mod tests {
         std::os::unix::fs::symlink("kept.txt", shallow.join("link")).expect("linked");
 
         for at in [whole.path(), &shallow] {
-            // As it is here: on Windows git gives a clone other line ends.
-            let as_it_was = std::fs::read_to_string(at.join("kept.txt")).expect("read");
             let first = FilesCopy::of(at).await.expect("a copy is made");
+            let kept = || std::fs::read_to_string(first.workspace().join("kept.txt"));
+            // Git may give what it checks out other line ends on Windows.
+            let as_it_was = kept().expect("read");
+            assert_eq!(as_it_was.trim_end(), "second");
             let further = first.once_more_in(place.path()).await.expect("another");
             for asked in [&["status", "--short"][..], &["log", "--format=%H"]] {
                 let of = async |copy: &FilesCopy| git(copy.workspace(), asked).await;
@@ -887,8 +889,7 @@ mod tests {
             std::fs::write(further.workspace().join("kept.txt"), "mine\n").expect("written");
             commit(further.workspace()).await;
             let _ = git(further.workspace(), &["gc", "--quiet", "--prune=now"]).await;
-            let kept = std::fs::read_to_string(first.workspace().join("kept.txt"));
-            assert_eq!(kept.expect("read"), as_it_was);
+            assert_eq!(kept().expect("read"), as_it_was);
             git(first.workspace(), &["fsck"])
                 .await
                 .expect("it is whole");
