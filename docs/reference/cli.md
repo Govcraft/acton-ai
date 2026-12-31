@@ -757,6 +757,7 @@ What an agent in a task needs your OK for is asked in this chat too, with the nu
 | Ctrl+D | Leaves, and stops them too. While agents work you have to press it twice. The next `project chat` goes on where you left |
 
 - The coordinator reads the project's files and has the tools for tasks. It can't change a file, run a command, use the web, stop a task, change a limit, or merge. That is yours.
+- What you change in the project elsewhere, such as its limit, counts here from your next message.
 - It is the agent that `--coordinator` names, with that agent's model and instructions. Without one it is an agent without a role on your default provider.
 - What it costs itself counts for the project's limit.
 - One program at a time has the chat. A task that is open here can't be opened with `acton-ai task open` at the same time.

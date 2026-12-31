@@ -40,7 +40,7 @@ pub const DEFAULT_DELEGATION_DEPTH: usize = 3;
 ///
 /// That holds when the agent was created on the caller's runtime, which is
 /// the supported arrangement. An agent runs every turn on the
-/// [`ActonAI`](crate::ActonAI) it was created with, so an agent from another
+/// [`ActonAI`](crate::facade::ActonAI) it was created with, so an agent from another
 /// runtime answers to that runtime's policy, budget and audit trail, not the
 /// caller's. Nothing checks this for you.
 ///

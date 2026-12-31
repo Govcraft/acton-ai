@@ -639,7 +639,7 @@ pub enum FailedRequests {
     /// Where the rest of the log goes.
     WithTheRest,
     /// Not on the screen, where the command tells its person what they have
-    /// to know, unless it asks for them with [`show_failed_requests`]. A log
+    /// to know, unless it asks for them with `show_failed_requests`. A log
     /// file and the system's journal have them.
     NotOnScreen,
     /// Nowhere, and neither do those about spending caps that come near.

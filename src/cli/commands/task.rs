@@ -249,6 +249,26 @@ struct Command<'a> {
 }
 
 impl Command<'_> {
+    /// Hands out a task. A limit that isn't named is the one that the
+    /// project gives each task by now.
+    async fn hand_out(
+        &self,
+        words: &str,
+        agent: Option<&String>,
+        writes: bool,
+        budget: &Budget,
+    ) -> Result<Task, CliError> {
+        let now = self.desk.project_now().await?;
+        let hand_out = HandOut {
+            agent: agent.cloned(),
+            words: words.to_string(),
+            writes,
+            budget: budget.over(now.project.task_budget),
+        };
+        let handed = self.desk.ask(hand_out).await?.result;
+        handed.map_err(|why| self.refused(None, &why))
+    }
+
     async fn run(&self, command: &TaskCommand, ended: Option<&RunsEnded>) -> Result<(), CliError> {
         match command {
             TaskCommand::List { all } => self.list(*all).await,
@@ -259,14 +279,8 @@ impl Command<'_> {
                 read_only,
                 budget,
             } => {
-                let hand_out = HandOut {
-                    agent: agent.clone(),
-                    words: words.clone(),
-                    writes: !read_only,
-                    budget: budget.over(self.desk.project.project.task_budget),
-                };
-                let handed = self.desk.ask(hand_out).await?.result;
-                let task = handed.map_err(|why| self.refused(None, &why))?;
+                let task = self.hand_out(words, agent.as_ref(), !read_only, budget);
+                let task = task.await?;
                 self.aside(&format!("This is task {}.", task.number))?;
                 self.wait_for(task.number, ended).await
             }

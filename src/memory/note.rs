@@ -26,7 +26,7 @@
 //! the two.
 //!
 //! Trimming and compaction keep what the user asked for ahead of everything
-//! else. They read a user message through [`outside`], so a note is never
+//! else. They read a user message through `outside`, so a note is never
 //! kept as a request, never chosen as the request of a turn, and never
 //! weighed as the user's own words.
 //!
@@ -75,7 +75,7 @@ const NOTE_SHARE: usize = 8;
 const BYTES_A_TOKEN: usize = 3;
 
 /// The most a note holds in a conversation whose window leaves `available`
-/// tokens for the messages of a request: one part in [`NOTE_SHARE`] of it,
+/// tokens for the messages of a request: one part in `NOTE_SHARE` of it,
 /// and [`NOTE_CAP`] at most. All of [`NOTE_CAP`] when no window is known.
 #[must_use]
 pub fn cap_for(available: Option<usize>) -> usize {

@@ -1313,6 +1313,9 @@ fn ended(actor: &mut Work, number: u32) {
             Some(how) => settle(actor, number, how, asker),
         }
     }
+    if number == COORDINATOR {
+        lead::is_closed(actor);
+    }
     go_on(actor);
     has_left(actor);
 }

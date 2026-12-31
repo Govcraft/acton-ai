@@ -44,7 +44,7 @@ const GONE_REMEMBERED: usize = 64;
 
 /// What the records of every chat's turns may take together when a program's
 /// person says nothing, in MiB: what the `acton-ai` command uses, and what
-/// the [list of settings](crate::config::list) shows. A [`RecordsConfig`]
+/// the list of settings shows. A [`RecordsConfig`]
 /// has no limit until it is [given](RecordsConfig::with_limit_mb) one.
 pub const DEFAULT_RECORDS_LIMIT_MB: u64 = 1024;
 

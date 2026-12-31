@@ -16,7 +16,7 @@ use crate::worktrees::{Change, FileDiff};
 ///
 /// Nobody watches the files. Ask when the person comes back to the project.
 /// What an agent of a program that ended was working on is then
-/// [broken off](TaskStage::BrokenOff).
+/// [broken off](super::task::TaskStage::BrokenOff).
 #[acton_message]
 pub struct LookAtTasks;
 
@@ -237,7 +237,7 @@ impl Request for SetTaskBudget {
 }
 
 /// Stops every task, as when the program ends. Those at work are then
-/// [broken off](TaskStage::BrokenOff). Answered once all have let go.
+/// [broken off](super::task::TaskStage::BrokenOff). Answered once all have let go.
 #[acton_message]
 pub struct LeaveProject;
 

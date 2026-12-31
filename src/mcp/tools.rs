@@ -340,7 +340,7 @@ impl McpTools {
     /// supervision one by one, each has stopped, and has been heard, before
     /// the supervisor goes.
     ///
-    /// [`ActonAI::shutdown`](crate::ActonAI::shutdown) does this. Call it
+    /// [`ActonAI::shutdown`](crate::facade::ActonAI::shutdown) does this. Call it
     /// before `shutdown_all` when the servers were launched on a runtime of
     /// your own. Calling it again does nothing.
     pub async fn stop(&self) {
@@ -378,7 +378,7 @@ impl McpTools {
     /// The servers that were left out and why, in name order.
     ///
     /// Always empty for a runtime that did not
-    /// [start without what failed](crate::ActonAIBuilder::start_without_what_failed):
+    /// [start without what failed](crate::facade::ActonAIBuilder::start_without_what_failed):
     /// there the first of them fails the launch. A server listed here has no
     /// actor and no tools, and is tried again at the next launch.
     pub fn failed(&self) -> impl Iterator<Item = (&String, &McpError)> {

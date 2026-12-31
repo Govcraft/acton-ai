@@ -34,7 +34,7 @@
 //!
 //! # Shape
 //!
-//! The work is done by the [`Serve`] actor, subscribed to [`Ticked`] on the
+//! The work is done by the `Serve` actor, subscribed to [`Ticked`] on the
 //! broker. `execute` launches the runtime, starts the actor, and waits to be
 //! told it has drained.
 

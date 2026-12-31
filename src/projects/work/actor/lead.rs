@@ -8,7 +8,9 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use super::super::coordinator::{CoordinatorOpened, CoordinatorView, OpenCoordinator};
+use super::super::coordinator::{
+    CloseCoordinator, CoordinatorClosed, CoordinatorOpened, CoordinatorView, OpenCoordinator,
+};
 use super::super::reports::{
     ReportedState, ReportsForTurn, ReportsFound, ReportsTold, TaskReport, TasksReported,
 };
@@ -37,6 +39,11 @@ pub(super) struct Hears {
     woke: BTreeMap<u32, String>,
     /// It goes on in a moment, for this much news.
     goes_on: Option<(ScheduledSend, usize)>,
+    /// Who waits for its chat to be closed.
+    closing: Vec<OutboundEnvelope>,
+    /// Who asked for its chat while that was being closed, and whether they
+    /// agreed to where it goes.
+    opens_again: Vec<(bool, OutboundEnvelope)>,
 }
 
 /// To itself: who the coordinator is, for who wants its chat open.
@@ -163,38 +170,25 @@ impl ProjectWork {
 
 pub(super) fn handlers(work: &mut ManagedActor<Idle, ProjectWork, Supervising>) {
     work.mutate_on_sync::<OpenCoordinator>(|actor, ctx| {
-        let (agreed, asker) = (ctx.message().agreed, ctx.reply_envelope());
-        let opened = |result| CoordinatorOpened { result };
-        let model = &mut actor.model;
-        if !model.leaving.is_empty() {
-            return answer(actor, asker, opened(Err(TaskError::Stopping)));
-        }
-        if let Some(own) = &mut model.tasks.coordinator {
-            if let Some(runs) = own.runs.clone() {
-                return answer(actor, asker, opened(Ok(runs)));
+        opens(actor, ctx.message().agreed, ctx.reply_envelope());
+    });
+    work.mutate_on_sync::<CloseCoordinator>(|actor, ctx| {
+        let asker = ctx.reply_envelope();
+        let own = actor.model.tasks.coordinator.as_ref();
+        let result = match own.filter(|own| own.child.is_some()) {
+            None => Ok(()),
+            Some(own) if own.now == TaskNow::Stopping => {
+                return actor.model.hears.closing.push(asker);
             }
-            if own.child.is_some() {
-                own.opening.push(Asker::Coordinates(asker));
-                return;
+            Some(_) if actor.model.view().is_under_way() => Err(TaskError::AtWork),
+            Some(_) => {
+                actor.model.hears.closing.push(asker);
+                // It only counts for one that is at work, and it isn't.
+                stop(actor, COORDINATOR, TaskStage::BrokenOff);
+                return actor.model.publish();
             }
-        }
-        let folder = model.folder();
-        let (Some(how), Some(files), Some(project)) = (
-            model.how.clone(),
-            model.files.clone(),
-            model.project.clone(),
-        ) else {
-            return;
         };
-        let me = actor.handle().clone();
-        actor.handle().tracker().spawn(async move {
-            let found = CoordinatorFound {
-                result: coordinator(&how, &files, &project, folder).await,
-                agreed,
-                asker,
-            };
-            tell::while_running(&me, found).await;
-        });
+        answer(actor, asker, CoordinatorClosed { result });
     });
     work.mutate_on_sync::<CoordinatorFound>(|actor, ctx| {
         let CoordinatorFound {
@@ -282,6 +276,54 @@ pub(super) fn handlers(work: &mut ManagedActor<Idle, ProjectWork, Supervising>) 
             }
         });
     });
+}
+
+/// Opens the coordinator's chat for `asker`.
+fn opens(actor: &mut Work, agreed: bool, asker: OutboundEnvelope) {
+    let opened = |result| CoordinatorOpened { result };
+    let model = &mut actor.model;
+    if !model.leaving.is_empty() {
+        return answer(actor, asker, opened(Err(TaskError::Stopping)));
+    }
+    if let Some(own) = &mut model.tasks.coordinator {
+        if own.child.is_some() && own.now == TaskNow::Stopping {
+            return model.hears.opens_again.push((agreed, asker));
+        }
+        if let Some(runs) = own.runs.clone() {
+            return answer(actor, asker, opened(Ok(runs)));
+        }
+        if own.child.is_some() {
+            own.opening.push(Asker::Coordinates(asker));
+            return;
+        }
+    }
+    let folder = model.folder();
+    let (Some(how), Some(files), Some(project)) = (
+        model.how.clone(),
+        model.files.clone(),
+        model.project.clone(),
+    ) else {
+        return;
+    };
+    let me = actor.handle().clone();
+    actor.handle().tracker().spawn(async move {
+        let found = CoordinatorFound {
+            result: coordinator(&how, &files, &project, folder).await,
+            agreed,
+            asker,
+        };
+        tell::while_running(&me, found).await;
+    });
+}
+
+/// The coordinator's chat is closed.
+pub(super) fn is_closed(actor: &mut Work) {
+    for asker in std::mem::take(&mut actor.model.hears.closing) {
+        answer(actor, asker, CoordinatorClosed { result: Ok(()) });
+    }
+    for (agreed, asker) in std::mem::take(&mut actor.model.hears.opens_again) {
+        opens(actor, agreed, asker);
+    }
 }
 
 /// The coordinator's chat is open. A new one begins with what comes from now

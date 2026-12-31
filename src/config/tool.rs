@@ -332,7 +332,7 @@ pub struct ProposeSetting {
     /// The provider the setting belongs to, for one kept under a provider.
     pub provider: Option<String>,
     /// Its key in the configuration, as
-    /// [`SettingChange`](super::SettingChange) takes it.
+    /// [`SettingChange`] takes it.
     pub key: Vec<String>,
     /// The value in force. `None` when nothing sets it.
     pub value_now: Option<toml::Value>,

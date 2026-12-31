@@ -1607,7 +1607,7 @@ impl PromptBuilder {
     /// which does this for a turn of a conversation.
     ///
     /// A turn resumed from its checkpoint has the messages it had taken. Its
-    /// [`TurnEnded`](crate::conversation::TurnEnded) names only those it
+    /// [`TurnEnded`] names only those it
     /// took since.
     #[must_use]
     pub fn add_from(mut self, asker: impl Into<crate::config::tool::Asker>) -> Self {
@@ -1788,7 +1788,7 @@ impl PromptBuilder {
     ///
     /// Every request and its answer, every tool call and the decision made
     /// about it, with timing and cost. Start the recorder with
-    /// [`ActonAI::record_run`](crate::ActonAI::record_run); the same one can
+    /// [`ActonAI::record_run`](crate::facade::ActonAI::record_run); the same one can
     /// follow several prompts. Take the result with
     /// [`RunRecorder::finish`](crate::record::RunRecorder::finish). See
     /// [`crate::record`] for what the record contains.

@@ -2234,7 +2234,7 @@ pub async fn create_session_in(
 ///
 /// # Errors
 ///
-/// [`PersistenceErrorKind::ConversationExists`] when the database holds a
+/// [`PersistenceErrorKind::ConversationExists`](super::error::PersistenceErrorKind::ConversationExists) when the database holds a
 /// conversation with that ID, and whatever [`create_session_in`] fails
 /// with. Nothing is written then.
 pub async fn create_session_for(

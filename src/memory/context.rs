@@ -362,7 +362,7 @@ pub(crate) const OVERSIZED_TOOL_RESULT_PLACEHOLDER: &str =
 
 /// How much of earlier turns' tool work one fit gave up so that a request
 /// fits its window: see
-/// [`ContextWindow::fit_turn_reporting`]. Nothing in the request stands
+/// `ContextWindow::fit_turn_reporting`. Nothing in the request stands
 /// for a round that was dropped whole, so only the fit can say.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
@@ -850,7 +850,7 @@ impl ContextWindow {
     /// Holds what tool calls returned to `cap` tokens of `history`.
     ///
     /// Does nothing until the results together pass `cap`. Then the oldest
-    /// are replaced by [`OVERSIZED_TOOL_RESULT_PLACEHOLDER`] until half of
+    /// are replaced by `OVERSIZED_TOOL_RESULT_PLACEHOLDER` until half of
     /// `cap` is left, and the history is not touched again until the cap is
     /// passed again. The results of the newest turn, those after the last
     /// thing the user asked, are never replaced here: they are what the
