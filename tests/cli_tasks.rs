@@ -1,0 +1,324 @@
+//! Tasks through the built program: handed out, looked at, told more, and
+//! merged with the `task` command.
+#![cfg(target_os = "linux")]
+mod mock_llm;
+
+use mock_llm::{MockServer, Round};
+use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
+use std::process::{Output, Stdio};
+use std::time::Duration;
+use tempfile::TempDir;
+
+/// A home, and a repository in it with one commit.
+struct Place {
+    home: TempDir,
+    shop: PathBuf,
+}
+
+fn git(at: &Path, arguments: &[&str]) -> String {
+    let ran = std::process::Command::new("git")
+        .current_dir(at)
+        .args(arguments)
+        .output()
+        .expect("git runs");
+    assert!(ran.status.success(), "{arguments:?}: {ran:?}");
+    String::from_utf8_lossy(&ran.stdout).trim().to_string()
+}
+
+fn place(server: &MockServer) -> Place {
+    let home = tempfile::tempdir().expect("a temp dir");
+    let shop = home.path().join("shop");
+    std::fs::create_dir(&shop).expect("the folder is made");
+    std::fs::write(shop.join("shop.txt"), "tea\n").expect("written");
+    std::fs::write(shop.join("AGENTS.md"), "Count in dozens.\n").expect("written");
+    git(&shop, &["init", "--quiet", "--initial-branch=main"]);
+    git(&shop, &["config", "user.name", "A Person"]);
+    git(&shop, &["config", "user.email", "person@example.invalid"]);
+    git(&shop, &["add", "."]);
+    git(&shop, &["commit", "--quiet", "-m", "first"]);
+    let config = format!(
+        "default_provider = \"local\"\n{}\n[persistence]\ndb_path = \"chats.db\"\n",
+        server.provider_toml("local", "scripted"),
+    );
+    std::fs::write(home.path().join("acton-ai.toml"), config).expect("config is written");
+    Place { home, shop }
+}
+
+impl Place {
+    fn command(&self, args: &[&str]) -> tokio::process::Command {
+        let home = self.home.path();
+        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_acton-ai"));
+        command
+            .current_dir(&self.shop)
+            .arg("--config")
+            .arg(home.join("acton-ai.toml"))
+            .args(args)
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", home)
+            .env("XDG_CONFIG_HOME", home.join(".config"))
+            .env("XDG_DATA_HOME", home.join(".data"))
+            .env("TERM", "xterm")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        command
+    }
+
+    async fn output(&self, args: &[&str]) -> Output {
+        self.command(args).output().await.expect("the program runs")
+    }
+
+    /// Runs what has to work and returns what it said on both streams.
+    async fn run(&self, args: &[&str]) -> String {
+        let done = self.output(args).await;
+        assert!(done.status.success(), "{args:?}: {done:?}");
+        String::from_utf8([done.stdout, done.stderr].concat()).expect("text")
+    }
+
+    /// Runs what has to be refused and returns why it was.
+    async fn refused(&self, args: &[&str]) -> String {
+        let done = self.output(args).await;
+        assert!(!done.status.success(), "{args:?}: {done:?}");
+        String::from_utf8(done.stderr).expect("text")
+    }
+
+    async fn json(&self, args: &[&str]) -> Value {
+        let done = self.output(&[&["--json"], args].concat()).await;
+        assert!(done.status.success(), "{args:?}: {done:?}");
+        serde_json::from_slice(&done.stdout).expect("JSON")
+    }
+
+    async fn state(&self, task: &str) -> Value {
+        self.json(&["task", "show", task]).await["state"].clone()
+    }
+}
+
+fn writes(name: &str) -> Round {
+    let arguments = json!({ "path": name, "content": "fresh\n" });
+    Round::tool_call(name, "write_file", arguments)
+}
+
+#[tokio::test]
+async fn work_is_handed_out_told_more_and_merged() {
+    let bash = json!({ "command": "touch ../outside" });
+    let server = MockServer::start(vec![
+        writes("milk.txt"),
+        Round::text("There is milk now."),
+        Round::tool_call("runs", "bash", bash),
+        Round::text("I could not run it."),
+    ])
+    .await;
+    let place = place(&server);
+    let nobody = place.refused(&["task", "list"]).await;
+    assert!(
+        nobody.contains("no project is about ~/shop") && nobody.contains("project new NAME"),
+        "{nobody}"
+    );
+    place.run(&["project", "new", "Shop"]).await;
+    let none = place.run(&["task", "list"]).await;
+    assert!(none.contains("No task of Shop is open."), "{none}");
+
+    let done = place.run(&["task", "new", "Add milk"]).await;
+    for said in [
+        "This is task 1.",
+        "There is milk now.\n",
+        "It changed 1 file:\n  milk.txt  +1 -0, new",
+        "task merge 1` commits them on main.",
+    ] {
+        assert!(done.contains(said), "{said}: {done}");
+    }
+    assert!(!place.shop.join("milk.txt").exists(), "it is not merged");
+    let asked = server.requests()[0].to_string();
+    assert!(asked.contains("Count in dozens."), "{asked}");
+    let list = place.run(&["task", "list"]).await;
+    assert!(list.contains("1  answered  -  Add milk"), "{list}");
+    let diff = place.output(&["task", "diff", "1"]).await;
+    let diff = String::from_utf8(diff.stdout).expect("text");
+    assert!(
+        diff.starts_with("diff --git") && diff.ends_with("+fresh\n"),
+        "{diff}"
+    );
+    let strange = place.refused(&["task", "diff", "1", "tea.txt"]).await;
+    assert!(strange.contains("changed nothing in tea.txt"), "{strange}");
+
+    // Nobody loses sight of what an agent did.
+    let stays = place
+        .refused(&["project", "remove", "shop", "--force"])
+        .await;
+    assert!(
+        stays.contains("1 task has a worktree that you did not merge")
+            && stays.contains("task --project shop list"),
+        "{stays}"
+    );
+
+    // Nobody is there to say yes to a command.
+    let more = place.run(&["task", "say", "1", "Test it."]).await;
+    assert!(more.contains("I could not run it."), "{more}");
+    let requests = server.requests();
+    let told = mock_llm::tool_results(&requests[3]);
+    assert!(
+        told.last().is_some_and(|told| told.contains("approve")),
+        "{told:?}"
+    );
+
+    let closed = place.refused(&["task", "close", "1"]).await;
+    assert!(
+        closed.contains("not merged, kept or thrown away"),
+        "{closed}"
+    );
+    let kept = place.refused(&["task", "throw-away", "1"]).await;
+    assert!(
+        kept.contains("--force") && kept.contains("milk.txt  +1 -0"),
+        "{kept}"
+    );
+    std::fs::write(place.shop.join("milk.txt"), "sour\n").expect("written");
+    let way = place.refused(&["task", "merge", "1"]).await;
+    assert!(way.contains("something of yours is in the way"), "{way}");
+    std::fs::remove_file(place.shop.join("milk.txt")).expect("gone");
+    let merged = place.run(&["task", "merge", "1"]).await;
+    let commit = git(&place.shop, &["log", "-1", "--format=%h %s"]);
+    assert!(commit.ends_with(" Add milk"), "{commit}");
+    assert!(
+        merged.contains("Task 1 is merged into main as the commit"),
+        "{merged}"
+    );
+    assert!(place.shop.join("milk.txt").exists());
+    let list = place.run(&["task", "list"]).await;
+    assert!(
+        list.contains("1 task that you are done with is not listed"),
+        "{list}"
+    );
+    let all = place.json(&["task", "list", "--all"]).await;
+    assert_eq!(all["tasks"][0]["state"], "merged");
+    assert_eq!(all["tasks"][0]["agent"], Value::Null);
+
+    // What the first project's tasks did and cost is not the next one's.
+    place.run(&["project", "remove", "shop", "--force"]).await;
+    let next = place.run(&["project", "new", "Shop"]).await;
+    assert!(next.contains("Saved shop-2 in"), "{next}");
+    let list = place.json(&["task", "list", "--all"]).await;
+    assert_eq!(list["tasks"], json!([]));
+}
+
+#[tokio::test]
+async fn a_task_that_is_stopped_goes_on_and_is_kept_as_a_branch() {
+    let slow = Round::text_by_word("one two three four five six seven eight nine ten");
+    let server = MockServer::start(vec![
+        writes("milk.txt"),
+        slow.paced(Duration::from_secs(2)),
+        Round::text("There is milk now."),
+        Round::text("There is tea."),
+    ])
+    .await;
+    let place = place(&server);
+    place.run(&["project", "new", "Shop"]).await;
+    let agent = [
+        "agent",
+        "new",
+        "builder",
+        "--description",
+        "Builds.",
+        "--instructions",
+        "You are the builder.",
+    ];
+    place.run(&agent).await;
+    let new = ["task", "new", "Add milk", "--agent", "builder"];
+    let running = place.command(&new).spawn().expect("it starts");
+    let begun = async {
+        while server.request_count() < 2 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let begun = tokio::time::timeout(Duration::from_secs(30), begun).await;
+    begun.expect("the agent wrote the file");
+    let id = running.id().expect("it runs").to_string();
+    let elsewhere = place.refused(&["task", "say", "1", "Hurry."]).await;
+    assert!(
+        elsewhere.contains("another program has the task open"),
+        "{elsewhere}"
+    );
+    assert_eq!(place.state("1").await, "open elsewhere");
+    let sent = std::process::Command::new("kill")
+        .args(["-INT", &id])
+        .status();
+    assert!(sent.expect("kill runs").success());
+    let ended = running.wait_with_output().await.expect("it ends");
+    let said = String::from_utf8_lossy(&ended.stderr);
+    assert_eq!(ended.status.code(), Some(130), "{said}");
+    assert!(said.contains("What task 1 did so far is kept"), "{said}");
+    assert_eq!(place.state("1").await, "stopped");
+
+    let more = place.json(&["task", "say", "1", "Go on."]).await;
+    assert_eq!(
+        (&more["task"], &more["text"], &more["project"]),
+        (&json!(1), &json!("There is milk now."), &json!("shop"))
+    );
+    assert_eq!(more["change"]["files"][0]["path"], "milk.txt");
+    let asked = server.requests()[2].to_string();
+    assert!(asked.contains("You are the builder."), "{asked}");
+    let keep = ["task", "keep", "1", "agents/milk", "-m", "Sell milk"];
+    let kept = place.run(&keep).await;
+    assert!(
+        kept.contains("Task 1 is kept as the branch agents/milk."),
+        "{kept}"
+    );
+    let subject = git(&place.shop, &["log", "-1", "--format=%s", "agents/milk"]);
+    assert_eq!(subject, "Sell milk");
+
+    // One that only looks has no worktree, and is closed when it is done.
+    let looks = ["task", "new", "What is sold?", "--read-only"];
+    let looks = place.run(&looks).await;
+    assert!(looks.contains("There is tea."), "{looks}");
+    let change = place.refused(&["task", "diff", "2"]).await;
+    assert!(change.contains("no worktree of its own"), "{change}");
+    place.run(&["task", "close", "2"]).await;
+}
+
+#[tokio::test]
+async fn a_task_waits_for_a_limit_that_the_person_raises() {
+    let server = MockServer::start(vec![
+        Round::text("There is tea.").with_usage(400, 100),
+        Round::text("There is milk.").with_usage(400, 100),
+    ])
+    .await;
+    let place = place(&server);
+    let new = ["project", "new", "Shop", "--budget-tokens", "300"];
+    place.run(&new).await;
+    for zero in [
+        &["task", "new", "x", "--budget-tokens", "0"][..],
+        &["task", "new", "x", "--budget-usd", "0"],
+        &["task", "limit", "1"],
+    ] {
+        let refused = place.refused(zero).await;
+        assert!(refused.contains("budget"), "{refused}");
+    }
+    let nobody = place
+        .refused(&["task", "new", "x", "--agent", "gone"])
+        .await;
+    assert!(nobody.contains("no agent 'gone' may work"), "{nobody}");
+    place.run(&["task", "new", "What is sold?"]).await;
+    let waits = place.refused(&["task", "new", "What else?"]).await;
+    assert!(
+        waits.contains("task 2 has not begun") && waits.contains("500 of 300 tokens"),
+        "{waits}"
+    );
+    assert_eq!(place.state("2").await, "not begun");
+    let edit = ["project", "edit", "shop", "--budget-tokens", "5000"];
+    place.run(&edit).await;
+    let begun = place.run(&["task", "start", "2"]).await;
+    assert!(begun.contains("There is milk."), "{begun}");
+    let again = place.refused(&["task", "start", "2"]).await;
+    assert!(again.contains("has begun already"), "{again}");
+    let limit = ["task", "limit", "2", "--budget-usd", "1.50"];
+    let limit = place.run(&limit).await;
+    assert!(limit.contains("$0.00 of $1.50"), "{limit}");
+    place.run(&["task", "rename", "2", "Look at milk"]).await;
+    let shown = place.run(&["task", "show", "2"]).await;
+    assert!(
+        shown.contains("Task 2  Look at milk") && shown.contains("limit of its own: $1.50"),
+        "{shown}"
+    );
+}

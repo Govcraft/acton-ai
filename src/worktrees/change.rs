@@ -73,6 +73,27 @@ pub struct Change {
     pub wants_signing: bool,
 }
 
+impl Change {
+    /// The branch that a merge as `how` goes to, for
+    /// [`MergeChange`](super::MergeChange). `None` where it can't be merged
+    /// like that: [`fits`](Self::fits) says why.
+    ///
+    /// A change that is no commit on the branch can still come as
+    /// [`Edits`](MergeAs::Edits): when it builds on edits that the person has
+    /// not committed, and when the branch has all of it and the files in the
+    /// folder differ.
+    #[must_use]
+    pub fn goes_to(&self, how: &MergeAs) -> Option<&str> {
+        match (&self.fits, how) {
+            (Ok(into), _) => Some(&into.branch),
+            (Err(NotMerged::NeedsEditsCommitted(_) | NotMerged::Nothing), MergeAs::Edits) => {
+                self.branch.as_deref()
+            }
+            (Err(_), _) => None,
+        }
+    }
+}
+
 /// Something new in a worktree that is no part of the change, by its way from
 /// the top.
 #[derive(Clone, Debug, PartialEq, Eq)]

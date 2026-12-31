@@ -685,6 +685,43 @@ One change for each pull request.
 - `--at-once` says how many tasks may be at work at the same time, and `--worktrees false` has agents work in your folder itself, one that changes files at a time.
 - `--budget-usd` and `--budget-tokens` limit what all tasks together may use, counted from the first one on. `--task-budget-usd` and `--task-budget-tokens` limit each. A limit in dollars alone needs a price for each provider that isn't on this machine. `--no-budget` and `--no-task-budget` take the limits away.
 - `project edit` keeps comments and settings it doesn't know. It never overwrites a change that somebody else made to the file in the meantime, and keeps what you wrote in your editor when it can't be saved.
+- `project remove` is refused while the project has a task that waits, is at work, or has a worktree that you did not merge, keep or throw away. A new project never takes over the finished tasks of an older one of the same name, or what they cost.
+
+### Hand out work
+
+A task is work that an agent does in a project. One that changes files works in a git worktree of its own, so that nothing in your folder changes until you merge it, and several can work at the same time:
+
+```bash
+cd ~/code/stats-lib
+acton-ai task new "Add streaming percentiles." --agent builder
+acton-ai task list                      # those you have not decided about
+acton-ai task show 3                    # what was asked, the answer, and the files
+acton-ai task diff 3                    # line by line
+acton-ai task say 3 "Test the empty list too."
+acton-ai task merge 3                   # one commit on the branch you are on
+```
+
+The project is the one about the folder you are in. `--project KEY`, before the command, names another. Other applications built on acton-ai have the same tasks.
+
+`task new`, `task say` and `task start` wait for the answer and write it to standard output, and what they say beside it to standard error. With `--json` the answer is one line, with the files that changed. Run several at once in terminals of their own. Ctrl+C stops the agent. What it did so far is kept, and `task say` has it go on.
+
+**Nobody is asked meanwhile.** An agent edits files in its own worktree. A shell command, and any other call that needs your OK, is refused, and the agent is told so. `--approval auto` lets them all run, and `[tool_policy] allow` those you name. The project's `AGENTS.md` files are used as they are, as in `chat -m`.
+
+| Command | What it does |
+|---|---|
+| `task new "WORDS"` | Hands out work. `--agent NAME` says to whom, `--read-only` gives it no tool that changes files, and `--budget-usd` or `--budget-tokens` limits it in place of what the project gives each task |
+| `task start N` | Begins one that could not begin, as when the project's limit was used up |
+| `task say N "WORDS"` | Tells the agent more. When its provider is another one by now, that is refused unless you add `--elsewhere` |
+| `task merge N` | Commits the change on the branch you are on, with the task's title or `--message`. `--as-edits` puts it in your files and leaves the commit to you |
+| `task keep N BRANCH` | Keeps the change as a branch |
+| `task throw-away N --force` | Deletes the change. Nothing brings it back |
+| `task close N` | Is done with a task that changed nothing |
+| `task limit N` | Lets it use more or less, or with `--as-project` what the project gives each |
+| `task rename N "TITLE"` | Gives it another title |
+
+- Edits of yours that are not committed stay as they are in a merge. Where your branch changed in the same places, nothing is merged and `task merge` says which files clash.
+- A task that is open in another program says `open elsewhere`. Stop it there before you go on with it here.
+- Where git can't make worktrees, as in a folder without a repository, an agent works in your folder itself. There every change needs your OK, so with nobody to ask it can only look.
 
 ### Find an earlier message
 

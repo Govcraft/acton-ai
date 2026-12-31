@@ -29,6 +29,7 @@ pub mod runtime;
 pub(crate) mod settings;
 mod setup;
 pub mod stopping;
+mod tasks;
 pub mod trust;
 mod turn_shelf;
 mod typed;
@@ -326,6 +327,27 @@ pub enum Commands {
     )]
     Project(commands::project::ProjectArgs),
 
+    /// Hand out work in a project, see what became of it, and merge it.
+    #[command(
+        long_about = "A task is work that an agent does in a project. One that changes files \
+                            has a git worktree of its own, so that nothing in your folder changes \
+                            until you merge it. The project is the one about the folder you are \
+                            in, unless --project names another. Other applications built on \
+                            acton-ai have the same tasks.\n\n\
+                            Examples:\n  \
+                              acton-ai task new \"Add streaming percentiles.\" --agent builder\n  \
+                              acton-ai task list\n  \
+                              acton-ai task diff 3\n  \
+                              acton-ai task say 3 \"Test the empty list too.\"\n  \
+                              acton-ai task merge 3\n\n\
+                            `new`, `start` and `say` wait for the answer and write it to standard \
+                            output. Run several at once in terminals of their own. Nobody is \
+                            asked meanwhile: an agent edits files in its own worktree, and \
+                            commands are refused unless --approval auto or [tool_policy] allow \
+                            lets them run."
+    )]
+    Task(commands::task::TaskArgs),
+
     /// Show the resolved configuration file and effective values.
     #[command(long_about = "Display which configuration file the CLI loaded (or \
                             was overridden to load via --config), the full search \
@@ -461,6 +483,9 @@ pub async fn run(mut cli: Cli) -> i32 {
         }
         Commands::Project(args) => {
             on_heap(|| commands::project::execute(args, &output, source, provider)).await
+        }
+        Commands::Task(args) => {
+            on_heap(|| commands::task::execute(args, &output, source, provider, &cli.trust)).await
         }
         Commands::Config(args) => commands::config::execute(args, &output, source, provider),
         Commands::Settings(args) => {

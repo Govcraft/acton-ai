@@ -1,0 +1,197 @@
+//! The tasks of a project, as the commands use them.
+//!
+//! What a task is and what may be done with it is the library's to know, in
+//! the [`ProjectWork`]. Here is how a command gives it what it needs: the
+//! configuration, the places that every application of the person shares, and
+//! what the tools of an agent are kept out of.
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+use acton_reactive::prelude::*;
+
+use super::agents::AgentDesk;
+use super::error::CliError;
+use super::projects::ProjectDesk;
+use super::runtime::CliRuntime;
+use super::trust::{Trust, TrustArgs};
+use super::{first_run, own_files, ConfigSource};
+use crate::config::{ActonAIConfig, CliFileConfig};
+use crate::facade::ActonAIBuilder;
+use crate::memory::FactStoreConfig;
+use crate::projects::work::{
+    chats_of, default_place, LeaveProject, LookAtTasks, ProjectView, ProjectWork, WorkConfig,
+};
+use crate::projects::FoundProject;
+use crate::safe_defaults::SafeStart;
+use crate::worktrees::WorktreesConfig;
+
+/// How long a task's step gets. Git can take minutes in a large repository,
+/// and a merge waits for the ones before it.
+const STEP_REPLY: Duration = Duration::from_secs(30 * 60);
+/// How long the agents get to let go as the command ends.
+const LEAVES_WITHIN: Duration = Duration::from_secs(60);
+
+/// A project's tasks, for one run of a command.
+pub(crate) struct TaskDesk {
+    runtime: CliRuntime,
+    work: ActorHandle,
+    pub(crate) project: FoundProject,
+}
+
+impl TaskDesk {
+    /// Opens the project `named`, or the one about the folder that the
+    /// command runs in. No task begins.
+    ///
+    /// # Errors
+    ///
+    /// When there is no such project, and when nothing can be launched with
+    /// the configuration.
+    pub(crate) async fn open(
+        source: ConfigSource<'_>,
+        provider: Option<&str>,
+        trust: &TrustArgs,
+        named: Option<&str>,
+    ) -> Result<Self, CliError> {
+        let explicit = source.explicit;
+        let approval = trust.approval;
+        let (mut config, _, _) = CliRuntime::load_config(source)?;
+        let mut trust = Trust::resolve(trust, config.cli.as_ref(), false)?;
+        if config.providers.is_empty() {
+            first_run::provider_from_environment(&mut config)?;
+        }
+        if let Some(provider) = provider {
+            config.default_provider = Some(provider.to_string());
+        }
+        if approval.is_some() {
+            let cli = config.cli.get_or_insert_with(CliFileConfig::default);
+            cli.approval = approval;
+        }
+        config
+            .defaults
+            .get_or_insert_with(Default::default)
+            .date_in_prompt
+            .get_or_insert(true);
+        let uses_agents_md = std::mem::replace(&mut trust.agents_md, false);
+        // The agents have runtimes of their own, with the tools. This one
+        // has the project's actor and answers nothing, so it needs no
+        // server, asks no provider how large its models' windows are, and
+        // nobody has to be signed in to merge.
+        let mut own = config.clone();
+        own.mcp_servers.clear();
+        let trust = trust.adjustable();
+        let runtime = CliRuntime::from_config_with(own, explicit, None, &[], &trust, |builder| {
+            builder.without_context_window()
+        })
+        .await?;
+        let opened = Self::over(&runtime, config, explicit, &trust, uses_agents_md, named).await;
+        match opened {
+            Ok((work, project)) => Ok(Self {
+                runtime,
+                work,
+                project,
+            }),
+            Err(why) => {
+                runtime.shutdown().await?;
+                Err(why)
+            }
+        }
+    }
+
+    async fn over(
+        runtime: &CliRuntime,
+        config: ActonAIConfig,
+        explicit: Option<&PathBuf>,
+        trust: &Trust,
+        uses_agents_md: bool,
+        named: Option<&str>,
+    ) -> Result<(ActorHandle, FoundProject), CliError> {
+        let mut actors = runtime.ai.runtime().clone();
+        let projects = ProjectDesk::open(&mut actors).await?;
+        let project = projects.chosen(named, &trust.workspace).await?;
+        let nowhere = || CliError::configuration("there is no data folder to keep tasks in");
+        let tasks = default_place().ok_or_else(nowhere)?;
+        let worktrees = WorktreesConfig::default_place().ok_or_else(nowhere)?;
+        crate::owner_only::create_dir_all(&tasks)?;
+        let chats = chats_of(&tasks).to_string_lossy().into_owned();
+        let time = runtime.ai.time_source().clone();
+        let store = super::chat_session::start_store(&mut actors, time, &chats).await?;
+
+        let home = dirs::home_dir().unwrap_or_default();
+        let folders = project.project.folders_at(&home);
+        let folder = folders.first().unwrap_or(&trust.workspace);
+        let agents = AgentDesk::open(&mut actors, folder).await;
+
+        let facts = FactStoreConfig::shared(&config, explicit.map(PathBuf::as_path));
+        let closed = own_files::of(runtime.session_database(), facts.file());
+        let settings = explicit.cloned();
+        let adds = adding(&config)?;
+        let how = WorkConfig::new(
+            &runtime.ai,
+            config,
+            &store,
+            agents.keeper(),
+            tasks,
+            worktrees,
+        )
+        .home(home)
+        .starting(move |start| {
+            // The command does what `approval = "auto"` says.
+            let start = start.follow_auto();
+            let start = closed.iter().fold(start, SafeStart::own_files);
+            settings.iter().fold(start, SafeStart::settings_file)
+        })
+        .adding(adds)
+        .unattended();
+        let how = match uses_agents_md {
+            true => how.instructions_unasked(),
+            false => how,
+        };
+        Ok((ProjectWork::start(&how, &project).await, project))
+    }
+
+    /// Asks the project's actor one thing.
+    pub(crate) async fn ask<M>(&self, request: M) -> Result<M::Response, CliError>
+    where
+        M: Request + ActonMessage + 'static,
+    {
+        let answer = self.work.ask_with_timeout(request, STEP_REPLY).await;
+        answer.map_err(|error| CliError::request(format!("the tasks did not answer: {error}")))
+    }
+
+    /// The project and its tasks as their files are now.
+    pub(crate) async fn look(&self) -> Result<ProjectView, CliError> {
+        let looked = self.ask(LookAtTasks).await?.result;
+        looked.map_err(|why| CliError::request(why.to_string()))
+    }
+
+    /// Lets go of every task and ends the actors.
+    pub(crate) async fn close(self) -> Result<(), CliError> {
+        let left = self.work.ask_with_timeout(LeaveProject, LEAVES_WITHIN);
+        if let Err(error) = left.await {
+            tracing::warn!(%error, "a task may still be open");
+        }
+        self.runtime.shutdown().await
+    }
+}
+
+/// What the runtime of each task gets besides the configuration.
+#[cfg(any(feature = "tls-ring", feature = "fips"))]
+fn adding(
+    config: &ActonAIConfig,
+) -> Result<impl Fn(ActonAIBuilder) -> ActonAIBuilder + Send + Sync + 'static, CliError> {
+    let mut providers = config.providers.values();
+    let has_a_plan = providers.any(|one| one.provider_type.eq_ignore_ascii_case("chatgpt"));
+    let app = has_a_plan.then(super::chatgpt_app).transpose()?;
+    Ok(move |builder: ActonAIBuilder| match &app {
+        Some(app) => builder.chatgpt(app.clone()),
+        None => builder,
+    })
+}
+
+#[cfg(not(any(feature = "tls-ring", feature = "fips")))]
+fn adding(
+    _config: &ActonAIConfig,
+) -> Result<impl Fn(ActonAIBuilder) -> ActonAIBuilder + Send + Sync + 'static, CliError> {
+    Ok(|builder: ActonAIBuilder| builder)
+}

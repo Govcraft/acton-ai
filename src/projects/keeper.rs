@@ -60,6 +60,11 @@ impl Request for SaveProject {
 /// Deletes a project's file, for the person. It is gone for good. The
 /// project's folders stay as they are.
 ///
+/// Refused with [`ProjectChangeError::HasTasks`] while a task of the project
+/// is at work, or has a worktree that the person did not merge, keep or throw
+/// away. The tasks that are finished stay where they are kept, and no new
+/// project takes them over.
+///
 /// No tool a model is given sends this.
 #[acton_message]
 pub struct RemoveProject {
@@ -116,7 +121,8 @@ enum Said {
 ///
 /// ```rust,ignore
 /// let folder = acton_ai::projects::own_folder().ok_or("no home folder")?;
-/// let keeper = ProjectKeeper::spawn(&mut runtime, folder).await;
+/// let tasks = acton_ai::projects::work::default_place().ok_or("no data folder")?;
+/// let keeper = ProjectKeeper::spawn(&mut runtime, folder, tasks).await;
 ///
 /// let mut project = ProjectFile::new("stats-lib 1.0");
 /// project.folders = vec!["~/code/stats-lib".into()];
@@ -136,10 +142,20 @@ pub struct ProjectKeeper {
 impl ProjectKeeper {
     /// Starts the actor over `folder`, which need not be there:
     /// [`own_folder`](super::own_folder) is the one that every application
-    /// shares. It reads nothing before it is asked to.
-    pub async fn spawn(runtime: &mut ActorRuntime, folder: impl Into<PathBuf>) -> ActorHandle {
+    /// shares. `tasks` is where the projects' tasks are kept, as in
+    /// [`WorkConfig::new`](super::work::WorkConfig::new):
+    /// [`default_place`](super::work::default_place) is what they share. It
+    /// reads nothing before it is asked to.
+    pub async fn spawn(
+        runtime: &mut ActorRuntime,
+        folder: impl Into<PathBuf>,
+        tasks: impl Into<PathBuf>,
+    ) -> ActorHandle {
         let mut keeper = runtime.new_actor_with_name::<Self>("projects".to_string());
-        keeper.model.folder = Some(Arc::new(ProjectFolder(folder.into())));
+        keeper.model.folder = Some(Arc::new(ProjectFolder {
+            files: folder.into(),
+            tasks: tasks.into(),
+        }));
         keeper
             .mutate_on_sync::<LookAtProjects>(|actor, ctx| {
                 take(actor, Asked::Look, ctx.reply_envelope());
@@ -282,7 +298,8 @@ mod tests {
         let (host, mut runtime) = ActorHost::launch().await.expect("the actors start");
         let dir = tempfile::tempdir().expect("a folder");
         let root = dir.path().canonicalize().expect("it is there");
-        let keeper = ProjectKeeper::spawn(&mut runtime, root.join("projects")).await;
+        let keeper =
+            ProjectKeeper::spawn(&mut runtime, root.join("projects"), root.join("tasks")).await;
         Place {
             _host: host,
             runtime,
@@ -362,6 +379,34 @@ mod tests {
 
     #[acton_actor]
     struct Heard;
+
+    #[tokio::test]
+    async fn a_project_with_an_unfinished_task_stays() {
+        let place = place().await;
+        let new = ProjectFile::new("Shop").to_text().expect("written");
+        let made = place.save(SaveProjectTo::New, &new).await.expect("saved");
+        let tasks = place.root.join("tasks/shop");
+        std::fs::create_dir_all(&tasks).expect("made");
+        let task = tasks.join("0001.json");
+        std::fs::write(&task, "{}").expect("written");
+        let not = place.remove(&made.shown).await.expect_err("it has a task");
+        assert!(
+            matches!(not, ProjectChangeError::HasTasks(has) if has.unreadable == 1),
+            "{not:?}"
+        );
+        assert!(place.look().await.get("shop").is_some());
+
+        // Somebody deletes the file by hand. Another project of that name
+        // doesn't get the tasks of the first.
+        std::fs::remove_file(&made.shown.path).expect("gone");
+        let other = place.save(SaveProjectTo::New, &new).await.expect("saved");
+        assert_eq!(other.key, "shop-2");
+        place.remove(&other.shown).await.expect("removed");
+        std::fs::remove_file(&task).expect("gone");
+        let again = place.save(SaveProjectTo::New, &new).await.expect("saved");
+        assert_eq!(again.key, "shop");
+        place.remove(&again.shown).await.expect("removed");
+    }
 
     #[tokio::test]
     async fn a_file_that_is_no_project_is_said_with_why() {

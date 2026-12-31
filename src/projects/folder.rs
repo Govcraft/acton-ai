@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use super::file::{ProjectFile, ProjectFileError};
+use super::work::{has_tasks, unless_unfinished, UnfinishedTasks};
 use crate::agreements::FileShown;
 use crate::instructions::{read_inside, LeftOutReason, MAX_INSTRUCTION_FILE_BYTES};
 use crate::markdown_files::{self, stem, write, For, ENDING};
@@ -101,6 +102,28 @@ impl ProjectList {
         self.projects.iter()
     }
 
+    /// The projects that work in `folder` is work on: `folder` is one of
+    /// theirs, or lies in one, and nobody else's lies between the two. It is
+    /// more than one where several projects are about the same folder.
+    /// `home` stands for `~` in the projects' folders.
+    #[must_use]
+    pub fn about(&self, folder: &Path, home: &Path) -> Vec<&FoundProject> {
+        let whole = |path: &Path| dunce::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let folder = whole(folder);
+        let depth = |found: &FoundProject| {
+            let folders = found.project.folders_at(home).into_iter();
+            let around = folders.map(|one| whole(&one));
+            let around = around.filter(|one| folder.starts_with(one));
+            around.map(|one| one.components().count()).max()
+        };
+        let about = self.iter().map(|found| (depth(found), found));
+        let about: Vec<_> = about.filter(|(depth, _)| depth.is_some()).collect();
+        let closest = about.iter().map(|(depth, _)| *depth).max();
+        let about = about.into_iter();
+        let about = about.filter(|(depth, _)| Some(*depth) == closest);
+        about.map(|(_, found)| found).collect()
+    }
+
     /// The files that no project came of.
     #[must_use]
     pub fn problems(&self) -> &[ProjectProblem] {
@@ -134,6 +157,9 @@ pub enum ProjectChangeError {
     NotFound,
     /// The file is one that isn't used, such as one that is too large.
     LeftOut(LeftOutReason),
+    /// The project has tasks that something is still to become of. Without
+    /// its file, nobody could reach them.
+    HasTasks(UnfinishedTasks),
     /// It could not be written or taken away.
     Failed {
         /// Which file or folder.
@@ -150,6 +176,11 @@ impl fmt::Display for ProjectChangeError {
             Self::ChangedSince { .. } => f.write_str("the file was changed in the meantime"),
             Self::NotFound => f.write_str("there is no such project's file any more"),
             Self::LeftOut(reason) => reason.fmt(f),
+            Self::HasTasks(unfinished) => {
+                let count = unfinished.count();
+                let tasks = if count == 1 { "task" } else { "tasks" };
+                write!(f, "the project has {count} unfinished {tasks}")
+            }
             Self::Failed { path, reason } => write!(f, "{}: {reason}", path.display()),
         }
     }
@@ -166,14 +197,19 @@ fn at(path: &Path, error: &io::Error) -> ProjectChangeError {
 
 /// The folder of one person's projects.
 #[derive(Clone, Debug)]
-pub(super) struct ProjectFolder(pub(super) PathBuf);
+pub(super) struct ProjectFolder {
+    pub(super) files: PathBuf,
+    /// Where the tasks of each project are kept, in a folder called by its
+    /// key.
+    pub(super) tasks: PathBuf,
+}
 
 impl ProjectFolder {
     /// Reads the files.
     pub(super) fn find(&self) -> ProjectList {
         let mut list = ProjectList::default();
         // The folder itself may be a link, as in a home that is kept in git.
-        let Ok(folder) = self.0.canonicalize() else {
+        let Ok(folder) = self.files.canonicalize() else {
             return list;
         };
         let (paths, are_all) = markdown_files::in_folder(&folder);
@@ -251,32 +287,46 @@ impl ProjectFolder {
     }
 
     fn save_new(&self, name: &str, text: &str) -> Result<FileShown, ProjectChangeError> {
-        crate::owner_only::create_dir_all(&self.0).map_err(|error| at(&self.0, &error))?;
-        let folder = self.0.canonicalize().map_err(|error| at(&self.0, &error))?;
+        crate::owner_only::create_dir_all(&self.files).map_err(|error| at(&self.files, &error))?;
+        let folder = self
+            .files
+            .canonicalize()
+            .map_err(|error| at(&self.files, &error))?;
         let key = key_of(name);
-        let mut path = folder.join(&key).with_extension(ENDING);
-        for number in 2..=MOST_OF_ONE_NAME {
+        let more = (2..=MOST_OF_ONE_NAME).map(|number| format!("{key}-{number}"));
+        for key in std::iter::once(key.clone()).chain(more) {
+            // The tasks of a project that was deleted are not this one's, and
+            // neither is what they cost.
+            let tasks = self.tasks.join(&key);
+            if has_tasks(&tasks).map_err(|error| at(&tasks, &error))? {
+                continue;
+            }
+            let path = folder.join(format!("{key}.{ENDING}"));
             match write(&path, text, For::Owner, None) {
                 Ok(()) => return Ok(FileShown::new(path, text)),
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                    path = folder.join(format!("{key}-{number}.{ENDING}"));
-                }
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
                 Err(error) => return Err(at(&path, &error)),
             }
         }
+        let path = folder.join(format!("{key}.{ENDING}"));
         Err(at(&path, &io::ErrorKind::AlreadyExists.into()))
     }
 
-    /// Takes the file away. Where it is a link, the link alone.
+    /// Takes the file away, unless a task of the project is unfinished. Where
+    /// it is a link, the link alone.
     pub(super) fn remove(&self, shown: &FileShown) -> Result<(), ProjectChangeError> {
         self.is_as_shown(shown)?;
-        std::fs::remove_file(&shown.path).map_err(|error| at(&shown.path, &error))
+        let tasks = self.tasks.join(stem(&shown.path));
+        let removed = unless_unfinished(&tasks, || std::fs::remove_file(&shown.path));
+        let removed = removed.map_err(|error| at(&tasks, &error))?;
+        let removed = removed.map_err(ProjectChangeError::HasTasks)?;
+        removed.map_err(|error| at(&shown.path, &error))
     }
 
     /// Whether the file is one of the folder's and still says what the person
     /// was shown.
     fn is_as_shown(&self, shown: &FileShown) -> Result<(), ProjectChangeError> {
-        let folder = self.0.canonicalize();
+        let folder = self.files.canonicalize();
         let folder = folder.map_err(|_| ProjectChangeError::NotFound)?;
         if shown.path.parent() != Some(&folder) {
             return Err(ProjectChangeError::NotFound);
@@ -336,5 +386,38 @@ mod tests {
             assert_eq!(key_of(name), key);
         }
         assert_eq!(key_of(&"a".repeat(100)).len(), MOST_IN_A_KEY);
+    }
+
+    #[test]
+    fn a_folder_is_that_of_the_projects_around_it() {
+        let dir = tempfile::tempdir().expect("a folder");
+        let home = dir.path().canonicalize().expect("it is there");
+        std::fs::create_dir_all(home.join("code/shop/src")).expect("made");
+        let project = |key: &str, folder: &str| {
+            let mut project = ProjectFile::new(key);
+            project.folders = vec![folder.into()];
+            FoundProject {
+                key: key.to_string(),
+                project,
+                shown: FileShown::new(key, ""),
+                text: "".into(),
+            }
+        };
+        let list = ProjectList {
+            projects: vec![
+                project("all", "~/code"),
+                project("other", "~/code/shop-2"),
+                project("shop", "~/code/shop"),
+                project("tills", "~/code/shop"),
+            ],
+            problems: Vec::new(),
+        };
+        let about = |folder: &str| {
+            let about = list.about(&home.join(folder), &home).into_iter();
+            about.map(|found| found.key.as_str()).collect::<Vec<_>>()
+        };
+        assert_eq!(about("code/shop/src"), ["shop", "tills"]);
+        assert_eq!(about("code"), ["all"]);
+        assert!(about(".").is_empty());
     }
 }

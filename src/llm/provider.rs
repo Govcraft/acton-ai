@@ -584,7 +584,8 @@ impl LLMProvider {
                 let pacer = actor.model.pacer.clone();
                 Reply::pending(async move {
                     if let Some(pacer) = pacer {
-                        pacer.send(gone).await;
+                        // Both can stop with the runtime, in any order.
+                        tell::while_running(&pacer, gone).await;
                     }
                 })
             });

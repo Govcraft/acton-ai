@@ -19,6 +19,7 @@ use crate::cli::projects::{folders, limit, missing, ProjectDesk};
 use crate::cli::settings::tilde;
 use crate::cli::{editor, program_name, ConfigSource};
 use crate::prelude::ActorHost;
+use crate::projects::work::UnfinishedTasks;
 use crate::projects::{
     FoundProject, ProjectChangeError, ProjectFile, RemoveProject, SaveProject, SaveProjectTo,
 };
@@ -464,9 +465,12 @@ impl Command<'_> {
         }
         let shown = found.shown.clone();
         let removed = self.desk.ask(RemoveProject { shown }).await?.result;
-        removed.map_err(|why| {
-            let why = make_safe(&why.to_string());
-            CliError::request(format!("nothing was deleted: {why}"))
+        removed.map_err(|why| match why {
+            ProjectChangeError::HasTasks(tasks) => has_tasks(&found.key, &tasks),
+            why => {
+                let why = make_safe(&why.to_string());
+                CliError::request(format!("nothing was deleted: {why}"))
+            }
         })?;
         if self.output.mode() == OutputMode::Json {
             self.output.write_json(&json!({ "removed": found.key }))?;
@@ -483,6 +487,34 @@ fn listed(names: &[String]) -> String {
         return "nobody".to_string();
     }
     make_safe(&names.join(", "))
+}
+
+/// Why a project can't be deleted that has work in it.
+fn has_tasks(key: &str, tasks: &UnfinishedTasks) -> CliError {
+    let some = |count: usize, one: &str, many: &str| match count {
+        0 => None,
+        1 => Some(format!("1 task {one}")),
+        count => Some(format!("{count} tasks {many}")),
+    };
+    let has = [
+        some(tasks.at_work, "waits or is at work", "wait or are at work"),
+        some(
+            tasks.undecided,
+            "has a worktree that you did not merge, keep or throw away",
+            "have worktrees that you did not merge, keep or throw away",
+        ),
+        some(
+            tasks.unreadable,
+            "is from a newer version of this program",
+            "are from a newer version of this program",
+        ),
+    ];
+    let has: Vec<_> = has.into_iter().flatten().collect();
+    CliError::request(format!(
+        "nothing was deleted: {}. `{} task --project {key} list` lists them",
+        has.join(", "),
+        program_name()
+    ))
 }
 
 fn refused(why: &ProjectChangeError) -> CliError {

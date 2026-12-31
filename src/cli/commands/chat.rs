@@ -10,8 +10,10 @@ mod making;
 mod one_message;
 mod place;
 
+pub(super) use self::arriving::Arriving;
 pub(crate) use self::making::Going;
 use self::making::{Before, Making, Open, Word};
+pub(super) use self::one_message::{answer_in, until_answered};
 use super::sampling::SamplingArgs;
 use crate::approval::make_safe;
 use crate::cli::agents::{can_run, cannot_run, AgentDesk};
