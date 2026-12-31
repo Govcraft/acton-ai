@@ -534,12 +534,19 @@ async fn an_agent_is_not_told_of_tools_it_may_not_use() {
     place.run(&["chat", "-m", "hello"]).await;
     let any = local.requests()[0]["messages"][0]["content"].to_string();
     assert!(any.contains("call memory_update or memory_forget"), "{any}");
+    assert!(any.contains("You have tools. Use them correctly."), "{any}");
 
     let reader = make("reader", "read_file").await;
     assert!(reader.contains("Tests need nextest"), "{reader}");
     assert!(reader.contains("Never say something is noted"), "{reader}");
     for tool in ["memory_", "list_skills", "exit_conversation"] {
         assert!(!reader.contains(tool), "{tool}: {reader}");
+    }
+    let told = "You have one tool, `read_file`, and no other. You can't change files or run \
+                commands.";
+    assert!(reader.contains(told), "{reader}");
+    for more in ["You have tools", "shell", "Before writing"] {
+        assert!(!reader.contains(more), "{more}: {reader}");
     }
     let keeper = make("keeper", "memory_update").await;
     assert!(keeper.contains("call memory_update before you"), "{keeper}");

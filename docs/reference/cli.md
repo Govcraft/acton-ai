@@ -636,7 +636,7 @@ Name the line and the input that breaks it.
 
 - `name` can be anything but `none`, which `/agent` takes for no agent.
 - `provider` is the name of one of your providers, or `NAME/MODEL` for another model of it. It is never an address, and a file with one is refused. An agent without a provider answers on the one the chat is on.
-- `tools` can only take tools away. Your approvals and tool rules count as in any chat. Without the line, the agent has every tool the chat has. The chat says when the agent names a tool that isn't there, and `agent new`, `edit` and `show` name the tools that aren't acton-ai's own: those need an MCP server. The model is told only of tools the agent may use.
+- `tools` can only take tools away. Your approvals and tool rules count as in any chat. Without the line, the agent has every tool the chat has. The chat says when the agent names a tool that isn't there, and `agent new`, `edit` and `show` name the tools that aren't acton-ai's own: those need an MCP server. The model is told which tools it has and what it can't do with them, and is told of no other.
 - The instructions follow the chat's system prompt.
 - The chat stays with its agent when you open it again, also when the file has changed since. The chat says so each time it opens, and `--agent` with the same name takes the file as it is now. For a project's agent that asks you again first.
 - When the agent's provider isn't configured, the chat doesn't start on another one. It says which provider is missing.

@@ -33,7 +33,7 @@ use tokio::time::timeout;
 const PATIENCE: Duration = Duration::from_secs(30);
 
 /// How the note begins.
-const CHANGED: &str = "The user has changed who answers.";
+const CHANGED: &str = "The user has changed ";
 
 /// Keeps what it was asked, and says the same to everything.
 #[derive(Debug, Default)]
@@ -288,7 +288,7 @@ async fn the_model_is_told_once_who_answers_with_the_first_message_after_a_chang
 
     // A new version of it, another one, and nobody.
     let changes = [
-        (Some(&newer), "you are \"pirate\""),
+        (Some(&newer), "You are still \"pirate\""),
         (Some(&german), "you are \"german\""),
         (None, "the instructions of \"german\" are over"),
     ];

@@ -14,10 +14,15 @@
 //! own conversation that set [`DEFAULT_SYSTEM_PROMPT`] itself. It also
 //! reaches a session that stored an earlier default with its history.
 //!
-//! The result depends only on which of the three tools are offered, so it
-//! is the same text on every turn of a conversation and a provider's
-//! prompt cache keeps working.
+//! A request that can't read files, change them and run commands, as one of an
+//! agent with a few tools, is also told which tools it has and what it can't
+//! do, by the words of a [`ToolPrompt`](super::ToolPrompt).
+//!
+//! The result depends only on which tools are offered, so it is the same
+//! text on every turn of a conversation and a provider's prompt cache keeps
+//! working.
 
+use super::tool_prompt::{either, some_tools, Reach, ToolPrompt};
 use super::EXIT_CONVERSATION_TOOL;
 use std::borrow::Cow;
 
@@ -80,8 +85,9 @@ RESPONSE STYLE:
 ENDING:
 Call `exit_conversation` with a short friendly farewell when the user clearly wants to leave. Triggers include: bye, goodbye, quit, exit, stop, done, that's all, thanks that's it, see ya, later, no more questions, I'm good.";
 
-const OPENING: &str =
-    "You are a helpful assistant in a terminal. You have tools. Use them correctly.\n\nRULES:\n";
+const ROLE: &str = "You are a helpful assistant in a terminal.";
+
+const HAS_TOOLS: &str = "You have tools. Use them correctly.";
 
 const LIST_SKILLS_RULE: &str = "Call `list_skills` once, in the first turn, and not again if its result is already in the history.";
 
@@ -164,23 +170,73 @@ impl DefaultPromptTools {
 /// without a gap.
 #[must_use]
 pub fn default_system_prompt(tools: DefaultPromptTools) -> String {
-    let mut rules = Vec::with_capacity(RULES.len() + 2);
+    written(tools, HAS_TOOLS, RULES.map(Cow::Borrowed).to_vec())
+}
+
+/// The default system prompt for a request offered the tools `names`, which
+/// can't do everything it speaks of.
+fn default_for_some(tools: DefaultPromptTools, names: &[&str]) -> String {
+    let [when_to_call, answer_directly, one_at_a_time, arguments, errors, honest, announce] = RULES;
+    let has = |any_of: &[&str]| any_of.iter().any(|tool| names.contains(tool));
+    let found_out: Vec<&str> = [
+        (&["read_file", "grep"][..], "file contents"),
+        (&["list_directory", "glob"], "directory listings"),
+        (&["web_fetch", "web_search"], "current web pages"),
+        (&["bash"], "shell output"),
+        (&["calculate"], "exact arithmetic"),
+    ]
+    .into_iter()
+    .filter_map(|(tools, what)| has(tools).then_some(what))
+    .collect();
+    let changes: Vec<&str> = [
+        (&["write_file"][..], "writing files"),
+        (&["edit_file"], "editing files"),
+        (&["bash"], "running shell commands that change state"),
+    ]
+    .into_iter()
+    .filter_map(|(tools, what)| has(tools).then_some(what))
+    .collect();
+
+    let mut rules = Vec::with_capacity(RULES.len());
+    if !names.is_empty() {
+        const EVERYTHING: &str = "file contents, directory listings, current web pages, shell \
+                                  output, or exact arithmetic";
+        rules.push(match found_out.is_empty() {
+            true => Cow::Owned(when_to_call.replace(&format!(": {EVERYTHING}"), "")),
+            false => Cow::Owned(when_to_call.replace(EVERYTHING, &either(&found_out))),
+        });
+        rules.push(answer_directly.into());
+        rules.extend([one_at_a_time, arguments, errors].map(Cow::Borrowed));
+    }
+    rules.push(honest.into());
+    if !changes.is_empty() {
+        const EVERY_CHANGE: &str =
+            "writing files, editing files, or running shell commands that change state";
+        rules.push(announce.replace(EVERY_CHANGE, &either(&changes)).into());
+    }
+    written(tools, &some_tools(names, None), rules)
+}
+
+/// The prompt with what it says `of_tools`, and with `general` rules among
+/// those that `tools` ask for.
+fn written(tools: DefaultPromptTools, of_tools: &str, general: Vec<Cow<'_, str>>) -> String {
+    let mut rules: Vec<Cow<'_, str>> = Vec::with_capacity(general.len() + 3);
     if tools.list_skills {
-        rules.push(LIST_SKILLS_RULE);
+        rules.push(LIST_SKILLS_RULE.into());
         // "Those skills" are the ones the first rule lists.
         if tools.activate_skill {
-            rules.push(ACTIVATE_SKILL_RULE);
+            rules.push(ACTIVATE_SKILL_RULE.into());
         }
     }
-    let (when_to_call, the_rest) = RULES.split_at(2);
-    rules.extend(when_to_call);
+    let mut general = general.into_iter();
+    rules.extend(general.by_ref().take(2));
     if tools.propose_settings {
-        rules.push(PROPOSE_RULE);
+        rules.push(PROPOSE_RULE.into());
     }
-    rules.extend(the_rest);
+    rules.extend(general);
 
     let mut prompt = String::with_capacity(DEFAULT_SYSTEM_PROMPT.len());
-    prompt.push_str(OPENING);
+    prompt.push_str(&format!("{ROLE} {of_tools}\n\nRULES:\n"));
     for (at, rule) in rules.iter().enumerate() {
         prompt.push_str(&format!("{}. {rule}\n", at + 1));
     }
@@ -191,20 +247,37 @@ pub fn default_system_prompt(tools: DefaultPromptTools) -> String {
     prompt
 }
 
-/// A system prompt as a request offered `tools` is sent it.
+/// A system prompt as a request offered `tools`, of these `names`, is sent
+/// it.
 ///
 /// A prompt that holds the default, today's or an earlier one, has that
-/// part replaced by the default for these tools. Whatever stands before or
-/// after it (project instructions, saved facts, a note about the screen)
-/// is kept. Any other prompt is the caller's own and is returned as it is.
+/// part replaced by the default for these tools, and one that holds an
+/// application's `own` has it replaced in the same way. Whatever stands
+/// before or after it (project instructions, saved facts, a note about the
+/// screen) is kept. Any other prompt is the caller's own and is returned as
+/// it is.
 #[must_use]
-pub(crate) fn fit_to_tools(system: &str, tools: DefaultPromptTools) -> Cow<'_, str> {
+pub(crate) fn fit_to_tools<'a>(
+    system: &'a str,
+    tools: DefaultPromptTools,
+    names: &[&str],
+    own: Option<&ToolPrompt>,
+) -> Cow<'a, str> {
+    if let Some(own) = own {
+        let whole = own.whole();
+        if system.contains(&whole) {
+            return Cow::Owned(system.replacen(&whole, &own.offered(names), 1));
+        }
+    }
     let Some(held) = [DEFAULT_SYSTEM_PROMPT, EARLIER_DEFAULT]
         .into_iter()
         .find(|default| system.contains(default))
     else {
         return Cow::Borrowed(system);
     };
+    if !Reach::of(names).is_full() {
+        return Cow::Owned(system.replacen(held, &default_for_some(tools, names), 1));
+    }
     if held == DEFAULT_SYSTEM_PROMPT && tools == DefaultPromptTools::all() {
         return Cow::Borrowed(system);
     }
@@ -214,6 +287,57 @@ pub(crate) fn fit_to_tools(system: &str, tools: DefaultPromptTools) -> Cow<'_, s
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The tools that can do all the default prompt speaks of.
+    const FULL: [&str; 4] = ["read_file", "write_file", "edit_file", "bash"];
+
+    #[test]
+    fn an_agent_with_a_few_tools_is_told_of_those_alone() {
+        let none = DefaultPromptTools::default();
+        let fitted = |names: &[&str]| {
+            let sent = format!("{DEFAULT_SYSTEM_PROMPT}\n\n# Your role");
+            fit_to_tools(&sent, none, names, None).into_owned()
+        };
+        let few = fitted(&["calculate", "read_file"]);
+        assert!(few.starts_with(ROLE) && few.ends_with("\n\n# Your role"));
+        assert!(!few.contains(HAS_TOOLS), "{few}");
+        assert!(
+            few.contains("no others: `calculate` and `read_file`."),
+            "{few}"
+        );
+        assert!(few.contains("general knowledge: file contents or exact arithmetic."));
+        assert!(!few.contains("Before writing files"), "{few}");
+        assert!(!few.contains("shell output"), "{few}");
+
+        let writes = fitted(&["read_file", "write_file"]);
+        assert!(
+            writes.contains(". Before writing files, state in one"),
+            "{writes}"
+        );
+
+        let own = fitted(&["weather"]);
+        assert!(
+            own.contains("from general knowledge. In those cases"),
+            "{own}"
+        );
+
+        let bare = fitted(&[]);
+        assert!(bare.contains("no tools in this chat"), "{bare}");
+        assert!(bare.contains("RULES:\n1. Never say you checked"), "{bare}");
+    }
+
+    #[test]
+    fn an_applications_own_words_are_fitted_where_they_stand() {
+        let own = ToolPrompt::new("In an app.").tools_in("/work");
+        let sent = format!("Before. {}\n\nAfter.", own.whole());
+        let tools = DefaultPromptTools::default();
+        assert_eq!(fit_to_tools(&sent, tools, &FULL, Some(&own)), sent);
+        let few = fit_to_tools(&sent, tools, &["calculate"], Some(&own));
+        assert_eq!(
+            few,
+            format!("Before. {}\n\nAfter.", own.offered(&["calculate"]))
+        );
+    }
 
     #[test]
     fn with_every_tool_it_is_the_constant() {
@@ -303,7 +427,7 @@ mod tests {
             propose_settings: true,
             ..DefaultPromptTools::all()
         };
-        assert!(fit_to_tools(DEFAULT_SYSTEM_PROMPT, every).contains(PROPOSE_RULE));
+        assert!(fit_to_tools(DEFAULT_SYSTEM_PROMPT, every, &FULL, None).contains(PROPOSE_RULE));
     }
 
     #[test]
@@ -326,7 +450,7 @@ mod tests {
         let none = DefaultPromptTools::default();
         for default in [DEFAULT_SYSTEM_PROMPT, EARLIER_DEFAULT] {
             let sent = format!("Before.\n\n{default}\n\nProject notes: use nextest.");
-            let fitted = fit_to_tools(&sent, none);
+            let fitted = fit_to_tools(&sent, none, &FULL, None);
             assert_eq!(
                 fitted,
                 format!(
@@ -338,7 +462,7 @@ mod tests {
         // An earlier default is brought up to date even when every tool is
         // there.
         assert_eq!(
-            fit_to_tools(EARLIER_DEFAULT, DefaultPromptTools::all()),
+            fit_to_tools(EARLIER_DEFAULT, DefaultPromptTools::all(), &FULL, None),
             DEFAULT_SYSTEM_PROMPT
         );
     }
@@ -347,11 +471,16 @@ mod tests {
     fn a_prompt_of_the_callers_own_is_not_touched() {
         let own = "Call `list_skills` exactly once, then answer in French.";
         assert!(matches!(
-            fit_to_tools(own, DefaultPromptTools::default()),
+            fit_to_tools(own, DefaultPromptTools::default(), &[], None),
             Cow::Borrowed(text) if text == own
         ));
         assert!(matches!(
-            fit_to_tools(DEFAULT_SYSTEM_PROMPT, DefaultPromptTools::all()),
+            fit_to_tools(
+                DEFAULT_SYSTEM_PROMPT,
+                DefaultPromptTools::all(),
+                &FULL,
+                None
+            ),
             Cow::Borrowed(_)
         ));
     }

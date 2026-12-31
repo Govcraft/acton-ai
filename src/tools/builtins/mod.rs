@@ -566,6 +566,26 @@ pub fn skill_tool_names() -> Vec<&'static str> {
     vec!["list_skills", "activate_skill"]
 }
 
+/// Whether a tool of this name is one of acton-ai's own, and not one that an
+/// MCP server or a program brings.
+pub(crate) fn is_own_tool(name: &str) -> bool {
+    use crate::memory::{
+        MEMORY_FORGET_TOOL, MEMORY_SAVE_TOOL, MEMORY_SEARCH_TOOL, MEMORY_UPDATE_TOOL,
+    };
+    let beside = [
+        MEMORY_SAVE_TOOL,
+        MEMORY_SEARCH_TOOL,
+        MEMORY_UPDATE_TOOL,
+        MEMORY_FORGET_TOOL,
+        LIST_SKILLS_TOOL,
+        ACTIVATE_SKILL_TOOL,
+        crate::approval::SETTINGS_TOOL,
+        crate::tools::present_plan::PRESENT_PLAN_TOOL,
+        crate::conversation::EXIT_CONVERSATION_TOOL,
+    ];
+    beside.contains(&name) || BuiltinTools::available().contains(&name)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
