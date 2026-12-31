@@ -6,21 +6,24 @@
 //! [`Worktrees`]'s, and files the [`TaskFiles`]'s.
 
 mod gate;
+mod lead;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use acton_reactive::prelude::*;
 use tokio::sync::watch;
 
+use super::coordinator::CoordinatorOpened;
 use super::files::{Changed, ReadTasks, TaskFiles, TaskList, TasksRead, UnreadableTask};
 use super::runs::{
-    works_in_folder, End, SaidToTask, Say, Setup, TaskBegan, TaskEnded, TaskIs, TaskSpent,
+    may_use, works_in_folder, End, SaidToTask, Say, Setup, TaskBegan, TaskEnded, TaskIs, TaskSpent,
     TaskUses, TaskWork, GIT_LIMIT,
 };
 use super::steps::{change, hand_out, who_does, Doer};
-use super::task::{title_of, Task, TaskStage};
+use super::task::{title_of, Task, TaskStage, COORDINATOR};
 use super::{
     FollowUp, FollowedUp, HandOut, HandedOut, LeaveProject, LookAtTask, LookAtTasks, OpenTask,
     ProjectLeft, ReadTaskDiff, RenameTask, SetTaskBudget, SettleTask, StartTask, StopTask,
@@ -133,7 +136,7 @@ pub struct ProjectWork {
     how: Option<Arc<WorkConfig>>,
     files: Option<ActorHandle>,
     project: Option<Arc<FoundProject>>,
-    tasks: BTreeMap<u32, Entry>,
+    tasks: Entries,
     unreadable: Arc<[UnreadableTask]>,
     /// Who makes the worktrees, for each folder.
     worktrees: HashMap<PathBuf, ActorHandle>,
@@ -150,6 +153,7 @@ pub struct ProjectWork {
     /// How often everything was stopped.
     stops: usize,
     lead: gate::Lead,
+    hears: lead::Hears,
     spend: Spend,
     view: watch::Sender<ProjectView>,
 }
@@ -186,6 +190,54 @@ impl Spend {
     }
 }
 
+/// The project's tasks by number, and its coordinator, which is run like one.
+///
+/// Whatever comes with a number from outside is looked for among the tasks
+/// alone, so nobody can settle the coordinator, or hand it a limit.
+#[derive(Debug, Default)]
+struct Entries {
+    tasks: BTreeMap<u32, Entry>,
+    coordinator: Option<Entry>,
+}
+
+impl Deref for Entries {
+    type Target = BTreeMap<u32, Entry>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.tasks
+    }
+}
+
+impl DerefMut for Entries {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.tasks
+    }
+}
+
+impl Entries {
+    fn any(&self, number: &u32) -> Option<&Entry> {
+        match *number {
+            COORDINATOR => self.coordinator.as_ref(),
+            _ => self.tasks.get(number),
+        }
+    }
+
+    fn any_mut(&mut self, number: &u32) -> Option<&mut Entry> {
+        match *number {
+            COORDINATOR => self.coordinator.as_mut(),
+            _ => self.tasks.get_mut(number),
+        }
+    }
+
+    fn all(&self) -> impl Iterator<Item = &Entry> {
+        self.tasks.values().chain(&self.coordinator)
+    }
+
+    fn all_mut(&mut self) -> impl Iterator<Item = &mut Entry> {
+        self.tasks.values_mut().chain(&mut self.coordinator)
+    }
+}
+
 #[derive(Debug)]
 struct Entry {
     task: Task,
@@ -196,6 +248,8 @@ struct Entry {
     child: Option<(usize, SupervisedChild)>,
     /// Who it is given to, while that is not in its chat yet.
     agent: Option<ChosenAgent>,
+    /// Who the coordinator is, when its chat was last to be opened.
+    coordinates: Option<Doer>,
     /// What it is told as soon as it is open.
     words: Option<String>,
     /// Whether nothing but a place is missing for it to begin.
@@ -231,6 +285,8 @@ struct Uses {
 enum Asker {
     Opens(OutboundEnvelope),
     Follows(OutboundEnvelope),
+    /// The person, who opens the coordinator's chat.
+    Coordinates(OutboundEnvelope),
     /// The coordinator, which told this task something.
     Told(OutboundEnvelope, Box<Task>),
 }
@@ -239,6 +295,9 @@ impl Asker {
     async fn hears(self, result: Result<TaskRuns, TaskError>) {
         match self {
             Self::Opens(asker) => tell::the_asker(&asker, TaskOpened { result }).await,
+            Self::Coordinates(asker) => {
+                tell::the_asker(&asker, CoordinatorOpened { result }).await;
+            }
             Self::Follows(asker) => {
                 let result = result.map(drop);
                 tell::the_asker(&asker, FollowedUp { result }).await;
@@ -260,6 +319,7 @@ impl Entry {
             chat_is_gone: false,
             child: None,
             agent: None,
+            coordinates: None,
             words: None,
             is_queued: false,
             to_tell: None,
@@ -330,6 +390,7 @@ impl ProjectWork {
         from_the_tasks(&mut work);
         from_itself(&mut work);
         gate::handlers(&mut work);
+        lead::handlers(&mut work);
         work.after_start(|actor| {
             let me = actor.handle().clone();
             Reply::pending(async move {
@@ -376,6 +437,7 @@ impl ProjectWork {
                 .and_then(|folder| self.without.get(&folder).cloned()),
             spending: Spending::new(&self.all_used(), project_may.unwrap_or_default()),
             asks: self.lead.asked(),
+            coordinator: self.coordinator_view(),
             is_stopped: self.lead.is_stopped(),
         }
     }
@@ -393,9 +455,10 @@ impl ProjectWork {
 
     /// What a task may use.
     fn may_use(&self, task: &Task) -> Allowance {
-        let given = self.project.as_ref();
-        let given = given.map(|project| project.project.task_budget);
-        task.budget.or(given).unwrap_or_default()
+        let project = self.project.as_ref();
+        project.map_or_else(Allowance::default, |project| {
+            may_use(task, &project.project)
+        })
     }
 
     /// What all tasks used together.
@@ -412,7 +475,8 @@ impl ProjectWork {
     /// taken as it was when its run began, until that is over.
     fn spent_before(&self) -> SpendCarried {
         let mut all = SpendCarried::new();
-        for (number, entry) in &self.tasks {
+        for entry in self.tasks.all() {
+            let number = &entry.task.number;
             if let Some(uses) = &entry.uses {
                 all.add(&uses.before);
                 continue;
@@ -422,7 +486,7 @@ impl ProjectWork {
             all.add(later.map_or(&entry.task.spent, |(_, spent)| spent));
         }
         let unseen = self.spend.elsewhere.iter();
-        let unseen = unseen.filter(|(number, _)| !self.tasks.contains_key(number));
+        let unseen = unseen.filter(|(number, _)| self.tasks.any(number).is_none());
         unseen.for_each(|(_, (_, spent))| all.add(spent));
         all.beyond(&self.spend.kept_here)
     }
@@ -589,7 +653,7 @@ fn from_the_person(work: &mut ManagedActor<Idle, ProjectWork, Supervising>) {
         actor.model.leaving.push(ctx.reply_envelope());
         gate::nobody_answers(actor, &TaskError::Stopping);
         let (mut open, mut askers) = (Vec::new(), Vec::new());
-        for entry in actor.model.tasks.values_mut() {
+        for entry in actor.model.tasks.all_mut() {
             if entry.child.is_some() {
                 open.push(entry.task.number);
             } else if entry.is_queued {
@@ -614,7 +678,7 @@ fn from_the_tasks(work: &mut ManagedActor<Idle, ProjectWork, Supervising>) {
             task,
         } = ctx.message().clone();
         let is_leaving = !actor.model.leaving.is_empty();
-        let Some(entry) = actor.model.tasks.get_mut(&number) else {
+        let Some(entry) = actor.model.tasks.any_mut(&number) else {
             return;
         };
         if !entry.is_run(run) {
@@ -675,7 +739,7 @@ fn from_the_tasks(work: &mut ManagedActor<Idle, ProjectWork, Supervising>) {
             now,
             task,
         } = ctx.message().clone();
-        let Some(entry) = actor.model.tasks.get_mut(&number) else {
+        let Some(entry) = actor.model.tasks.any_mut(&number) else {
             return;
         };
         if !entry.is_run(run) {
@@ -697,7 +761,7 @@ fn from_the_tasks(work: &mut ManagedActor<Idle, ProjectWork, Supervising>) {
             before,
             used,
         } = ctx.message().clone();
-        let entry = actor.model.tasks.get_mut(&number);
+        let entry = actor.model.tasks.any_mut(&number);
         let Some(entry) = entry.filter(|entry| entry.is_run(run)) else {
             return;
         };
@@ -717,7 +781,7 @@ fn from_the_tasks(work: &mut ManagedActor<Idle, ProjectWork, Supervising>) {
     });
     work.mutate_on_sync::<TaskSpent>(|actor, ctx| {
         let TaskSpent { more, task } = ctx.message().clone();
-        if let Some(entry) = actor.model.tasks.get_mut(&task.number) {
+        if let Some(entry) = actor.model.tasks.any_mut(&task.number) {
             if let Some(uses) = &mut entry.uses {
                 uses.kept.add(&more);
             }
@@ -738,7 +802,7 @@ fn from_the_tasks(work: &mut ManagedActor<Idle, ProjectWork, Supervising>) {
     });
     work.mutate_on_sync::<TaskEnded>(|actor, ctx| {
         let TaskEnded { number, run, task } = ctx.message().clone();
-        let Some(entry) = actor.model.tasks.get_mut(&number) else {
+        let Some(entry) = actor.model.tasks.any_mut(&number) else {
             return;
         };
         if !entry.is_run(run) {
@@ -831,7 +895,8 @@ fn from_itself(work: &mut ManagedActor<Idle, ProjectWork, Supervising>) {
         go_on(actor);
     });
     work.mutate_on_sync::<SpentElsewhere>(|actor, ctx| {
-        for task in &ctx.message().0.tasks {
+        let list = &ctx.message().0;
+        for task in list.tasks.iter().chain(&list.coordinator) {
             let spent = (task.revision, task.spent.clone());
             actor.model.spend.elsewhere.insert(task.number, spent);
         }
@@ -926,9 +991,11 @@ fn tell_the_books(actor: &mut Work) {
         change(id, now.0, Some(now.1.clone()));
         model.spend.told = Some(now);
     }
-    let given = (model.project.as_ref()).map(|project| project.project.task_budget);
-    for entry in model.tasks.values_mut() {
-        let may_use = entry.task.budget.or(given).unwrap_or_default();
+    let project = model.project.clone();
+    for entry in model.tasks.all_mut() {
+        let may_use = project.as_ref().map_or_else(Allowance::default, |project| {
+            may_use(&entry.task, &project.project)
+        });
         let uses = entry.uses.as_mut();
         if let Some(uses) = uses.filter(|uses| uses.told != Some(may_use)) {
             change(uses.id.clone(), may_use, None);
@@ -993,12 +1060,12 @@ fn let_go_of(actor: &Work, child: Option<(usize, SupervisedChild)>) {
 fn go_on(actor: &mut Work) {
     tell_the_books(actor);
     let is_leaving = !actor.model.leaving.is_empty();
-    let waiting = actor.model.tasks.values().filter(|_| !is_leaving);
+    let waiting = actor.model.tasks.all().filter(|_| !is_leaving);
     let waiting = waiting.filter(|entry| entry.is_queued && entry.child.is_none());
     let waiting: Vec<u32> = waiting.map(|entry| entry.task.number).collect();
     for number in waiting {
         let waits_for = actor.model.waits_for(number);
-        if let Some(entry) = actor.model.tasks.get_mut(&number) {
+        if let Some(entry) = actor.model.tasks.any_mut(&number) {
             if let Some(waits_for) = waits_for {
                 entry.now = TaskNow::Queued(waits_for);
                 continue;
@@ -1025,6 +1092,7 @@ fn go_on(actor: &mut Work) {
         }
     }
     gate::have_stopped(actor);
+    lead::hears(actor);
     actor.model.publish();
 }
 
@@ -1079,7 +1147,7 @@ fn open(actor: &mut Work, number: u32, agreed: bool, words: Option<String>, aske
 fn begin(actor: &mut Work, number: u32) {
     let work = actor.handle().clone();
     let model = &mut actor.model;
-    let Some(entry) = model.tasks.get(&number) else {
+    let Some(entry) = model.tasks.any(&number) else {
         return;
     };
     let folder = entry.task.folder.clone();
@@ -1087,7 +1155,7 @@ fn begin(actor: &mut Work, number: u32) {
     let Some(worktrees) = model.worktrees.get(&folder).cloned() else {
         // It goes on when they are there.
         let how = model.how.clone();
-        if let Some(entry) = model.tasks.get_mut(&number) {
+        if let Some(entry) = model.tasks.any_mut(&number) {
             entry.is_queued = true;
             entry.now = TaskNow::Starting;
         }
@@ -1105,7 +1173,7 @@ fn begin(actor: &mut Work, number: u32) {
     };
     model.runs += 1;
     let run = model.runs;
-    let Some(entry) = model.tasks.get_mut(&number) else {
+    let Some(entry) = model.tasks.any_mut(&number) else {
         return;
     };
     entry.now = TaskNow::Starting;
@@ -1118,6 +1186,7 @@ fn begin(actor: &mut Work, number: u32) {
         number,
         run,
         agent: entry.agent.clone(),
+        coordinates: entry.coordinates.clone(),
         words: entry.words.clone(),
         is_first: entry.task.conversation.is_none(),
         agreed: entry.agreed,
@@ -1139,7 +1208,7 @@ fn begin(actor: &mut Work, number: u32) {
         });
         child.map_err(|error| error.to_string())
     });
-    let Some(entry) = actor.model.tasks.get_mut(&number) else {
+    let Some(entry) = actor.model.tasks.any_mut(&number) else {
         return;
     };
     match child {
@@ -1167,7 +1236,7 @@ fn has_worktrees(actor: &Work, how: &WorkConfig, folder: PathBuf) {
 
 /// Has a run let go of its task, which is at `stage` if it was at work.
 fn stop(actor: &mut Work, number: u32, stage: TaskStage) {
-    let Some(entry) = actor.model.tasks.get_mut(&number) else {
+    let Some(entry) = actor.model.tasks.any_mut(&number) else {
         return;
     };
     entry.now = TaskNow::Stopping;
@@ -1249,7 +1318,7 @@ fn ended(actor: &mut Work, number: u32) {
 fn has_left(actor: &mut Work) {
     // One that is being merged has no run.
     let is_busy = |entry: &Entry| entry.child.is_some() || entry.now == TaskNow::Stopping;
-    if actor.model.adding > 0 || actor.model.tasks.values().any(is_busy) {
+    if actor.model.adding > 0 || actor.model.tasks.all().any(is_busy) {
         return;
     }
     for asker in std::mem::take(&mut actor.model.leaving) {
@@ -1309,6 +1378,19 @@ fn take_in(model: &mut ProjectWork, found: &Found) {
         entry.task = task.clone();
         if entry.child.is_none() && !entry.is_queued && entry.now != TaskNow::Stopping {
             entry.now = match found.elsewhere.contains(&task.number) {
+                true => TaskNow::Elsewhere,
+                false => TaskNow::AtRest,
+            };
+        }
+    }
+    if let Some(task) = &found.list.coordinator {
+        let entry = model
+            .tasks
+            .coordinator
+            .get_or_insert_with(|| Entry::new(task.clone()));
+        if entry.child.is_none() && entry.task.revision <= task.revision {
+            entry.task = task.clone();
+            entry.now = match found.elsewhere.contains(&COORDINATOR) {
                 true => TaskNow::Elsewhere,
                 false => TaskNow::AtRest,
             };

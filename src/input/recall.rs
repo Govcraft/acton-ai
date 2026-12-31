@@ -79,7 +79,9 @@ pub fn sent_in(rows: &[Row]) -> Vec<String> {
             let added = answer.added.iter();
             added.map(|added| added.said.text.to_string()).collect()
         }
-        What::MemoryChanged(_) | What::SkillsChanged(_) | What::Noted(_) => Vec::new(),
+        What::MemoryChanged(_) | What::SkillsChanged(_) | What::Reported(_) | What::Noted(_) => {
+            Vec::new()
+        }
     });
     sent.filter(|text| !text.trim().is_empty()).collect()
 }

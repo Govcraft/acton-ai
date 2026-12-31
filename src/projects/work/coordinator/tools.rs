@@ -32,7 +32,17 @@ impl CoordinatorTools {
     /// The tools for the project that `work`, a
     /// [`ProjectWork`](super::super::ProjectWork) started with `how`, has.
     pub async fn start(how: &WorkConfig, work: &ActorHandle) -> Self {
-        let desk = CoordinatorDesk::start(how, work).await;
+        let mut runtime = how.ai.runtime().clone();
+        Self::start_in(&mut runtime, how, work).await
+    }
+
+    /// The same with an actor in `runtime`, which stops with that.
+    pub(in crate::projects::work) async fn start_in(
+        runtime: &mut ActorRuntime,
+        how: &WorkConfig,
+        work: &ActorHandle,
+    ) -> Self {
+        let desk = CoordinatorDesk::start(runtime, how, work).await;
         Self { desk }
     }
 

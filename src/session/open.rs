@@ -26,7 +26,9 @@ use super::note::{self, new_place, AnsweredBy, Kept, NewPlace};
 use super::row::{self, Row};
 use super::turn::Saved;
 use crate::agents::ChosenAgent;
-use crate::config::conversation::{ConversationSettings, Finds, NotChosen, OpensOn};
+use crate::config::conversation::{
+    ConversationChoice, ConversationSettings, Finds, NotChosen, OpensOn,
+};
 use crate::conversation::ConversationBuilder;
 use crate::facade::ActonAI;
 use crate::memory::persistence::BUSY_WAIT;
@@ -219,6 +221,14 @@ impl OpenedChat {
         let stored = std::mem::replace(&mut self.settings, settings);
         self.stored.get_or_insert(stored);
         Ok(())
+    }
+
+    /// Has the chat run as no agent any more, on what it was on before.
+    pub(crate) fn run_as_nobody(&mut self) {
+        let mut settings = self.settings.clone();
+        settings.keep(ConversationChoice::Agent(None));
+        let stored = std::mem::replace(&mut self.settings, settings);
+        self.stored.get_or_insert(stored);
     }
 
     /// The settings as the store has them.

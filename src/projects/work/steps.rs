@@ -5,15 +5,16 @@
 //! two programs never do that at the same time, and a claim that is held
 //! says that somebody works on it.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 
 use acton_reactive::prelude::*;
 
 use super::actor::{no_answer, Found, HasWorktrees};
-use super::files::{AddTask, ChangeTask, Changed, ReadTasks, TaskKept};
+use super::coordinator::OWN;
+use super::files::{AddTask, ChangeTask, Changed, KeepCoordinator, ReadTasks, TaskKept};
 use super::runs::{release, GIT_LIMIT};
-use super::task::{title_of, Task, TaskStage};
+use super::task::{title_of, Task, TaskStage, COORDINATOR};
 use super::{HandOut, HandedOutBy, Settle, TaskError, WorkConfig};
 use crate::accounting::{Allowance, SpendCarried};
 use crate::agents::{AgentsLooked, ChosenAgent, LookAtAgents};
@@ -46,11 +47,53 @@ pub(super) struct Doer {
     pub(super) provider: String,
 }
 
+/// The project's coordinator, and who it is to be from now on.
+#[derive(Clone, Debug)]
+pub(super) struct Coordinates {
+    pub(super) task: Task,
+    pub(super) doer: Doer,
+}
+
 /// Finds who does what was `asked`, when they may.
 pub(super) async fn who_does(
     how: &WorkConfig,
     project: &ProjectFile,
     asked: &HandOut,
+) -> Result<Doer, TaskError> {
+    let is_on_the_team = |name: &str| project.has_on_its_team(name);
+    who_answers(how, project, asked, is_on_the_team).await
+}
+
+/// Finds who the project's coordinator is. The person names it by itself, so
+/// it needn't be on the team, which is whom it hands tasks to.
+pub(super) async fn who_coordinates(
+    how: &WorkConfig,
+    project: &ProjectFile,
+) -> Result<Doer, TaskError> {
+    let asked = HandOut {
+        agent: project.coordinator.clone(),
+        words: String::new(),
+        writes: false,
+        budget: Some(Allowance::default()),
+    };
+    let mut doer = who_answers(how, project, &asked, |_| true).await?;
+    if let Some(tools) = doer
+        .agent
+        .as_mut()
+        .and_then(|agent| agent.agent.tools.as_mut())
+    {
+        // Its file says what it works with. This is another kind of work.
+        let own = OWN.iter().map(|tool| (*tool).to_string());
+        tools.extend(own);
+    }
+    Ok(doer)
+}
+
+async fn who_answers(
+    how: &WorkConfig,
+    project: &ProjectFile,
+    asked: &HandOut,
+    may: impl Fn(&str) -> bool,
 ) -> Result<Doer, TaskError> {
     let agent = match &asked.agent {
         None => None,
@@ -58,7 +101,7 @@ pub(super) async fn who_does(
             let looked: Result<AgentsLooked, _> = how.agents.ask(LookAtAgents).await;
             let looked = looked.map_err(|error| no_answer(&error))?;
             let found = looked.now.get(name);
-            let found = found.filter(|_| project.has_on_its_team(name));
+            let found = found.filter(|_| may(name));
             let name = name.clone();
             Some(ChosenAgent::from(found.ok_or(TaskError::NoAgent { name })?))
         }
@@ -78,6 +121,47 @@ pub(super) async fn who_does(
     }
     how.can_count(project, asked.budget, &provider)?;
     Ok(Doer { agent, provider })
+}
+
+/// Finds the project's coordinator, or keeps a new one. The agent is given
+/// when the chat doesn't run as it yet.
+pub(super) async fn coordinator(
+    how: &WorkConfig,
+    files: &ActorHandle,
+    project: &FoundProject,
+    folder: Option<PathBuf>,
+) -> Result<Coordinates, TaskError> {
+    let folder = folder.ok_or(TaskError::NoFolder)?;
+    let doer = who_coordinates(how, &project.project).await?;
+    let id = ProjectTaskId::new();
+    let end = id.to_string();
+    let end = end.get(end.len().saturating_sub(4)..).unwrap_or_default();
+    let new = Task {
+        chat: format!("{}-coordinator-{end}", project.key),
+        title: project.project.name.clone(),
+        words: String::new(),
+        agent: None,
+        by: HandedOutBy::ThePerson,
+        provider: doer.provider.clone(),
+        writes: false,
+        folder: folder.clone(),
+        worktree: None,
+        conversation: None,
+        budget: None,
+        spent: SpendCarried::new(),
+        made_at: u64::try_from(how.time.now().as_utc().timestamp()).unwrap_or(0),
+        stage: TaskStage::Waiting,
+        ends_as: None,
+        knows: BTreeMap::new(),
+        revision: 0,
+        number: COORDINATOR,
+        id,
+    };
+    let kept: Result<TaskKept, _> = files.ask(KeepCoordinator(new)).await;
+    let mut task = kept.map_err(|error| no_answer(&error))?.result?;
+    // It looks where the project is now.
+    task.folder = folder;
+    Ok(Coordinates { task, doer })
 }
 
 /// Keeps a task that `doer` does.
@@ -111,6 +195,7 @@ pub(super) async fn hand_out(
         budget: asked.budget,
         spent: SpendCarried::new(),
         made_at: u64::try_from(made_at).unwrap_or(0),
+        knows: BTreeMap::new(),
         stage: TaskStage::Waiting,
         ends_as: None,
         revision: 0,
@@ -185,6 +270,11 @@ impl WorkConfig {
             .collect();
         let (mut elsewhere, mut without_chat) = (Vec::new(), Vec::new());
         let mut broken_off = Vec::new();
+        let coordinator = list.coordinator.as_ref();
+        let its_chat = coordinator.and_then(|own| chats.get(own.chat.as_str()));
+        if its_chat.is_some_and(|chat| chat.open == OpenIn::Elsewhere) {
+            elsewhere.push(COORDINATOR);
+        }
         for task in &list.tasks {
             let chat = chats.get(task.chat.as_str());
             let is_gone = task

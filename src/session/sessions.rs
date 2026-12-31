@@ -533,6 +533,15 @@ impl OpenSession {
         self
     }
 
+    /// Has the chat's model hear from `work`, a
+    /// [`ProjectWork`](crate::projects::work::ProjectWork), what became of
+    /// the tasks, and `work` when the person writes.
+    #[must_use]
+    pub(crate) fn with_reports(mut self, work: &ActorHandle) -> Self {
+        self.companions.reports = Some(work.clone());
+        self
+    }
+
     /// Has `records`, a [`TurnRecords`](crate::record::TurnRecords), record
     /// each turn. Ask it first to
     /// [keep](crate::record::KeepConversation) the conversation, which says

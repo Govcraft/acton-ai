@@ -14,6 +14,8 @@ use crate::config::tool::Asker;
 use crate::instructions::{InForce, InForceNow, OnceOthersWait};
 use crate::kept_files::{KeepTurnFiles, TurnFiles};
 use crate::memory::{MemoryNews, MemoryTold, NewsForTurn, MEMORY_REPLY};
+use crate::projects::work::reports::ReportsForTurn;
+use crate::projects::work::TasksReported;
 use crate::record::{RunRecorder, TurnBegan};
 use crate::skills::{SkillRegistry, Skills};
 use crate::types::{ConversationId, TurnId};
@@ -54,6 +56,9 @@ pub(super) struct Companions {
     /// The skills of the runtime, when they are read from folders and so
     /// may change.
     pub(super) skills: Option<Skills>,
+    /// The [`ProjectWork`](crate::projects::work::ProjectWork) whose
+    /// coordinator the chat is with.
+    pub(super) reports: Option<ActorHandle>,
     /// The files the chat's own system prompt was made from.
     pub(super) sources: Vec<ContextSource>,
     /// The chat's own system prompt, with nothing of theirs in it.
@@ -72,6 +77,8 @@ pub(super) struct About {
     pub(super) agent: Option<RanAs>,
     /// Whether it stands at the end of the history already.
     pub(super) again: bool,
+    /// The bytes that a note holds in the chat, with that provider's model.
+    pub(super) note_holds: usize,
     /// The session, which shows what the question waits for.
     pub(super) session: ActorHandle,
     /// Who is there to answer.
@@ -99,6 +106,8 @@ pub(super) struct Prepared {
     pub(super) news: Option<MemoryNews>,
     /// The skills the turn has, when somebody looked.
     pub(super) skills: Option<Arc<SkillRegistry>>,
+    /// What became of the project's tasks.
+    pub(super) reports: Option<TasksReported>,
     /// What the turn is recorded with.
     pub(super) recorder: Option<RunRecorder>,
     /// What did not come.
@@ -113,6 +122,7 @@ impl Companions {
             || self.memory.is_some()
             || self.records.is_some()
             || self.skills.is_some()
+            || self.reports.is_some()
             || !self.sources.is_empty()
     }
 
@@ -122,7 +132,8 @@ impl Companions {
     pub(super) async fn prepare(self, about: About) -> Prepared {
         let news = self.memory.as_ref().filter(|_| !about.again);
         let skills = self.skills.as_ref().filter(|_| !about.again);
-        let (files, (given, sources, recorder), news, skills) = futures::join!(
+        let reports = self.reports.as_ref().filter(|_| !about.again);
+        let (files, (given, sources, recorder), news, skills, reports) = futures::join!(
             files_of(self.files.as_ref(), &about),
             // A record names the instruction files the turn was given.
             async {
@@ -136,12 +147,14 @@ impl Companions {
             },
             news_of(news.map(|(memory, _)| memory)),
             skills_of(skills),
+            reports_of(reports, about.note_holds),
         );
         let mut without = Vec::new();
         let files = came(files, Without::KeptFiles, &mut without);
         let given = came(given, Without::Instructions, &mut without);
         let news = came(news, Without::MemoryNews, &mut without);
         let skills = came(skills, Without::Skills, &mut without);
+        let reports = came(reports, Without::Reports, &mut without);
         let recorder = came(recorder, Without::Record, &mut without);
         Prepared {
             turn: about.turn,
@@ -150,6 +163,7 @@ impl Companions {
             sources,
             news,
             skills,
+            reports,
             recorder,
             without,
         }
@@ -217,6 +231,21 @@ async fn recorder_of(
     let ready = records.ask_with_timeout(began, RECORD_REPLY).await;
     let ready = ready.map_err(|error| error.to_string())?.recorder;
     ready.map(Some).map_err(|error| error.to_string())
+}
+
+/// What the tasks that this chat handed out have to say, for its next turn.
+async fn reports_of(
+    work: Option<&ActorHandle>,
+    holds: usize,
+) -> Result<Option<TasksReported>, String> {
+    let Some(work) = work else {
+        return Ok(None);
+    };
+    let found = work
+        .ask_with_timeout(ReportsForTurn { holds }, LOOK_REPLY)
+        .await;
+    let found = found.map_err(|error| error.to_string())?;
+    Ok(found.news)
 }
 
 /// Looks at the folders. Files that are as they were are not read again.

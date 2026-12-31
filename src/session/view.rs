@@ -200,7 +200,10 @@ impl View {
                 .take_while(|what| {
                     matches!(
                         what,
-                        What::Noted(_) | What::MemoryChanged(_) | What::SkillsChanged(_)
+                        What::Noted(_)
+                            | What::MemoryChanged(_)
+                            | What::SkillsChanged(_)
+                            | What::Reported(_)
                     )
                 })
                 .any(|what| matches!(what, What::Noted(note) if is_plan_note(note)))
@@ -275,6 +278,9 @@ pub enum Without {
     /// Nobody could say whether the skills had changed. The turn has them as
     /// they were known, and the next question asks again.
     Skills(Arc<str>),
+    /// Nobody could say what became of the project's tasks. The coordinator
+    /// is told with the next question.
+    Reports(Arc<str>),
 }
 
 /// All that is known of a turn that ended, more than is saved with it.

@@ -12,12 +12,13 @@ use super::{Ended, Line, Screen, Step as Shows};
 use crate::cli::chat_ui::agents_md;
 use crate::cli::chat_ui::receipt::{Brief, Plans, Spends};
 use crate::cli::chat_ui::skills;
+use crate::cli::chat_ui::task_news;
 use crate::cli::chat_ui::turn_news::Drawn;
 use crate::cli::project_memory;
 use crate::config::tool::ProposeSetting;
 use crate::messages::Image;
 use crate::session::note::Ending as AnswerEnding;
-use crate::session::row::{Answer, Row, RowId, What};
+use crate::session::row::{Answer, AskedBy, Row, RowId, What};
 use crate::session::view::{RunningTurn, Step, View, Without};
 use crate::shell::{Ending, Shared, MARK};
 use crate::types::TurnId;
@@ -158,6 +159,10 @@ pub(crate) fn went_without(view: &View) -> impl Iterator<Item = String> + '_ {
                 "The skill folders could not be checked for changes: {}",
                 super::on_one_line(why)
             ),
+            Without::Reports(why) => format!(
+                "The project could not be asked for news of its tasks: {}",
+                super::on_one_line(why)
+            ),
             // Said when the turn is over.
             Without::Record(_) => return None,
         })
@@ -248,6 +253,7 @@ impl Screen {
                 continue;
             }
             match &row.what {
+                What::Question(asked) if asked.by != AskedBy::ThePerson => {}
                 What::Question(asked) => {
                     self.flush_partial();
                     self.show_question(asked);
@@ -274,6 +280,10 @@ impl Screen {
                 }
                 What::SkillsChanged(changes) => {
                     let line = Line::dim(format!("  {}", skills::told(changes)));
+                    self.say(vec![line]);
+                }
+                What::Reported(news) => {
+                    let line = Line::dim(format!("  {}", task_news::told(news)));
                     self.say(vec![line]);
                 }
                 // The status row says that a plan comes first, and the app

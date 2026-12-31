@@ -413,6 +413,8 @@ pub struct Approvals {
     never_unasked: bool,
     /// The folder that is the agent's own.
     own_folder: Option<Arc<Path>>,
+    /// The tools that see to the person's yes themselves.
+    ask_themselves: AskThemselves,
     /// The desk's address, written once when it opens.
     desk: Arc<OnceLock<ActorHandle>>,
     /// The chat's memory, which says what a fact reads. Written once when a
@@ -420,6 +422,16 @@ pub struct Approvals {
     memory: Arc<OnceLock<ActorHandle>>,
     /// The mode as the desk publishes it, written once when it opens.
     published: Arc<OnceLock<watch::Receiver<ApprovalMode>>>,
+}
+
+/// Tools that no question is asked about here.
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct AskThemselves {
+    /// They only read.
+    pub(crate) reading: &'static [&'static str],
+    /// They ask the person themselves, where they have to be asked. A
+    /// [`Guard`] comes first.
+    pub(crate) others: &'static [&'static str],
 }
 
 /// How long a question waits for the store to say what a fact reads. The
@@ -517,6 +529,14 @@ impl Approvals {
         self
     }
 
+    /// Lets these tools of the library's own run unasked, whatever the mode:
+    /// those that only read, and those that ask the person themselves where
+    /// they have to be asked.
+    pub(crate) fn that_ask_themselves(mut self, tools: AskThemselves) -> Self {
+        self.ask_themselves = tools;
+        self
+    }
+
     /// The folder that is the agent's own, if there is one.
     pub(crate) fn own_folder(&self) -> Option<&Path> {
         self.own_folder.as_deref()
@@ -528,6 +548,7 @@ impl Approvals {
             as_configured: true,
             never_unasked: false,
             own_folder: None,
+            ask_themselves: AskThemselves::default(),
             desk: Arc::new(OnceLock::new()),
             memory: Arc::new(OnceLock::new()),
             published: Arc::new(OnceLock::new()),
@@ -681,6 +702,7 @@ impl Approvals {
         desk.model.named = named;
         desk.model.listed = listed;
         desk.model.never_unasked = self.never_unasked;
+        desk.model.ask_themselves = self.ask_themselves;
         desk.model.secrets = secrets;
         let (publish, published) = watch::channel(desk.model.mode());
         desk.model.publish = Some(publish);
@@ -1402,6 +1424,7 @@ struct Desk {
     listed: Option<Vec<String>>,
     /// Whether a mode that asks nothing asks all the same.
     never_unasked: bool,
+    ask_themselves: AskThemselves,
     /// Where the mode in force is read from outside.
     publish: Option<watch::Sender<ApprovalMode>>,
     /// Who answers for every conversation with nobody of its own.
@@ -1596,6 +1619,9 @@ impl Desk {
                 Some(_) => Ruling::Ask,
             };
         }
+        if self.ask_themselves.reading.contains(&tool) {
+            return Ruling::Approve(DecidedBy::ReadOnly);
+        }
         if self.is_asked_each_time(tool, conversation) {
             // Nothing but the person reading the command stands between
             // it and what it must not read, or must not change yet. No mode
@@ -1607,7 +1633,7 @@ impl Desk {
                 (_, Some(_)) => Ruling::Ask,
             };
         }
-        if !needs_approval(tool) {
+        if !needs_approval(tool) || self.ask_themselves.others.contains(&tool) {
             return Ruling::Approve(DecidedBy::ReadOnly);
         }
         // Somebody who says "deny" means it for the tools they once listed

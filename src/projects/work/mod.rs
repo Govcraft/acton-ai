@@ -77,6 +77,7 @@ mod actor;
 pub mod coordinator;
 mod files;
 mod messages;
+pub(crate) mod reports;
 mod runs;
 mod steps;
 mod task;
@@ -93,6 +94,7 @@ pub use messages::{
     ProjectLeft, ReadTaskDiff, RenameTask, SetTaskBudget, SettleTask, StartTask, StopTask,
     TaskChangeLooked, TaskDiffRead, TaskOpened, TaskSaid, TasksLooked, WatchTasks, WatchingTasks,
 };
+pub use reports::{ReportedState, TaskReport, TasksReported};
 pub use runs::{RuntimeHeld, TaskInstructions, TaskRuns, WorkConfig};
 pub use task::{HandedOutBy, Task, TaskStage};
 
@@ -123,6 +125,9 @@ pub struct ProjectView {
     /// not answered, oldest first. [`AnswerStart`](coordinator::AnswerStart)
     /// answers one.
     pub asks: Arc<[coordinator::AskedStart]>,
+    /// The coordinator, once the project has one.
+    /// [`OpenCoordinator`](coordinator::OpenCoordinator) begins with it.
+    pub coordinator: Option<coordinator::CoordinatorView>,
     /// Whether the person [stopped everything](coordinator::StopAll), so
     /// that the coordinator starts nothing.
     pub is_stopped: bool,

@@ -8,7 +8,7 @@ use crate::cli::chat_ui::text::count;
 use crate::cli::output::CUT_OFF_IN_CHAT;
 use crate::policy::Refused;
 use crate::session::note::{Consent, Ending, Tool};
-use crate::session::row::{Answer, Command, LastExchange, Question, What};
+use crate::session::row::{Answer, AskedBy, Command, LastExchange, Question, What};
 use crate::shell;
 use serde_json::Value;
 
@@ -32,6 +32,7 @@ impl Screen {
         }
         for row in last.rows.iter() {
             match &row.what {
+                What::Question(question) if question.by != AskedBy::ThePerson => {}
                 What::Question(question) => self.asked_before(question),
                 What::Answer(answer) => self.answered_before(answer),
                 What::Command(command) => self.ran_before(command),

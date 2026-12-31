@@ -28,7 +28,7 @@ use super::screen::{search_setup_hint, went_without, Finished, NOT_HELD};
 use super::skills::{self, Skills};
 use super::style::Theme;
 use super::turn_news::{waits_for_room, Drawn, News};
-use super::{ansi, question, render, spinner, tool_render, unless};
+use super::{ansi, question, render, spinner, task_news, tool_render, unless};
 use crate::approval::desk::{Answered, Guard};
 use crate::cli::error::SENT_NOTHING;
 use crate::cli::output::CUT_OFF_IN_CHAT;
@@ -684,6 +684,7 @@ impl<'a> Turns<'a> {
                 What::MemoryChanged(changes) => {
                     pieces.push(Piece::Said(project_memory::changed(changes)));
                 }
+                What::Reported(news) => pieces.push(Piece::Said(task_news::told(news))),
                 What::SkillsChanged(changes) => pieces.push(Piece::Said(skills::told(changes))),
                 _ => {}
             }

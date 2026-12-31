@@ -1,5 +1,6 @@
 use super::*;
 use crate::policy::ToolInvocation;
+use crate::session::row::AskedBy;
 use crate::shell;
 use crate::types::CorrelationId;
 use serde_json::json;
@@ -532,6 +533,49 @@ fn a_held_message_sent_while_the_store_is_at_work_goes_after_it() {
 
     assert_eq!(asked(&saved(&mut rules, row)).1, "two");
     assert_eq!(waiting(&rules), ["three"]);
+}
+
+fn tasks_have_news() -> Event {
+    Event::TasksHaveNews {
+        row: RowId::new(),
+        at: at(9),
+    }
+}
+
+/// Whether this puts a question that nobody wrote.
+fn goes_on(rules: &Rules, effects: &[Effect]) -> bool {
+    let asks = effects
+        .iter()
+        .any(|effect| matches!(effect, Effect::Ask { .. }));
+    let rows = rules.view().rows;
+    let last = rows.iter().rev().find_map(|row| match &row.what {
+        What::Question(said) => Some(said.by),
+        _ => None,
+    });
+    asks && last == Some(AskedBy::TheirTasks)
+}
+
+#[test]
+fn news_of_tasks_begins_a_turn_when_nothing_runs_or_waits() {
+    let mut rules = Rules::default();
+    let effects = rules.apply(tasks_have_news());
+    assert!(goes_on(&rules, &effects), "{effects:?}");
+    // Now it runs, and the news comes with what is asked next.
+    assert_eq!(rules.apply(tasks_have_news()), []);
+
+    // It waits for the store.
+    let (mut rules, row) = while_saving(Outcome::answered("1"));
+    assert_eq!(rules.apply(tasks_have_news()), []);
+    let effects = saved(&mut rules, row);
+    assert!(goes_on(&rules, &effects), "{effects:?}");
+
+    // What the person sent meanwhile goes first, and takes the news along.
+    let (mut rules, row) = while_saving(Outcome::answered("1"));
+    assert_eq!(rules.apply(tasks_have_news()), []);
+    submit(&mut rules, "two");
+    let effects = saved(&mut rules, row);
+    assert_eq!(asked(&effects).1, "two");
+    assert!(!goes_on(&rules, &effects));
 }
 
 #[test]

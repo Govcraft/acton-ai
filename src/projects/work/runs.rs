@@ -9,13 +9,15 @@ use std::time::Duration;
 use acton_reactive::prelude::*;
 use runtime::sync::watch;
 
+use super::coordinator::{self, CoordinatorTools};
 use super::files::{ChangeTask, Changed, TaskKept};
-use super::task::{Task, TaskStage};
+use super::steps::Doer;
+use super::task::{Task, TaskStage, COORDINATOR};
 use super::{TaskError, TaskNow};
 use crate::accounting::allowances::{
     AllowanceEnded, AllowanceOpened, CloseAllowance, OpenAllowance, Used,
 };
-use crate::accounting::SpendCarried;
+use crate::accounting::{Allowance, SpendCarried};
 use crate::agents::ChosenAgent;
 use crate::approval::desk::Approvals;
 use crate::clock::TimeSource;
@@ -329,6 +331,8 @@ pub(super) struct Setup {
     /// Which run of the task this is.
     pub(super) run: usize,
     pub(super) agent: Option<ChosenAgent>,
+    /// Who the coordinator is, as the project says it now.
+    pub(super) coordinates: Option<Doer>,
     /// What it is told as soon as it is open.
     pub(super) words: Option<String>,
     /// Whether its chat was not begun when it was sent on its way.
@@ -767,14 +771,17 @@ impl Setup {
     /// Has the accountant count what this run uses, and returns what its
     /// requests count under.
     async fn count(&self, task: &Task) -> Result<Vec<AllowanceId>, TaskError> {
-        let may_use = task.budget.unwrap_or(self.project.task_budget);
+        let may_use = may_use(task, &self.project);
         let (Some(accountant), Some(project)) = (self.how.ai.accountant(), &self.project_may)
         else {
             let is_free = may_use.is_unlimited() && self.project.budget.is_unlimited();
             return is_free.then(Vec::new).ok_or(TaskError::NobodyCounts);
         };
         let open = OpenAllowance {
-            name: format!("task {}", task.number),
+            name: match self.is_the_coordinator() {
+                true => "the coordinator".to_string(),
+                false => format!("task {}", task.number),
+            },
             may_use,
             before: task.spent.clone(),
         };
@@ -878,7 +885,9 @@ impl Setup {
         let task = match self.keep(Changed::Nothing).await {
             Ok(task) if task.stage.is_over() => return (Err(TaskError::IsOver), Some(task)),
             // Another program was first.
-            Ok(task) if self.is_first && task.conversation.is_some() => {
+            Ok(task)
+                if self.is_first && task.conversation.is_some() && !self.is_the_coordinator() =>
+            {
                 return (Err(TaskError::HasBegun), Some(task));
             }
             Ok(task) => task,
@@ -924,10 +933,15 @@ impl Setup {
     async fn open_chat(&self, task: &Task) -> Result<OpenedChat, TaskError> {
         let chat = OpenChat::named(&task.chat);
         let chat = match task.conversation {
-            Some(_) => chat,
-            None => chat.or_create(),
+            Some(_) if !self.is_the_coordinator() => chat,
+            _ => chat.or_create(),
         };
         let opened = chat.ask(&self.how.store).await.map_err(not_opened)?;
+        if self.is_the_coordinator() {
+            // Its tasks are there without it, so it begins anew when somebody
+            // deleted it.
+            return Ok(opened);
+        }
         let is_ours = match &task.conversation {
             Some(id) => opened.session.conversation_id == *id,
             // It can be there from when the task could not begin.
@@ -939,6 +953,21 @@ impl Setup {
         // Somebody deleted it, and made another of its name.
         release(&self.how.store, &task.chat).await;
         Err(TaskError::ChatGone)
+    }
+
+    /// Who the coordinator's chat is to run as, when it has to change for
+    /// that. An agent that the person chose in the chat stays until the
+    /// project names another one.
+    fn becomes(&self, task: &Task, opened: &OpenedChat) -> Option<&Doer> {
+        let doer = self.coordinates.as_ref()?;
+        let own = doer.agent.as_ref().map(|own| &own.agent);
+        let now = opened.settings.agent();
+        let is_new = task.conversation.as_ref() != Some(&opened.session.conversation_id);
+        let is_other = own.map(|own| own.name.as_str()) != task.agent.as_deref();
+        // Its file was changed.
+        let is_changed =
+            own.is_some_and(|own| now.is_some_and(|now| now.name == own.name && now != own));
+        (is_new || is_other || is_changed).then_some(doer)
     }
 
     async fn run(
@@ -959,6 +988,10 @@ impl Setup {
         } else {
             task.folder.clone()
         };
+        let becomes = self.becomes(task, &opened);
+        if let Some(becomes) = becomes {
+            task.provider.clone_from(&becomes.provider);
+        }
         let works_for = self.count(task).await?;
         let ai = self
             .launch(task, &folder, has_own_folder, works_for)
@@ -970,6 +1003,12 @@ impl Setup {
             if let Some(agent) = self.agent.clone() {
                 let ran = opened.run_as(agent, &providers);
                 ran.map_err(not_started)?;
+            }
+        }
+        if let Some(becomes) = becomes {
+            match becomes.agent.clone() {
+                Some(agent) => opened.run_as(agent, &providers).map_err(not_started)?,
+                None => opened.run_as_nobody(),
             }
         }
         let mut settings = opened.settings.clone();
@@ -1005,14 +1044,21 @@ impl Setup {
             system = found.after(&system);
             sources = found.context_sources();
         }
-        let conversation = conversation.system(system).wait_for_room().build().await;
+        let mut conversation = conversation.system(system).wait_for_room();
+        if self.is_the_coordinator() {
+            let tools = CoordinatorTools::start_in(&mut runtime, &self.how, &self.work).await;
+            conversation = tools.install(conversation).map_err(not_started)?;
+        }
+        let conversation = conversation.build().await;
         let rows = opened.rows(&self.how.store).await.map_err(not_opened)?;
         let mut session = OpenSession::new(&ai, &conversation)
             .saved_as(&opened, &self.how.store)
             .with_rows(rows)
             .with_settings(settings)
             .with_sources(sources);
-        if self.how.is_attended {
+        if self.is_the_coordinator() {
+            session = session.with_reports(&self.work);
+        } else if self.how.is_attended {
             // The person's own, which they type.
             session = session.with_commands(ShellOptions::new().dir(&folder));
         }
@@ -1039,6 +1085,18 @@ impl Setup {
             true => Some(Arc::new(session.attend().await)),
             false => None,
         };
+        if self.is_the_coordinator() {
+            if let Some(Doer { agent, provider }) = becomes.cloned() {
+                // Not before, so that it is the same again when the chat
+                // could not be opened.
+                let agent = agent.map(|agent| agent.agent.name);
+                *task = self.keep(Changed::AnsweredBy(agent, provider)).await?;
+            }
+            let own = conversation.id();
+            if task.conversation.as_ref() != Some(own) {
+                *task = self.keep(Changed::Begins(own.clone())).await?;
+            }
+        }
         if let Some(words) = &self.words {
             if task.conversation.is_none() {
                 let begins = Changed::Begins(conversation.id().clone());
@@ -1095,10 +1153,14 @@ impl Setup {
         is_its_own: bool,
         works_for: Vec<AllowanceId>,
     ) -> Result<ActonAI, TaskError> {
-        let approvals = match is_its_own {
-            true => Approvals::as_configured().edits_freely_in(folder),
-            false => Approvals::as_configured(),
-        };
+        let mut approvals = Approvals::as_configured();
+        if is_its_own {
+            approvals = approvals.edits_freely_in(folder);
+        }
+        if self.is_the_coordinator() {
+            // The project asks the person where they have to be asked.
+            approvals = approvals.that_ask_themselves(coordinator::ASK_THEMSELVES);
+        }
         let mut start = SafeStart::new(folder);
         if !task.writes {
             let tools = BuiltinTools::available().into_iter();
@@ -1110,7 +1172,17 @@ impl Setup {
         if let Some(change) = &self.how.starts {
             start = change(start);
         }
-        let config = self.how.config_for(&self.project, task.writes);
+        let mut config = self.how.config_for(&self.project, task.writes);
+        if self.is_the_coordinator() {
+            // These and its own are all the tools it has. None of them
+            // reaches the web: an address can carry a file out.
+            start = start.builtin_tools(coordinator::LOOKS_WITH);
+            config.skills = None;
+            // A call of any other tool is refused without a question.
+            let mut policy = config.tool_policy.take().unwrap_or_default();
+            policy.allow = Some(coordinator::its_tools(policy.allow.as_deref()));
+            config.tool_policy = Some(policy);
+        }
         let config = started_in(config, folder, &task.folder);
         let builder = ActonAI::builder().app_name("acton-ai");
         let builder = builder.safe_start(config, start.ask_through(&approvals));
@@ -1130,14 +1202,25 @@ impl Setup {
         builder.launch().await.map_err(not_started)
     }
 
+    /// Whether this is the project's coordinator and no task.
+    const fn is_the_coordinator(&self) -> bool {
+        self.number == COORDINATOR
+    }
+
     fn system(&self, has_own_folder: bool, writes: bool) -> String {
         let mut system = self.how.system.trim_end().to_string();
         system.push_str("\n\n# The project\n\n");
-        system.push_str(&format!("You work on the project {}.", self.project.name));
+        let does = match self.is_the_coordinator() {
+            true => "coordinate",
+            false => "work on",
+        };
+        system.push_str(&format!("You {does} the project {}.", self.project.name));
         if let Some(goal) = &self.project.goal {
             system.push_str(&format!(" Its goal: {goal}"));
         }
-        if has_own_folder {
+        if self.is_the_coordinator() {
+            system.push_str(coordinator::HOW_TO);
+        } else if has_own_folder {
             system.push_str(
                 "\n\nThe folder you work in is a copy of the project that is yours alone. \
                  Change files there directly. The user looks at what you changed and merges it, \
@@ -1154,6 +1237,16 @@ impl Setup {
             system.push_str(&format!("\n\n{instructions}"));
         }
         system
+    }
+}
+
+/// What a task may use, and the coordinator, which has no limit but the
+/// project's.
+pub(super) fn may_use(task: &Task, project: &ProjectFile) -> Allowance {
+    match task.budget {
+        Some(budget) => budget,
+        None if task.number == COORDINATOR => Allowance::default(),
+        None => project.task_budget,
     }
 }
 
