@@ -341,7 +341,7 @@ impl WorksWith {
             SaveAgentTo::New(_) => true,
             SaveAgentTo::Over(over) => {
                 let mut usable = list.usable();
-                usable.any(|found| found.shown.path == over.path)
+                usable.any(|found| found.shown == *over)
             }
         };
         let saved = self
@@ -703,6 +703,44 @@ mod tests {
             "{refused:?}"
         );
         assert!(!place.root.join("elsewhere/agents").exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_new_name_does_not_turn_a_link_into_a_file_nobody_agreed_to() {
+        let place = place().await;
+        let behind = place.write("shop", "agent.md", &says("a", "x"));
+        let kept = place.write(OWN, "b.md", &says("b", "x"));
+        let link = kept.with_file_name("a.md");
+        std::os::unix::fs::symlink(&behind, &link).expect("a link");
+        let shown = place
+            .look()
+            .await
+            .waiting()
+            .next()
+            .expect("it waits")
+            .shown
+            .clone();
+
+        let saved = place.save(SaveAgentTo::Over(shown), &says("c", "x")).await;
+        let saved = saved.expect("saved");
+        assert_eq!(saved.shown.path, link);
+        assert!(saved.standing.asks());
+        assert!(link.is_symlink() && !kept.with_file_name("c.md").exists());
+        assert_eq!(read(&behind), says("c", "x"));
+        assert!(place.look().await.get("c").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_text_too_large_to_be_read_again_is_not_saved() {
+        let place = place().await;
+        let new = SaveAgentTo::New(AgentSource::Own);
+        let refused = place.save(new, &says("a", &"x".repeat(70_000))).await;
+        assert!(
+            matches!(refused, Err(AgentChangeError::LeftOut(_))),
+            "{refused:?}"
+        );
+        assert!(place.look().await.iter().next().is_none());
     }
 
     #[cfg(unix)]

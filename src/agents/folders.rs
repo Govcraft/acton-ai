@@ -13,7 +13,7 @@ use super::list::{AgentList, AgentProblem, AgentSource, FoundAgent, WhyNoAgent};
 use crate::agreements::FileShown;
 use crate::instructions::{
     find_workspace_root, folders_up_to, read_inside, read_wherever, LeftOutReason, ReadFile,
-    Standing,
+    Standing, MAX_INSTRUCTION_FILE_BYTES,
 };
 
 /// What an agent's file is called after its name.
@@ -142,6 +142,11 @@ impl AgentFolders {
             SaveAgentTo::Over(shown) => (self.source_of(list, shown)?, Some(shown)),
         };
         let called = over.map_or(String::new(), |shown| stem(&shown.path));
+        if text.len() as u64 > MAX_INSTRUCTION_FILE_BYTES {
+            // It would not be read again.
+            let limit = MAX_INSTRUCTION_FILE_BYTES;
+            return Err(AgentChangeError::LeftOut(LeftOutReason::TooLarge { limit }));
+        }
         let agent = AgentFile::parse(text, &called).map_err(AgentChangeError::NotAnAgent)?;
         let others = list
             .iter()
@@ -157,13 +162,20 @@ impl AgentFolders {
             return Ok(FileShown::new(path, text));
         };
         self.is_as_shown(source, over)?;
-        // A file that was called after its agent still is.
+        // A file that was called after its agent still is. A link keeps its
+        // name: a file in its place would be used without the person's word.
         let was = list.iter().find(|a| a.shown.path == over.path);
-        let renamed = was.is_some_and(|was| was.agent.name == called) && agent.name != called;
+        let renamed = was.is_some_and(|was| was.agent.name == called)
+            && agent.name != called
+            && over.leads_to.is_none();
         if renamed {
             let path = over.path.with_file_name(format!("{}.{ENDING}", agent.name));
             write(&path, text, source, None).map_err(|error| at(&path, error))?;
-            std::fs::remove_file(&over.path).map_err(|error| at(&over.path, error))?;
+            if let Err(error) = std::fs::remove_file(&over.path) {
+                // One agent, one file: the old one stays, so the new one goes.
+                let _ = std::fs::remove_file(&path);
+                return Err(at(&over.path, error));
+            }
             return Ok(FileShown::new(path, text));
         }
         // A link stays one, and the file it leads to is changed.
