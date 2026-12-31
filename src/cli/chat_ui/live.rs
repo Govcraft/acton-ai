@@ -42,7 +42,7 @@ use crate::case::{
     Expect, KeepCheck, KeepWritten, Proposal, ProposeCheck, SkipCheck,
 };
 use crate::cli::chat_records::ChatRecords;
-use crate::cli::commands::eval::case::{notes, replaced};
+use crate::cli::commands::eval::case::{notes, replaced, told_besides};
 use crate::cli::error::{CliError, SENT_NOTHING};
 use crate::cli::stopping::{chat_is_ended, CHAT_SAVES_WITHIN};
 use crate::cli::turn_shelf;
@@ -1944,6 +1944,9 @@ fn shown(proposal: &Proposal) -> Vec<Line> {
         lines.push(Line::dim(
             "             They go into cases.jsonl. Read them there before you share it.",
         ));
+    }
+    if let Some(told) = told_besides(&proposal.told) {
+        lines.push(Line::dim("    holds    ").with(Tone::Plain, format!("{told} too")));
     }
     if proposal.usage != crate::messages::Usage::default() {
         lines.push(Line::dim(format!(

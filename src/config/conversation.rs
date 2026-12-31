@@ -28,7 +28,7 @@ use serde::{Deserialize, Serialize};
 use super::list::{number, NextValue, SettingEntry, SettingSource, SettingsList, Untaken};
 use super::models::{model_name, provider_of};
 use super::tool::ConversationOn;
-use crate::agents::{AgentFile, AskedAs};
+use crate::agents::{AgentFile, AgentFrom, AskedAs, ChosenAgent, RanAs};
 use crate::llm::{ReasoningEffort, SamplingParams};
 use crate::messages::Message;
 use crate::providers::{ProviderInfo, ProviderLocation};
@@ -55,6 +55,9 @@ struct Kept {
     /// changes or goes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     agent: Option<AgentFile>,
+    /// Where it was taken from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    agent_from: Option<AgentFrom>,
     /// The provider, by its name in the configuration.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     provider: Option<String>,
@@ -99,6 +102,7 @@ impl Kept {
     /// person chose since stays.
     fn without_agent(&mut self) {
         self.agent = None;
+        self.agent_from = None;
         if let Some(before) = self.provider_before.take() {
             self.provider = before.name;
             self.provider_hosted_at = before.hosted_at;
@@ -133,7 +137,7 @@ pub enum ConversationChoice {
     ///
     /// `None` runs it as nobody in particular, on what it was on before the
     /// agent.
-    Agent(Option<Box<AgentFile>>),
+    Agent(Option<Box<ChosenAgent>>),
 }
 
 impl ConversationChoice {
@@ -156,10 +160,11 @@ impl ConversationChoice {
         Self::Provider(Some(ChosenProvider::new(name, None)))
     }
 
-    /// This agent.
+    /// This agent. Given as it was [found](crate::agents::FoundAgent), the
+    /// record of each answer says which file it is from.
     #[must_use]
-    pub fn agent(agent: &AgentFile) -> Self {
-        Self::Agent(Some(Box::new(agent.clone())))
+    pub fn agent(agent: impl Into<ChosenAgent>) -> Self {
+        Self::Agent(Some(Box::new(agent.into())))
     }
 }
 
@@ -551,8 +556,10 @@ impl ConversationSettings {
                 self.asked.temperature = None;
                 self.kept.temperature = value;
             }
-            ConversationChoice::Agent(Some(agent)) => {
+            ConversationChoice::Agent(Some(chosen)) => {
+                let ChosenAgent { agent, from } = *chosen;
                 self.kept.without_agent();
+                self.kept.agent_from = from;
                 if let Some(name) = &agent.provider {
                     let asked = self.asked_provider.take();
                     let kept = self.kept.provider.replace(name.clone());
@@ -570,7 +577,7 @@ impl ConversationSettings {
                 self.kept.agent = Some(AgentFile {
                     // They mean nothing here, and are not kept.
                     unknown: Vec::new(),
-                    ..*agent
+                    ..agent
                 });
             }
             ConversationChoice::Agent(None) => self.kept.without_agent(),
@@ -604,11 +611,12 @@ impl ConversationSettings {
     /// here.
     pub fn running_as(
         self,
-        agent: &AgentFile,
+        agent: impl Into<ChosenAgent>,
         providers: &[ProviderInfo],
     ) -> Result<Self, NotChosen> {
-        let mut own = self.moved_to(agent, providers)?;
-        if agent.provider.is_some() {
+        let chosen = agent.into();
+        let mut own = self.moved_to(&chosen, providers)?;
+        if chosen.agent.provider.is_some() {
             own.kept.provider_hosted_at = None;
         }
         Ok(own)
@@ -618,10 +626,11 @@ impl ConversationSettings {
     /// provider sends it.
     pub(crate) fn moved_to(
         mut self,
-        agent: &AgentFile,
+        chosen: &ChosenAgent,
         providers: &[ProviderInfo],
     ) -> Result<Self, NotChosen> {
-        self.keep(ConversationChoice::agent(agent));
+        let agent = &chosen.agent;
+        self.keep(ConversationChoice::agent(chosen.clone()));
         if let Some(name) = &agent.provider {
             let there = provider_called(name, providers);
             if let (Some(there), Some(effort)) = (there, agent.effort) {
@@ -648,6 +657,13 @@ impl ConversationSettings {
     #[must_use]
     pub const fn agent(&self) -> Option<&AgentFile> {
         self.kept.agent.as_ref()
+    }
+
+    /// The same as a record names it.
+    #[must_use]
+    pub fn runs_as(&self) -> Option<RanAs> {
+        let agent = self.agent()?;
+        Some(RanAs::new(agent, self.kept.agent_from.clone()))
     }
 
     /// The model is about to be asked the question with this number among all
@@ -1344,7 +1360,7 @@ mod tests {
         assert_eq!(own.agent(), Some(&agents));
         assert_eq!(own.provider(), Some("away"));
         assert!(!own.agreed_to(&providers[1]), "nobody named the place");
-        let chosen = ConversationSettings::default().moved_to(&agents, &providers);
+        let chosen = ConversationSettings::default().moved_to(&agents.into(), &providers);
         assert!(chosen.expect("it is there").agreed_to(&providers[1]));
         assert_eq!(ConversationSettings::read(own.written().as_deref()), own);
 

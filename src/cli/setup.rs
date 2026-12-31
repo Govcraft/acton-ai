@@ -4,7 +4,7 @@
 
 use crate::error::ProviderFault;
 use crate::llm::StoodIn;
-use crate::record::SetupNews;
+use crate::record::{ChangedPart, SetupNews, SetupPart};
 use crate::remedy::Remedy;
 
 /// That one provider did not serve, why, and who answers instead.
@@ -24,10 +24,21 @@ pub(crate) fn said_of_stand_in(news: &StoodIn) -> String {
     format!("'{first}' {why}; '{}' answers instead", by.provider)
 }
 
+/// A part that changed. An agent is named, since it is what changed the
+/// others.
+fn said_of_part(changed: &ChangedPart) -> String {
+    match (changed.part, &changed.from, &changed.to) {
+        (SetupPart::Agent, None, Some(now)) => format!("agent {now}"),
+        (SetupPart::Agent, Some(was), Some(now)) => format!("agent {now} (was {was})"),
+        (SetupPart::Agent, Some(was), None) => format!("no agent (was {was})"),
+        (part, ..) => part.to_string(),
+    }
+}
+
 /// What there is to say under a turn about what it was made with.
 pub(crate) fn said_of_turn(news: &SetupNews) -> Vec<String> {
     let changed = news.change.as_ref().map(|change| {
-        let parts = change.parts.iter().map(|changed| changed.part.to_string());
+        let parts = change.parts.iter().map(said_of_part);
         format!(
             "setup changed since the last turn: {} · was …{}, now …{}",
             parts.collect::<Vec<_>>().join(", "),
@@ -172,6 +183,25 @@ mod tests {
             )]
         );
         assert_eq!(last.id().short().chars().count(), 6);
+    }
+
+    #[test]
+    fn a_turn_of_another_agent_names_it() {
+        let as_agent = |name: &str| {
+            setup(&with(|record| {
+                record["meta"]["agent"] = json!({ "name": name, "id": "agent_file_x" });
+            }))
+        };
+        let (none, pirate) = (setup(&record()), as_agent("pirate"));
+        let german = as_agent("german");
+        for (was, now, says) in [
+            (&none, &pirate, "turn: agent pirate · was"),
+            (&pirate, &german, "turn: agent german (was pirate) · was"),
+            (&german, &none, "turn: no agent (was german) · was"),
+        ] {
+            let said = said_of_turn(Some(was), std::slice::from_ref(now), &[], false);
+            assert!(said[0].contains(says), "{said:?}");
+        }
     }
 
     #[test]

@@ -25,7 +25,7 @@
 use super::note::{self, new_place, AnsweredBy, Kept, NewPlace};
 use super::row::{self, Row};
 use super::turn::Saved;
-use crate::agents::AgentFile;
+use crate::agents::ChosenAgent;
 use crate::config::conversation::{ConversationSettings, Finds, NotChosen, OpensOn};
 use crate::conversation::ConversationBuilder;
 use crate::facade::ActonAI;
@@ -212,7 +212,7 @@ impl OpenedChat {
     /// As [`ConversationSettings::running_as`]. The chat is as it was.
     pub fn run_as(
         &mut self,
-        agent: &AgentFile,
+        agent: impl Into<ChosenAgent>,
         providers: &[ProviderInfo],
     ) -> Result<(), NotChosen> {
         let settings = self.settings.clone().running_as(agent, providers)?;

@@ -266,6 +266,8 @@ That is the turn's tool calls and how many of them you allowed when asked, how l
              in ~/.local/share/acton-ai/turns/conv_01maqgkq5cet395dav62vtgxks
 ```
 
+When the chat [runs as an agent](#run-a-chat-as-an-agent), a first row says which one answered, which version of it, and where its file is: `agent    pirate · version …4kq8zt · ~/.agents/agents/pirate.md`. The version is an id made of all that the file says, so it is another one after any change to the file and the same for the same file on another machine. When the agent is changed while a turn runs, the row names the one that answered.
+
 `in` on the tokens row is everything the model was sent. When a provider read part of it from its cache, the row says how much, as in `23,480 in (21,172 from cache) · 310 out`.
 
 The cap shown there and in the row at the bottom of the window is the one that would stop you first. When that is the one on the provider in use, it reads `$0.31 of $5 provider cap`, and the figure is what the provider has spent with all its models.
@@ -365,6 +367,7 @@ When the turn called a tool that waits for your yes, such as a command, the line
   ```
 
   A case holds at most 256 KB of them. Above that the oldest results are replaced by a line, and the chat says how many.
+- **When you ran a command with `!` before the turn,** or the project's memory changed, the model was told so and the case holds it. The chat says so in a line: `holds    what 1 command you ran printed too`.
 - `/case {"contains": "3"}` keeps the turn with checks you write, the same object `--expect` takes. No model is asked.
 - The proposal comes from a request of its own, made by an actor that does nothing else. It is sent the turn as text, cut to a few thousand characters, with no tools, and it joins no history: the conversation and the turn's record are as they were. It is a request like any other to the budget, and the chat says what it used. Ctrl+C stops it.
 - A proposal names a tool under `tools_called` only when the answer cannot be trusted without it. Tools a turn merely looked around with (`list_directory`, `glob`, `update_plan`, the skill tools) are never kept in one, whatever the model proposed: a run that opens the right file directly is as right as one that listed the folder first. A check you write yourself is kept as written.
@@ -444,7 +447,7 @@ One answer is an anecdote. `/again 5` runs the conversation's last recorded turn
 ```
 
 - **What differs** is listed before anything is sent, and nothing else does. The question, what was said and read before it, the check, the files and the rules for tools are the same for both, and the runs alternate. When nothing differs there is nothing to compare, and it says so.
-- **What it can't compare**: a change to a skill, an MCP server or web search, because no run has those. Saved facts are the ones in the chat's prompt. A fact that changed while the chat was open was told to the model in a note, and is not in it.
+- **What it can't compare**: a change to a skill, an MCP server or web search, because no run has those, or which tools an agent may use: both are offered the turn's. Saved facts are the ones in the chat's prompt. A fact that changed while the chat was open was told to the model in a note, and is not in it.
 - **An `AGENTS.md` that waits for your answer**, because you edited it for instance, is asked about first, as it is before a message. With "later" it is left out of this chat, so the runs as set now go without it.
 - **The files are today's for both.** Only what the model is sent can be as it was. A run as recorded that opens `AGENTS.md` finds it as it is now, and any run can open `cases.jsonl`, with the check in it, unless git ignores the file. The screen says so where it applies.
 - **More effort can take much longer**, minutes a run where it was seconds. The screen says so when the effort goes up.
@@ -502,11 +505,12 @@ Two turns can only be compared when the same thing was asked the same way. Every
   claude-sonnet-5-6 · setup 7aqprk · sandbox on · asks before changes      $0.31 of $5 · 41% context
 ```
 
-The same setup always has the same id, on any machine. It is made from eight parts, and nothing else:
+The same setup always has the same id, on any machine. It is made from these parts, and nothing else:
 
 | Part | What it covers |
 | --- | --- |
 | `acton-ai` | The version of this program. |
+| `agent` | The name of the [agent](#run-a-chat-as-an-agent) the chat runs as. A chat without one doesn't have this part. What the agent says is in the system prompt. |
 | `provider` | The provider's type and address, without any credential in the address. |
 | `model` | The model the request named. |
 | `system prompt` | The system messages the model was sent: your prompt, the instruction files and, when project memory is on, the facts the chat was told. Saving a fact therefore changes it. |
@@ -525,6 +529,8 @@ When a turn's setup differs from that of the turn before it, the chat says which
   2s · $0.01 · recorded …0ayx37
   setup changed since the last turn: model, tools · was …9dxsxz, now …1f2ysp
 ```
+
+After a change to another agent the line names it, as in `agent pirate, model, system prompt`, `agent german (was pirate)` or `no agent (was german)`.
 
 When another provider took over part of a turn, the line names it and its own setup, and `/receipt` lists both. The record's `meta.provider` is the one the chat was on, and each entry of `rounds` names the one that served that request, with `instead_of` where it stood in for the chat's own.
 
@@ -1146,7 +1152,7 @@ is reported in `session_error` beside the answer. The file holds:
 
 | Field | What it says |
 | --- | --- |
-| `meta` | The job, how the run ended, the answer, the provider and model, the workspace, approval and sandbox settings, the `AGENTS.md` files used, the job's stdin and params, the whole configuration in force, and the [setup](#the-setup-a-turn-was-made-with) the run was made with as one id. |
+| `meta` | The job, how the run ended, the answer, the provider and model, the workspace, approval and sandbox settings, the `AGENTS.md` files used, for a chat that runs as an [agent](#run-a-chat-as-an-agent) under `agent` its `name`, the `id` of its version and `from` where it was taken, the job's stdin and params, the whole configuration in force, and the [setup](#the-setup-a-turn-was-made-with) the run was made with as one id. |
 | `messages` | The conversation as the model last saw it, then its final reply. |
 | `rounds` | One entry per request to a provider, retries and failovers included: the messages it added, the sampling settings it was sent with, under `context` the estimated size of the turn's history, its room, and what a summary replaced or what was left out before the request, for an `openai` provider the `api` it went to, the reply, under `broken_call` a tool call that was cut off or is not valid JSON, as far as it had arrived, the stop reason, tokens, cost and duration. |
 | `tool_calls` | One entry per call the model made: the arguments, whether it was approved or refused and by what, the full result and the duration. |
@@ -1661,9 +1667,12 @@ $ acton-ai eval chat --dataset cases.jsonl
 
 What the model was told together with the message, such as the output of a
 command you ran with `!`, is no part of `input`. It is the last message of
-`history`, between two lines that mark it as a note.
+`history`, between two lines that mark it as a note. A dataset is often
+committed, so `case` and `/case` say when a case holds what a command printed
+or news of the project's memory.
 
-`meta` also names the provider, the model and the [setup](#the-setup-a-turn-was-made-with)
+`meta` also names the provider, the model, the agent with the id of its
+version, and the [setup](#the-setup-a-turn-was-made-with)
 the turn really ran on, which is not always what the chat started with.
 `eval` does not act on `meta`: a case runs on the provider you run `eval`
 with.

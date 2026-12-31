@@ -8,6 +8,7 @@ use serde_json::Value;
 use super::launch::Side;
 use super::sent::by_heading;
 use super::{PromptFrom, SentWith};
+use crate::agents::RanAs;
 use crate::config::scrub::scrub_extra_body;
 use crate::llm::{ReasoningEffort, SamplingParams};
 use crate::prompt::today::without_date;
@@ -63,6 +64,14 @@ impl Compared {
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub enum Difference {
+    /// Another agent, or none, by name. What it says and sets is among the
+    /// others, and it is never the only one: a name alone sends nothing.
+    Agent {
+        /// Of the runs as recorded.
+        from: Option<String>,
+        /// Of the runs as set now.
+        to: Option<String>,
+    },
     /// Another provider, by its name in the runtime.
     Provider {
         /// Of the runs as recorded.
@@ -156,6 +165,11 @@ pub(super) fn differences(
         if from != to {
             differs.push(Difference::ToolRounds { from, to });
         }
+    }
+    let name = |agent: &Option<RanAs>| agent.as_ref().map(|agent| agent.name.clone());
+    let (from, to) = (name(&recorded.sent.agent), name(&next.agent));
+    if from != to && !differs.is_empty() {
+        differs.insert(0, Difference::Agent { from, to });
     }
     differs
 }

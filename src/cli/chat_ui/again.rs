@@ -14,7 +14,7 @@ use crate::again::{
     Compared, Difference, NeedsYes, NotOnRecord, PassRate, PromptChange, PromptFrom, RateChange,
     Run, RunEnding, RunFinished, RunPlan, RunSet, RunsFinished, Tally, ToolsRun, WhyNoCopy,
 };
-use crate::approval::{Change, Extent, Limits};
+use crate::approval::{make_safe, Change, Extent, Limits};
 use crate::case::CheckFailure;
 use crate::cli::commands::eval::doubted;
 use crate::cli::output::CUT_OFF_IN_CHAT;
@@ -125,6 +125,16 @@ fn differences(plan: &RunPlan, now: &Compared) -> Vec<Line> {
     }
     for difference in &now.differs {
         match difference {
+            Difference::Agent { from, to } => {
+                let name = |agent: &Option<String>| match agent {
+                    Some(name) => truncate(&make_safe(name), VALUE),
+                    None => "none".to_string(),
+                };
+                said.push((
+                    "agent".to_string(),
+                    format!("{} → {}", name(from), name(to)),
+                ));
+            }
             Difference::Provider { from, to } if was == is => {
                 said.push(("provider".to_string(), format!("{from} → {to}")));
             }
@@ -1191,6 +1201,10 @@ mod tests {
         let late = " Your training data ends before.";
         compared.compared = Some(Compared {
             differs: vec![
+                Difference::Agent {
+                    from: None,
+                    to: Some("pirate".to_string()),
+                },
                 Difference::Provider {
                     from: "local".to_string(),
                     to: "big".to_string(),
@@ -1224,9 +1238,10 @@ mod tests {
             "{shown:#?}"
         );
         assert_eq!(
-            shown[1..9],
+            shown[1..10],
             [
                 "    model        qwen3:8b on this machine → large at api.example.com",
+                "    agent        none → pirate",
                 "    effort       not set → high",
                 "    AGENTS.md    changed: +2 −1 lines",
                 "    saved facts  added, 1 line",

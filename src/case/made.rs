@@ -15,7 +15,9 @@ use serde_json::Value;
 
 use super::history::{carried_in, check, of_messages, text_of, Carried};
 use super::{Case, CaseError, CaseErrorKind, Expect, Said, Speaker};
+use crate::agents::RanAs;
 use crate::config::redact;
+use crate::memory::note::Noted;
 use crate::memory::{note, OVERSIZED_TOOL_RESULT_PLACEHOLDER};
 use crate::record::RunRecord;
 use crate::secrets::Secrets;
@@ -161,6 +163,10 @@ pub struct CaseOrigin {
     /// The model that request was answered by.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// The agent the conversation's turn ran as, and which version of it.
+    /// Its file's place is left out: a dataset is shared.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent: Option<RanAs>,
     /// The ID of the setup the run was made with, when its record has one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub setup: Option<String>,
@@ -190,6 +196,18 @@ impl MadeCase {
     /// The case's ID.
     pub(super) fn id(&self) -> &str {
         &self.case.id
+    }
+
+    /// What the model was told besides the person's messages, oldest first,
+    /// as the case holds it: what a command printed that the person ran, or
+    /// news of the project's memory. A front end says so, since a dataset is
+    /// shared.
+    #[must_use]
+    pub fn told(&self) -> Vec<Noted> {
+        let said = self.case.history.iter();
+        let of_the_user = said.filter(|said| said.role == Speaker::User);
+        let read = of_the_user.filter_map(|said| note::read(&said.to_message()));
+        read.flat_map(|message| message.notes).collect()
     }
 
     /// The tool calls made before the turn, oldest first, as the case holds
@@ -527,6 +545,7 @@ fn make(record: &Value, options: CaseOptions) -> Result<MadeCase, CaseError> {
         run_status: meta["status"].as_str().map(str::to_string),
         provider: named(&record["rounds"][0]["provider"]),
         model: named(&record["rounds"][0]["model"]),
+        agent: RanAs::of_meta(meta).map(RanAs::without_its_place),
         setup: named(&meta["setup"]["id"]),
         live_tools,
     };
@@ -600,6 +619,7 @@ fn images_in(value: &Value) -> usize {
 mod tests {
     use super::super::Dataset;
     use super::*;
+    use crate::agents::AgentFile;
     use serde_json::json;
 
     fn record() -> Value {
@@ -765,6 +785,9 @@ mod tests {
         record["rounds"][0]["provider"] = json!("second");
         record["rounds"][0]["model"] = json!("another-model");
         record["meta"]["setup"] = json!({ "id": "setup_01abc" });
+        let ran_as = AgentFile::new("counter", "Counts.").id().to_string();
+        let from = json!({ "source": "own", "path": "/home/me/counter.md" });
+        record["meta"]["agent"] = json!({ "name": "counter", "id": ran_as, "from": from });
 
         let made = made(&record, CaseOptions::new());
         let line = written(&made);
@@ -774,6 +797,8 @@ mod tests {
         assert_eq!(line["meta"]["provider"], "second");
         assert_eq!(line["meta"]["model"], "another-model");
         assert_eq!(line["meta"]["setup"], "setup_01abc");
+        let agent = json!({ "name": "counter", "id": ran_as });
+        assert_eq!(line["meta"]["agent"], agent, "and not where its file is");
         // The system prompt belongs to the setup under test, not the case.
         let history = line["history"].as_array().expect("history");
         assert_eq!(history.len(), 2, "{line}");
@@ -809,7 +834,10 @@ mod tests {
                 { "role": "user", "content": format!("{told}\n\nWhat is in it?") },
             ]
         }]);
-        let case = made(&record, CaseOptions::new()).case;
+        let made = made(&record, CaseOptions::new());
+        let said = "The user ran `ls`: a.txt".to_string();
+        assert_eq!(made.told(), [Noted::Other(said)]);
+        let case = made.case;
         assert_eq!(case.input.as_deref(), Some("What is in it?"));
         assert_eq!(case.history, [Said::new(Speaker::User, told)]);
     }
