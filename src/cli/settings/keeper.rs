@@ -41,6 +41,7 @@ use crate::config::{
     SettingsOutcome, WithdrawChange,
 };
 use crate::facade::{AddModel, ModelAdded};
+use crate::providers::ProviderLocation;
 use crate::session::choices::{ChoiceMade, ChooseForConversation, ConversationChoicesChanged};
 use crate::session::sessions::Session as OpenChat;
 use crate::types::SettingsTicket;
@@ -673,13 +674,17 @@ impl Keeper {
         // Where a provider the chat moved to has its requests sent. The
         // person reads it on the line that reports the move, and the
         // session keeps it for the day the provider is gone.
-        let host = match &live {
+        let place = match &live {
             Some(Live::Provider(name)) => {
                 let moved = sheet.context.providers.iter().find(|p| &p.name == name);
-                moved.and_then(|provider| provider.location.hosted_host().map(str::to_string))
+                moved.map(|provider| provider.location.clone())
             }
             _ => None,
         };
+        let host = place
+            .as_ref()
+            .and_then(ProviderLocation::hosted_host)
+            .map(str::to_string);
         let note = note.or_else(|| proposal.comes_first.clone()).or_else(|| {
             let host = host.as_ref()?;
             Some(format!(
@@ -712,10 +717,16 @@ impl Keeper {
             .then_some(choice.clone())
             .flatten();
         let choose = choose.map(|choice| {
-            if own {
+            let choose = if own {
                 ChooseForConversation::new(choice)
             } else {
                 ChooseForConversation::as_configured(choice)
+            };
+            // The person picked it by its name, and said yes to the place
+            // where the chat leaves their own machines.
+            match place {
+                Some(place) => choose.agreed_to(place),
+                None => choose,
             }
         });
         if let Some(choice) = choice {

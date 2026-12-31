@@ -34,7 +34,7 @@
 //! - The person agreed to go from one value to another. When the setting
 //!   is no longer at the value they were shown, the change is not made.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
@@ -353,6 +353,11 @@ pub struct ProposeSetting {
     /// front end can change it: do so and answer
     /// [`ProposalAnswer::Done`]. [`ProposalAnswer::Keep`] is refused.
     pub conversations_own: bool,
+    /// Where a yes sends the whole conversation with the next message, when
+    /// that is another machine than now: one on the person's own network.
+    /// Name it in the question. `None` when it stays where it is, or comes
+    /// to this machine.
+    pub goes_to: Option<ProviderLocation>,
 }
 
 impl ProposeSetting {
@@ -377,6 +382,7 @@ impl ProposeSetting {
             reason: String::new(),
             can_save: false,
             conversations_own: false,
+            goes_to: None,
         }
     }
 }
@@ -783,17 +789,11 @@ impl SettingsTool {
 
     /// Starts the actor that holds the rules, and returns the tool.
     pub async fn start(self) -> StartedSettingsTool {
-        let local = self
+        let places = self
             .runtime
             .providers()
             .into_iter()
-            .filter(|provider| {
-                matches!(
-                    provider.location,
-                    ProviderLocation::ThisMachine | ProviderLocation::PrivateNetwork { .. }
-                )
-            })
-            .map(|provider| provider.name)
+            .map(|provider| (provider.name, provider.location))
             .collect();
         let may = if self.asker.is_some() {
             self.may
@@ -807,7 +807,7 @@ impl SettingsTool {
             keeper: Some(self.runtime.config_keeper().clone()),
             asker: self.asker,
             may: may.clone(),
-            local,
+            places,
             roster: Some(self.runtime.inner.roster.clone()),
             shown: HashMap::new(),
             on: ConversationOn::provider(self.runtime.default_provider_name()),
@@ -1330,6 +1330,7 @@ struct Judged {
     shown: String,
     can_save: bool,
     conversations_own: bool,
+    goes_to: Option<ProviderLocation>,
 }
 
 /// Where an open proposal stands.
@@ -1361,9 +1362,8 @@ struct SettingProposals {
     keeper: Option<ActorHandle>,
     asker: Option<Asker>,
     may: Vec<Proposable>,
-    /// The providers a conversation may be moved to: those on this
-    /// machine or the person's own network.
-    local: HashSet<String>,
+    /// Where each provider sends a conversation.
+    places: HashMap<String, ProviderLocation>,
     /// The providers that run, for what their servers say of their models.
     roster: Option<RosterView>,
     /// What the servers of local providers showed when asked for it alone,
@@ -1479,7 +1479,7 @@ impl SettingProposals {
         }
         let allowed = match setting {
             // Never to a provider that sends the conversation elsewhere.
-            Proposable::Provider => value.as_str().is_some_and(|name| self.local.contains(name)),
+            Proposable::Provider => value.as_str().is_some_and(|name| self.is_near(name)),
             Proposable::Effort | Proposable::Temperature => model_may_propose(&key),
         };
         if !allowed {
@@ -1494,8 +1494,13 @@ impl SettingProposals {
                 .and_then(|now| now.clone().try_into().ok());
             self.check_effort(&value, now).map_err(Unjudged::Say)?;
         }
+        let goes_to = match setting {
+            Proposable::Provider => value.as_str().and_then(|name| self.sent_elsewhere(name)),
+            Proposable::Effort | Proposable::Temperature => None,
+        };
         Ok(Judged {
             setting,
+            goes_to,
             name: setting.name(),
             provider: entry
                 .provider
@@ -1511,6 +1516,24 @@ impl SettingProposals {
             can_save: setting != Proposable::Provider && !conversations_own && list.file.is_some(),
             conversations_own,
         })
+    }
+
+    /// Whether the provider `name` keeps a conversation on this machine or
+    /// the person's own network. The model may propose no other.
+    fn is_near(&self, name: &str) -> bool {
+        matches!(
+            self.places.get(name),
+            Some(ProviderLocation::ThisMachine | ProviderLocation::PrivateNetwork { .. })
+        )
+    }
+
+    /// Where the provider `name` would send the conversation, when that is
+    /// neither where it goes now nor this machine.
+    fn sent_elsewhere(&self, name: &str) -> Option<ProviderLocation> {
+        let place = self.places.get(name)?;
+        let stays = *place == ProviderLocation::ThisMachine
+            || self.places.get(&self.on.provider) == Some(place);
+        (!stays).then(|| place.clone())
     }
 
     /// What the server of the conversation's provider says its model does
@@ -1560,9 +1583,9 @@ impl SettingProposals {
             return String::new();
         }
         let mut others: Vec<String> = self
-            .local
-            .iter()
-            .filter(|name| **name != self.on.provider)
+            .places
+            .keys()
+            .filter(|name| **name != self.on.provider && self.is_near(name))
             .map(|name| format!("`{name}`"))
             .collect();
         if others.is_empty() {
@@ -1715,7 +1738,7 @@ const THINKING_ASKED: u8 = 3;
 /// a server on this machine or the person's own network is asked.
 fn learn_thinking(actor: &mut Proposals) -> Step {
     let name = actor.model.on.provider.clone();
-    if !actor.model.local.contains(&name) || actor.model.thinking().is_some() {
+    if !actor.model.is_near(&name) || actor.model.thinking().is_some() {
         return Reply::ready();
     }
     let roster = actor.model.roster.as_ref();
@@ -2130,6 +2153,7 @@ fn listed(actor: &mut Proposals, list: &SettingsList) -> Step {
                 reason,
                 can_save: judged.can_save,
                 conversations_own: judged.conversations_own,
+                goes_to: judged.goes_to.clone(),
             };
             let id = open.id.clone();
             let me = actor.handle().clone();

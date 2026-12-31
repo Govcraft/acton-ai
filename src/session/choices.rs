@@ -92,9 +92,23 @@ impl ChatSettings {
                 own.follow(ConversationChoice::Agent(None));
             }
         }
-        let next = finds.answering(&own.opens_on(&finds))?;
+        self.leads_to(&own, &finds)
+    }
+
+    /// Where a chat that goes on with `own` would be sent, when that is
+    /// neither where it is sent now nor this machine.
+    fn leads_to(&self, own: &ConversationSettings, finds: &Finds<'_>) -> Option<ProviderLocation> {
+        // While the person has to be asked first, nothing is sent anywhere:
+        // what would stand in is no place the chat is at.
+        let asks = |opens_on: &OpensOn| matches!(opens_on, OpensOn::AskFirst { .. });
+        let opens_on = own.opens_on(finds);
+        if asks(&opens_on) {
+            return None;
+        }
+        let next = finds.answering(&opens_on)?;
+        let now = finds.answering(&self.provider);
         // With nothing that answers now, any other place is a new one.
-        let is_new = finds.answering(&self.provider).map_or(
+        let is_new = now.filter(|_| !asks(&self.provider)).map_or(
             next.location != ProviderLocation::ThisMachine,
             |now| {
                 let means = now.moving_to(&next, &own.sampling());
@@ -109,9 +123,11 @@ impl ChatSettings {
 
 /// To the session: use this value in this chat, from the next question on.
 ///
-/// The whole chat goes to a provider that is chosen, with that question. A
-/// front end that lets a person move from their own machine to a hosted
-/// service tells them so: [`ProviderInfo::location`] says where it goes.
+/// The whole chat goes to a provider that is chosen, with that question. So a
+/// choice that sends what was said somewhere else than now is refused with
+/// [`NotChosen::SentElsewhere`], unless it names the place the person
+/// [agreed to](Self::agreed_to). This machine needs no yes, and neither does
+/// a chat with nothing in it.
 ///
 /// What is sent after it goes to a model only once it is known whether the
 /// chat can have the value. Nothing overtakes it. When a move to another
@@ -125,6 +141,7 @@ impl ChatSettings {
 pub struct ChooseForConversation {
     choice: ConversationChoice,
     follows: bool,
+    agreed: Option<ProviderLocation>,
 }
 
 impl ChooseForConversation {
@@ -134,6 +151,7 @@ impl ChooseForConversation {
         Self {
             choice,
             follows: false,
+            agreed: None,
         }
     }
 
@@ -146,7 +164,18 @@ impl ChooseForConversation {
         Self {
             choice,
             follows: true,
+            agreed: None,
         }
+    }
+
+    /// The person has been told that this choice sends the whole chat to
+    /// `place`, and wants that. Give the place they were shown, not one that
+    /// was looked up since: when the two differ, the choice is refused and
+    /// they are asked about the other.
+    #[must_use]
+    pub fn agreed_to(mut self, place: ProviderLocation) -> Self {
+        self.agreed = Some(place);
+        self
     }
 }
 
@@ -618,7 +647,13 @@ pub(super) fn take_proposed(
         Proposable::Provider => value.as_str().map(ConversationChoice::provider_named),
     };
     let choice = choice.ok_or(NotChosen::NotListed)?;
-    take(actor, ChooseForConversation::new(choice), doing)?;
+    let choose = ChooseForConversation::new(choice);
+    // The question named the place.
+    let choose = match proposal.goes_to.clone() {
+        Some(place) => choose.agreed_to(place),
+        None => choose,
+    };
+    take(actor, choose, doing)?;
     save(actor);
     Ok(())
 }
@@ -631,9 +666,18 @@ fn take(
 ) -> Result<(), NotChosen> {
     let setup = actor.model.setup();
     let providers = setup.ai.providers();
+    let view = actor.model.rules.view();
+    let has_something = !view.rows.is_empty() || view.turn.is_some();
     let choices = &mut actor.model.choices;
     let list = choices.list.as_ref().ok_or(NotChosen::NotListed)?;
+    let agreed = choose.agreed.clone();
     let own = chosen(&choices.shown.own, choose, list, &providers)?;
+    // Here and not only in the front ends: they go by the last view they
+    // had, and whoever moves a chat without a person at it asks nobody.
+    let to = choices.shown.leads_to(&own, &setup.finds(&providers));
+    if let Some(to) = to.filter(|to| has_something && agreed.as_ref() != Some(to)) {
+        return Err(NotChosen::SentElsewhere { to });
+    }
     let is_new = *choices.shown.own != own;
     if choices.shown.own.provider() != own.provider() {
         // It was said of the model the chat was on.
