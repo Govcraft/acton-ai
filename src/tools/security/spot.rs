@@ -12,7 +12,6 @@ use std::io::{self, Read as _, Write as _};
 use std::path::{Component, Path, PathBuf};
 
 use cap_fs_ext::{DirExt as _, FollowSymlinks, MetadataExt as _, OpenOptionsFollowExt as _};
-use cap_std::ambient_authority;
 use cap_std::fs::{Dir, File, OpenOptions};
 
 /// Where a file lies that a [`PathValidator`](super::PathValidator) allowed:
@@ -99,7 +98,7 @@ impl Spot {
 
     /// Opens the folder that the file is in.
     fn folder(&self, make: bool) -> io::Result<Dir> {
-        let mut folder = Dir::open_ambient_dir(&self.root, ambient_authority())?;
+        let mut folder = open_root(&self.root)?;
         for part in self.way.parent().into_iter().flat_map(Path::iter) {
             let below = match folder.open_dir_nofollow(part) {
                 Err(error) if make && error.kind() == io::ErrorKind::NotFound => {
@@ -117,6 +116,28 @@ impl Spot {
         }
         Ok(folder)
     }
+}
+
+/// Opens a root to go down from, and no more than that. The sandbox grants
+/// what is in a root and not the root itself when a kept-out folder lies in
+/// it, and then nobody may list it.
+///
+/// `Dir::open_ambient_dir` asks for the same, but by a flag that the standard
+/// library drops on musl.
+#[cfg(target_os = "linux")]
+fn open_root(root: &Path) -> io::Result<Dir> {
+    use nix::fcntl::{open, OFlag};
+    use nix::sys::stat::Mode;
+
+    let only_to_go_down = OFlag::O_PATH | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC;
+    let opened = open(root, only_to_go_down, Mode::empty())?;
+    Ok(Dir::from_std_file(opened.into()))
+}
+
+/// Opens a root to go down from.
+#[cfg(not(target_os = "linux"))]
+fn open_root(root: &Path) -> io::Result<Dir> {
+    Dir::open_ambient_dir(root, cap_std::ambient_authority())
 }
 
 /// What to say when `name` in `folder` could not be opened. The system's own
@@ -237,6 +258,18 @@ mod tests {
         new.write(b"new").expect_err("nothing goes there");
         assert_eq!(read(&place.outside.join("main.rs")), "old");
         assert!(!place.outside.join("new.rs").exists());
+    }
+
+    /// Whatever this is built for: musl has another idea of the flags.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_root_is_opened_without_asking_to_list_it() {
+        use nix::fcntl::{fcntl, FcntlArg, OFlag};
+        let place = place();
+        let root = open_root(&place.root).expect("it is there");
+        let how = fcntl(&root, FcntlArg::F_GETFL).expect("it is open");
+        let how = OFlag::from_bits_retain(how);
+        assert!(how.contains(OFlag::O_PATH), "{how:?}");
     }
 
     #[cfg(unix)]
