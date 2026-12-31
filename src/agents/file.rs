@@ -11,7 +11,9 @@ use std::ops::Range;
 use serde::{Deserialize, Serialize};
 use serde_yaml::{Mapping, Value};
 
+use crate::config::conversation::{ConversationSettings, Finds};
 use crate::llm::ReasoningEffort;
+use crate::providers::ProviderInfo;
 
 const FENCE: &str = "---";
 const NAME: &str = "name";
@@ -200,6 +202,24 @@ impl AgentFile {
     pub fn may_use(&self, name: &str) -> bool {
         let named = self.tools.as_ref();
         named.is_none_or(|tools| tools.iter().any(|tool| tool == name))
+    }
+
+    /// The provider it names, among `providers`, those of a runtime. `None`
+    /// when it names none, and when the one it names is not there.
+    ///
+    /// A further model of a provider, `chatgpt/gpt-6-luna`, is described by
+    /// that provider until it is [added](crate::facade::ActonAI::add_model).
+    /// Whether the model takes the agent's effort is not looked at.
+    #[must_use]
+    pub fn provider_among(&self, providers: &[ProviderInfo]) -> Option<ProviderInfo> {
+        self.provider.as_ref()?;
+        let of_any_effort = Self {
+            effort: None,
+            ..self.clone()
+        };
+        let own = ConversationSettings::default().running_as(&of_any_effort, providers);
+        let finds = Finds::new(providers);
+        finds.answering(&own.ok()?.opens_on(&finds))
     }
 
     /// The system prompt of a chat that runs as this agent: the chat's own
@@ -659,6 +679,7 @@ impl std::error::Error for AgentFileError {}
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::llm::ProviderConfig;
 
     const REVIEWER: &str = "---
 # Mine. Do not lose this line.
@@ -694,6 +715,27 @@ Leave style alone.
         assert_eq!(agent.tools, Some(vec!["read_file".into(), "grep".into()]));
         assert_eq!(agent.instructions, "Name the line.\n\nLeave style alone.");
         assert_eq!(agent.unknown, ["color"]);
+    }
+
+    #[test]
+    fn its_provider_is_looked_up_whatever_its_effort() {
+        let hosted = ProviderInfo::of("chatgpt", &ProviderConfig::openai("k").with_model("gpt"));
+        let there = [hosted];
+        let named = |provider: Option<&str>| AgentFile {
+            provider: provider.map(str::to_string),
+            effort: Some(ReasoningEffort::High),
+            ..AgentFile::new("reviewer", "Looks")
+        };
+        let found = named(Some("chatgpt/gpt-6-luna")).provider_among(&there);
+        assert_eq!(
+            found
+                .expect("a further model of one that is there")
+                .location,
+            there[0].location
+        );
+        assert!(named(Some("chatgpt")).provider_among(&there).is_some());
+        assert_eq!(named(Some("gone")).provider_among(&there), None);
+        assert_eq!(named(None).provider_among(&there), None);
     }
 
     #[test]

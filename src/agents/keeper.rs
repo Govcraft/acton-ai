@@ -553,6 +553,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_chat_learns_that_its_agent_says_something_else_now() {
+        let place = place().await;
+        place.write(OWN, "a.md", "---\ndescription: x\ncolor: red\n---\nGo.\n");
+        // A chat keeps no setting that means nothing.
+        let mut kept = place.look().await.get("a").expect("there").agent.clone();
+        kept.unknown.clear();
+
+        place.write(OWN, "a.md", "---\ndescription: x\ncolor: blue\n---\nGo.\n");
+        let now = place.look().await.get("a").expect("there").clone();
+        assert!(!now.differs_from(&kept));
+
+        place.write(OWN, "a.md", "---\ndescription: x\n---\nStop.\n");
+        let now = place.look().await.get("a").expect("there").clone();
+        assert!(now.differs_from(&kept));
+    }
+
+    #[tokio::test]
     async fn a_new_name_goes_with_a_new_file_name_and_takes_no_other() {
         let place = place().await;
         let a = place.write(OWN, "a.md", &says("a", "x"));
