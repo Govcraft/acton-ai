@@ -2,7 +2,7 @@
 //!
 //! Reads file contents and returns them with line numbers.
 
-use crate::tools::security::PathValidator;
+use crate::tools::security::{PathValidator, Spot};
 use crate::tools::{ToolConfig, ToolError, ToolExecutionFuture, ToolExecutorTrait};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -123,20 +123,15 @@ impl ReadFileTool {
     }
 
     /// Reads and formats file content with line numbers.
-    async fn read_with_line_numbers(
-        path: &Path,
+    fn with_line_numbers(
+        content: &str,
         offset: Option<usize>,
         limit: Option<usize>,
-    ) -> Result<ReadFileResult, ToolError> {
+    ) -> ReadFileResult {
         // Default values
         let start_line = offset.unwrap_or(1).max(1);
         let max_lines = limit.unwrap_or(2000);
         const MAX_LINE_LENGTH: usize = 2000;
-
-        // Read file content
-        let content = tokio::fs::read_to_string(path).await.map_err(|e| {
-            ToolError::execution_failed("read_file", format!("failed to read file: {e}"))
-        })?;
 
         let all_lines: Vec<&str> = content.lines().collect();
         let total_lines = all_lines.len();
@@ -157,7 +152,7 @@ impl ReadFileTool {
         {
             let line_num = idx + 1;
             let truncated_line = if line.len() > MAX_LINE_LENGTH {
-                format!("{}...", &line[..MAX_LINE_LENGTH])
+                format!("{}...", &line[..line.floor_char_boundary(MAX_LINE_LENGTH)])
             } else {
                 line.to_string()
             };
@@ -176,14 +171,18 @@ impl ReadFileTool {
             start_line
         };
 
-        Ok(ReadFileResult {
+        ReadFileResult {
             content: formatted,
             total_lines,
             start_line,
             end_line: actual_end,
             truncated,
-        })
+        }
     }
+}
+
+fn not_read(why: &dyn std::fmt::Display) -> ToolError {
+    ToolError::execution_failed("read_file", format!("failed to read file: {why}"))
 }
 
 impl ToolExecutorTrait for ReadFileTool {
@@ -209,20 +208,23 @@ impl ToolExecutorTrait for ReadFileTool {
                 .validate_file(path)
                 .map_err(|e| ToolError::validation_failed("read_file", e.to_string()))?;
 
-            // Check if file is likely binary
-            if let Ok(content) = tokio::fs::read(&canonical_path).await {
-                let sample_size = content.len().min(8192);
-                let null_count = content[..sample_size].iter().filter(|&&b| b == 0).count();
-                if null_count > sample_size / 10 {
-                    return Err(ToolError::execution_failed(
-                        "read_file",
-                        "file appears to be binary; use a different tool for binary files",
-                    ));
-                }
-            }
+            let content = super::at_spot(&validator, &canonical_path, Spot::read)
+                .await
+                .map_err(|e| not_read(&e))?;
 
-            let result =
-                Self::read_with_line_numbers(&canonical_path, args.offset, args.limit).await?;
+            // Check if file is likely binary
+            let sample = &content[..content.len().min(8192)];
+            let null_count = sample.iter().filter(|&&b| b == 0).count();
+            if null_count > sample.len() / 10 {
+                return Err(ToolError::execution_failed(
+                    "read_file",
+                    "file appears to be binary; use a different tool for binary files",
+                ));
+            }
+            let content = String::from_utf8(content)
+                .map_err(|_| not_read(&"stream did not contain valid UTF-8"))?;
+
+            let result = Self::with_line_numbers(&content, args.offset, args.limit);
 
             Ok(json!({
                 "content": result.content,
@@ -263,6 +265,14 @@ mod tests {
         std::env::temp_dir()
             .join("acton-ai-definitely-missing")
             .join("target")
+    }
+
+    #[test]
+    fn a_long_line_is_cut_between_two_letters() {
+        // The 2,000th byte is in the middle of a letter.
+        let line = format!("a{}", "é".repeat(1500));
+        let read = ReadFileTool::with_line_numbers(&line, None, None);
+        assert!(read.content.ends_with("é...\n"));
     }
 
     #[cfg(unix)]

@@ -96,6 +96,22 @@
 //! change is asked about. Set it before the yes to a plan whose steps the
 //! person wants to see one by one.
 //!
+//! # An agent with a folder of its own
+//!
+//! Nobody has to be asked before an agent changes a file in a copy that is
+//! made for it and that the person looks at before anything comes back, such
+//! as a [worktree](crate::worktrees). Name the folder with
+//! [`edits_freely_in`](Approvals::edits_freely_in):
+//!
+//! | Call | In that folder | Anywhere else |
+//! |---|---|---|
+//! | `write_file`, `edit_file` | runs, on every system | as the mode has it |
+//! | Any other tool, a shell command too | as the mode has it | as the mode has it |
+//!
+//! It is a yes like one to a tool named in writing: `deny` and a [`Guard`]
+//! come first. It doesn't cover a file with a second name (a hard link),
+//! which can be a file outside, nor a path that the file tools refuse.
+//!
 //! # Who decided
 //!
 //! After each decision, and before the call runs, the desk broadcasts a
@@ -104,6 +120,7 @@
 //! turn is over.
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -111,14 +128,18 @@ use acton_reactive::prelude::*;
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
-use crate::approval::{is_known_to_change, needs_approval, refusal, too_long_to_ask, Limits};
+use crate::approval::{
+    is_file_tool, is_known_to_change, needs_approval, refusal, too_long_to_ask, Limits,
+};
 use crate::config::keeper::{mode_in, ConfigHeld, HeldFor};
 use crate::config::{ActonAIConfig, ApprovalMode, KeepSetting};
 use crate::memory::persistence::BUSY_WAIT;
 use crate::memory::{LookUpCall, MEMORY_FORGET_TOOL, MEMORY_UPDATE_TOOL};
 use crate::policy::{name_matches, ApprovalDecision, ToolInvocation};
 use crate::secrets::{SecretSource, Secrets};
+use crate::tools::builtins::file_to_write;
 use crate::tools::present_plan::{self, PRESENT_PLAN_TOOL};
+use crate::tools::security::PathValidator;
 use crate::tools::sources::WEB_FETCH_TOOL;
 use crate::types::{ConversationId, TurnId};
 
@@ -196,6 +217,9 @@ pub enum DecidedBy {
     Mode,
     /// The operator named the tool in writing for this run.
     Listed,
+    /// The call changes a file in the [agent's own
+    /// folder](Approvals::edits_freely_in), so nobody was asked.
+    OwnFolder,
     /// The person said yes to this call.
     Person,
     /// The person said "always" to this tool earlier.
@@ -387,6 +411,8 @@ pub struct Approvals {
     as_configured: bool,
     /// Whether a mode that asks nothing asks all the same.
     never_unasked: bool,
+    /// The folder that is the agent's own.
+    own_folder: Option<Arc<Path>>,
     /// The desk's address, written once when it opens.
     desk: Arc<OnceLock<ActorHandle>>,
     /// The chat's memory, which says what a fact reads. Written once when a
@@ -477,11 +503,23 @@ impl Approvals {
         self
     }
 
+    /// Lets the file tools change files in `folder` without a question. See
+    /// [An agent with a folder of its own](self#an-agent-with-a-folder-of-its-own).
+    ///
+    /// Name only a folder that is there for the agent alone. Give its tools
+    /// the same folder as their workspace.
+    #[must_use]
+    pub fn edits_freely_in(mut self, folder: impl Into<PathBuf>) -> Self {
+        self.own_folder = Some(folder.into().into());
+        self
+    }
+
     fn under(rules: ApprovalRules) -> Self {
         Self {
             rules,
             as_configured: true,
             never_unasked: false,
+            own_folder: None,
             desk: Arc::new(OnceLock::new()),
             memory: Arc::new(OnceLock::new()),
             published: Arc::new(OnceLock::new()),
@@ -640,8 +678,14 @@ impl Approvals {
         desk.model.publish = Some(publish);
 
         desk.mutate_on::<Decide>(|actor, ctx| {
-            let Decide { invocation, leash } = ctx.message().clone();
-            let effects = actor.model.admit(invocation, leash, ctx.reply_envelope());
+            let Decide {
+                invocation,
+                in_own_folder,
+                leash,
+            } = ctx.message().clone();
+            let reply = ctx.reply_envelope();
+            let model = &mut actor.model;
+            let effects = model.admit(invocation, in_own_folder, leash, reply);
             Reply::pending(carry_out(actor, effects))
         });
         desk.mutate_on::<Answered>(|actor, ctx| {
@@ -919,11 +963,31 @@ impl Approvals {
             Ok(shown) => shown,
             Err(refused) => return refused,
         };
-        let decision = desk
-            .ask_with_timeout(Decide { invocation, leash }, PATIENCE)
-            .await;
+        let in_own_folder = self.is_in_own_folder(&invocation).await;
+        let decide = Decide {
+            invocation,
+            in_own_folder,
+            leash,
+        };
+        let decision = desk.ask_with_timeout(decide, PATIENCE).await;
         drop(held);
         decision.unwrap_or_else(|error| unavailable(&tool, &error))
+    }
+
+    /// Whether the call changes one file in the agent's own folder and
+    /// nothing else.
+    async fn is_in_own_folder(&self, invocation: &ToolInvocation) -> bool {
+        let Some(folder) = self.own_folder.clone() else {
+            return false;
+        };
+        let tool = invocation.tool_name.clone();
+        let path = invocation.arguments.get("path");
+        let path = path.and_then(serde_json::Value::as_str);
+        let (true, Some(path)) = (is_file_tool(&tool), path.map(str::to_string)) else {
+            return false;
+        };
+        let look = move || changes_only_in(&folder, &tool, &path);
+        tokio::task::spawn_blocking(look).await.unwrap_or(false)
     }
 }
 
@@ -957,10 +1021,22 @@ fn unavailable(tool: &str, cause: &dyn std::fmt::Display) -> ApprovalDecision {
     ApprovalDecision::deny(refusal::unavailable(tool))
 }
 
+/// Whether a call of `tool` for `path` changes a file in `folder` and that
+/// file alone. The tool looks once more when it runs.
+fn changes_only_in(folder: &Path, tool: &str, path: &str) -> bool {
+    let validator = PathValidator::scoped(folder.to_path_buf());
+    let Ok(file) = file_to_write(tool, Some(folder), &validator, path) else {
+        return false;
+    };
+    let spot = validator.spot(&file);
+    spot.is_some_and(|spot| spot.has_one_name().unwrap_or(false))
+}
+
 /// Asks the desk to rule on one call.
 #[acton_message]
 struct Decide {
     invocation: ToolInvocation,
+    in_own_folder: bool,
     leash: watch::Receiver<()>,
 }
 
@@ -1476,7 +1552,7 @@ impl Desk {
         tool == PRESENT_PLAN_TOOL || self.is_asked_each_time(tool, conversation)
     }
 
-    fn rule_on(&self, invocation: &ToolInvocation) -> Ruling {
+    fn rule_on(&self, invocation: &ToolInvocation, in_own_folder: bool) -> Ruling {
         let tool = invocation.tool_name.as_str();
         let conversation = invocation.conversation.as_ref();
         let plans = self.held_to(conversation) == Guard::PlanFirst;
@@ -1523,6 +1599,9 @@ impl Desk {
         }
         if let Some(by) = self.preapproved(tool, conversation) {
             return Ruling::Approve(by);
+        }
+        if in_own_folder {
+            return Ruling::Approve(DecidedBy::OwnFolder);
         }
         match (self.mode(), person) {
             (ApprovalMode::Auto, _) => Ruling::Approve(DecidedBy::Mode),
@@ -1598,11 +1677,12 @@ impl Desk {
     fn admit(
         &mut self,
         invocation: ToolInvocation,
+        in_own_folder: bool,
         leash: watch::Receiver<()>,
         reply: OutboundEnvelope,
     ) -> Vec<Effect> {
         let mut effects = Vec::new();
-        match self.rule_on(&invocation) {
+        match self.rule_on(&invocation, in_own_folder) {
             Ruling::Approve(by) => {
                 let mut effect = decided(invocation, by, None, reply);
                 // With an allow list in force it is the list that lets the
@@ -1742,7 +1822,7 @@ impl Desk {
                 continue;
             }
             // The person asked for a plan while it waited.
-            if self.rule_on(&open.invocation) == Ruling::PlanFirst {
+            if self.rule_on(&open.invocation, false) == Ruling::PlanFirst {
                 effects.push(plan_comes_first(open.invocation, open.reply));
                 continue;
             }
@@ -1914,6 +1994,52 @@ mod tests {
             )
             .await;
         approvals
+    }
+
+    #[tokio::test]
+    async fn an_agent_changes_files_in_its_own_folder_and_is_asked_about_the_rest() {
+        let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
+        let dir = tempfile::tempdir().expect("a folder");
+        let top = dir.path().canonicalize().expect("it is there");
+        let (own, outside) = (top.join("own"), top.join("outside.txt"));
+        std::fs::create_dir_all(own.join("src")).expect("made");
+        std::fs::write(own.join("src/lib.rs"), "old").expect("written");
+        std::fs::write(&outside, "somebody's").expect("written");
+        std::fs::hard_link(&outside, own.join("second-name.txt")).expect("linked");
+        let approvals = Approvals::new(ApprovalRules::new(ApprovalMode::Ask));
+        let approvals = approvals.edits_freely_in(&own);
+        let named = approvals.named_under(&crate::config::ActonAIConfig::default());
+        let secrets = SecretSource::default();
+        approvals.open(&mut runtime, named, None, secrets).await;
+
+        // Nobody is there to ask, so whatever would be asked about is refused.
+        let runs = async |tool: &str, arguments: serde_json::Value| {
+            approvals.decide(call(tool, arguments)).await == ApprovalDecision::Approve
+        };
+        let path = |path: &str| serde_json::json!({ "path": path });
+        assert!(runs("edit_file", path("src/lib.rs")).await);
+        assert!(runs("write_file", path("new/deep.rs")).await);
+        let whole = own.join("src/lib.rs");
+        assert!(runs("write_file", path(&whole.to_string_lossy())).await);
+
+        for path in [
+            path(&outside.to_string_lossy()),
+            path("../outside.txt"),
+            path("second-name.txt"),
+            path(".git"),
+            path(".git/hooks/pre-commit"),
+            path(".env"),
+            path("src"),
+            serde_json::json!({}),
+        ] {
+            assert!(!runs("write_file", path.clone()).await, "{path}");
+        }
+        assert!(!runs("bash", serde_json::json!({"command": "ls"})).await);
+        assert!(!runs("web_fetch", serde_json::json!({"url": "x"})).await);
+        assert!(!runs("mine", path("src/lib.rs")).await);
+
+        assert!(approvals.set_mode(ApprovalMode::Deny).await);
+        assert!(!runs("edit_file", path("src/lib.rs")).await);
     }
 
     /// Approvals of a run with nobody to ask, where nobody named a mode.
@@ -2531,6 +2657,7 @@ mod tests {
             held.push(sender);
             effects.extend(desk.admit(
                 call(tool, json!({})),
+                false,
                 leash,
                 somebody.create_envelope(None),
             ));

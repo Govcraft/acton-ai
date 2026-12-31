@@ -888,7 +888,8 @@ async fn a_run_in_the_settings_folder_reaches_no_sign_in_and_no_answer() {
         }
         assert_eq!(kept.iter().map(words).collect::<Vec<_>>(), before, "{at}");
         // A folder of the person's beside them is there to work in.
-        assert_eq!(folder.join("mine/new.txt").exists(), folder == own, "{at}");
+        let is_made = folder.join("mine/new.txt").exists();
+        assert_eq!(is_made, folder == own, "{at}: {told}");
         assert_eq!(told.contains("# mine"), folder == own, "{at}: {told}");
     }
 }

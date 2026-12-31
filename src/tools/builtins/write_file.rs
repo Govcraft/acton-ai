@@ -2,7 +2,7 @@
 //!
 //! Writes content to a file, creating parent directories if needed.
 
-use crate::tools::security::PathValidator;
+use crate::tools::security::{PathValidator, Spot};
 use crate::tools::{MayChange, ToolConfig, ToolError, ToolExecutionFuture, ToolExecutorTrait};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -184,38 +184,25 @@ impl ToolExecutorTrait for WriteFileTool {
             let validated_path =
                 super::file_to_write("write_file", root.as_deref(), &validator, &args.path)?;
 
+            let refused = |path: &std::path::Path, what: &str, error: &std::io::Error| {
+                let why = super::write_refused(&kept_out, path, what, error);
+                ToolError::execution_failed("write_file", why)
+            };
+
             // Create parent directories if they don't exist
-            if let Some(parent) = validated_path.parent() {
-                if !parent.exists() {
-                    tokio::fs::create_dir_all(parent).await.map_err(|e| {
-                        ToolError::execution_failed(
-                            "write_file",
-                            super::write_refused(
-                                &kept_out,
-                                parent,
-                                "failed to create parent directories",
-                                &e,
-                            ),
-                        )
-                    })?;
-                }
-            }
+            let folder = validated_path.parent().unwrap_or(&validated_path);
+            super::at_spot(&validator, &validated_path, Spot::make_folders)
+                .await
+                .map_err(|e| refused(folder, "failed to create parent directories", &e))?;
 
             // Write the file
             let bytes_written = args.content.len();
-            tokio::fs::write(&validated_path, &args.content)
-                .await
-                .map_err(|e| {
-                    ToolError::execution_failed(
-                        "write_file",
-                        super::write_refused(
-                            &kept_out,
-                            &validated_path,
-                            "failed to write file",
-                            &e,
-                        ),
-                    )
-                })?;
+            let content = args.content;
+            super::at_spot(&validator, &validated_path, move |spot| {
+                spot.write(content.as_bytes())
+            })
+            .await
+            .map_err(|e| refused(&validated_path, "failed to write file", &e))?;
 
             Ok(json!({
                 "success": true,
@@ -433,6 +420,43 @@ mod tests {
     fn write_file_config_is_sandboxed() {
         let config = WriteFileTool::config();
         assert!(config.sandboxed, "write_file tool should require sandbox");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_folder_that_a_command_swaps_for_a_link_leads_nowhere() {
+        let dir = TempDir::new().unwrap();
+        let top = dir.path().canonicalize().unwrap();
+        let (root, outside) = (top.join("root"), top.join("outside"));
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("link")).unwrap();
+
+        // What a command in the background can do all the time.
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (is_done, at) = (done.clone(), root.clone());
+        let swapping = std::thread::spawn(move || {
+            while !is_done.load(std::sync::atomic::Ordering::Relaxed) {
+                for (from, to) in [
+                    ("src", "was"),
+                    ("link", "src"),
+                    ("src", "link"),
+                    ("was", "src"),
+                ] {
+                    let _ = std::fs::rename(at.join(from), at.join(to));
+                }
+            }
+        });
+        let tool = WriteFileTool::new().with_root(root.clone());
+        let mut written = 0;
+        for number in 0..2000 {
+            let args = json!({"path": format!("src/{number}.txt"), "content": "x"});
+            written += usize::from(tool.execute(args).await.is_ok());
+        }
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+        swapping.join().unwrap();
+        assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
+        assert!(written > 0, "some are written where they belong");
     }
 
     #[cfg(unix)]

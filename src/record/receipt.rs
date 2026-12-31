@@ -140,14 +140,14 @@ impl DecidedCall {
     #[must_use]
     pub const fn verdict(&self) -> Verdict {
         use DecidedBy::{
-            Declined, Listed, Mode, Person, PersonAlways, PlanFirst, Program, ReadOnly, TooLong,
-            Unanswered,
+            Declined, Listed, Mode, OwnFolder, Person, PersonAlways, PlanFirst, Program, ReadOnly,
+            TooLong, Unanswered,
         };
         match (self.decided_by, self.ran) {
             (Some(Person), true) => Verdict::AllowedByPerson,
             (Some(PersonAlways), true) => Verdict::AllowedAlways,
             (Some(Listed), true) => Verdict::AllowedByAllowlist,
-            (Some(ReadOnly | Mode | Program), true) => Verdict::AllowedUnasked,
+            (Some(ReadOnly | Mode | OwnFolder | Program), true) => Verdict::AllowedUnasked,
             (Some(Declined), false) => Verdict::RefusedByPerson,
             (Some(Unanswered), false) => Verdict::RefusedUnanswered,
             (Some(Mode), false) => Verdict::RefusedByMode,

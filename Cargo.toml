@@ -123,6 +123,9 @@ toml_edit = "0.22"
 libsql = { version = "0.10", default-features = false, features = ["core"] }
 dirs = "6"
 dunce = "1"
+# Open a file one folder at a time without following a link, on every system.
+cap-std = "4"
+cap-fs-ext = "4"
 chrono = "0.4.43"
 
 # Built-in tools
