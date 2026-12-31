@@ -1229,15 +1229,17 @@ impl ActonAI {
         self.limits().pricing.get(name).is_some()
     }
 
+    /// The actor that counts what this runtime uses. `None` when it was
+    /// built without usage tracking.
+    pub(crate) fn accountant(&self) -> Option<&ActorHandle> {
+        self.inner.accountant.as_ref()
+    }
+
     /// The books to pre-flight against, or `None` when nothing is
     /// capped and no cap can be set while the runtime runs.
     ///
     /// Returning `None` is what lets the prompt loop skip the ask round-trip
     /// altogether rather than paying for it and discarding the answer.
-    pub(crate) fn accountant(&self) -> Option<&ActorHandle> {
-        self.inner.accountant.as_ref()
-    }
-
     pub(crate) fn books(&self) -> Option<Books> {
         let accountant =
             (self.inner.accountant.clone()).filter(|_| self.inner.asks_before_requests)?;

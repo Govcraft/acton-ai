@@ -419,7 +419,10 @@ impl ProjectWork {
     fn waits_for(&self, number: u32) -> Option<QueuedFor> {
         let entry = self.tasks.get(&number)?;
         let budget = self.project.as_ref()?.project.budget;
-        if Spending::new(&self.all_used(), budget).is_used_up() {
+        // One that has begun can be opened to be read, which costs nothing.
+        // Whatever it asks a model for is refused.
+        let has_begun = entry.task.conversation.is_some();
+        if !has_begun && Spending::new(&self.all_used(), budget).is_used_up() {
             return Some(QueuedFor::Budget);
         }
         let at_work = || {
@@ -1255,7 +1258,10 @@ fn take_in(model: &mut ProjectWork, found: &Found) {
 mod tests {
     use super::super::files::tests::a_task;
     use super::*;
+    use crate::agreements::FileShown;
     use crate::messages::Usage;
+    use crate::projects::ProjectFile;
+    use crate::types::ConversationId;
 
     fn spent(input_tokens: u64) -> SpendCarried {
         let usage = Usage {
@@ -1296,5 +1302,37 @@ mod tests {
         // Another program goes on with it.
         work.spend.elsewhere.insert(1, (2, spent(200)));
         assert_eq!(work.spent_before(), spent(140));
+    }
+    #[test]
+    fn only_a_task_that_has_not_begun_waits_for_the_budget() {
+        let mut project = ProjectFile::new("Shop");
+        project.budget.tokens = Some(1_000);
+        let used = Used {
+            tokens: 1_200,
+            ..Used::default()
+        };
+        let mut work = ProjectWork {
+            project: Some(Arc::new(FoundProject {
+                key: "shop".to_string(),
+                project,
+                shown: FileShown {
+                    path: "shop.md".into(),
+                    leads_to: None,
+                    content_hash: String::new(),
+                },
+                text: "".into(),
+            })),
+            ..ProjectWork::default()
+        };
+        work.spend.used = Some(watch::channel(used).1);
+        let mut task = a_task("One");
+        task.number = 1;
+        work.tasks.insert(1, Entry::new(task));
+        assert_eq!(work.waits_for(1), Some(QueuedFor::Budget));
+
+        // The person can always read its chat. A request is refused anyway.
+        let entry = work.tasks.get_mut(&1).expect("it is there");
+        entry.task.conversation = Some(ConversationId::new());
+        assert_eq!(work.waits_for(1), None);
     }
 }

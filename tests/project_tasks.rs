@@ -973,6 +973,30 @@ async fn what_tasks_used_counts_after_a_restart_and_in_other_programs() {
 }
 
 #[tokio::test]
+async fn a_task_can_be_read_after_a_restart_when_the_budget_is_used_up() {
+    let machine = Machine::new();
+    let app = machine.app(|project| project.budget = tokens(1_000)).await;
+    app.hands_out("spend 1200").await;
+    app.answered(1).await;
+    app.ends().await;
+
+    let app = machine.app(|_| {}).await;
+    app.once(|view| view.spending.is_used_up()).await;
+    let opened = timeout(Duration::from_secs(20), app.open(1)).await;
+    let runs = opened.expect("it waits for no budget").expect("it opens");
+    let rows = runs.session.view().rows;
+    assert!(
+        rows.iter().any(|row| format!("{row:?}").contains("1200")),
+        "{rows:?}"
+    );
+    // More is refused, and that is said at once.
+    app.follow_up(1, "spend 100").await.expect("it is told");
+    let failed = app.failed(1).await;
+    assert!(failed.contains("the project Shop"), "{failed}");
+    app.ends().await;
+}
+
+#[tokio::test]
 async fn tasks_near_the_budget_take_turns_and_go_over_it_by_one_request_at_most() {
     let machine = Machine::new();
     let app = machine

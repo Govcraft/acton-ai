@@ -1322,7 +1322,6 @@ impl fmt::Display for ActonAIError {
     }
 }
 
-/// Says why a request does not fit beside those on their way.
 /// What a cap is on, as a person calls it.
 fn whose(cap: &CapOn) -> String {
     match cap {
@@ -1338,6 +1337,7 @@ const fn is_in_dollars(cap: &CapOn) -> bool {
     matches!(cap, CapOn::Dollars(_) | CapOn::AllowanceDollars(_))
 }
 
+/// Says why a request does not fit beside those on their way.
 fn write_room_taken(f: &mut fmt::Formatter<'_>, taken: &RoomTaken) -> fmt::Result {
     let whose = whose(&taken.cap);
     write!(
