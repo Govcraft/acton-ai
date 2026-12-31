@@ -264,8 +264,8 @@ impl ActonAIBuilder {
     /// 2. has the file tools refuse what the person agreed to, and the
     ///    application's own files;
     /// 3. has the file tools leave the person's configuration files, their
-    ///    skills in `~/.agents/skills` and their agents in
-    ///    `~/.agents/agents` as they are;
+    ///    skills in `~/.agents/skills`, their agents in `~/.agents/agents`
+    ///    and their projects in `~/.agents/projects` as they are;
     /// 4. works out whether every shell command has to be put to the
     ///    person, and holds the approval desk to it;
     /// 5. tells the model the date, unless the configuration says not to.
@@ -335,8 +335,10 @@ impl ActonAIBuilder {
         }
         // Their own agents run without a question, with the provider and
         // the tools that their file names.
-        if let Some(agents) = crate::agents::own_folder() {
-            builder = builder.keep_tools_from_changing(agents);
+        // A project's file says which providers may see the project.
+        let theirs = [crate::agents::own_folder(), crate::projects::own_folder()];
+        for folder in theirs.into_iter().flatten() {
+            builder = builder.keep_tools_from_changing(folder);
         }
         builder.start = AtLaunch {
             asked,

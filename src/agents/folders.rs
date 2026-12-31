@@ -4,7 +4,7 @@
 //! beside its mailbox.
 
 use std::fmt;
-use std::io::{self, Write as _};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -15,11 +15,8 @@ use crate::instructions::{
     find_workspace_root, folders_up_to, read_inside, read_wherever, LeftOutReason, ReadFile,
     Standing, MAX_INSTRUCTION_FILE_BYTES,
 };
+use crate::markdown_files::{self, stem, write, For, ENDING};
 
-/// What an agent's file is called after its name.
-const ENDING: &str = "md";
-/// The most files of one folder that are looked at.
-const MOST_IN_A_FOLDER: usize = 256;
 /// Where agents are, in a home folder and in a project.
 const PLACE: [&str; 2] = [".agents", "agents"];
 
@@ -159,7 +156,7 @@ impl AgentFolders {
         let Some(over) = over else {
             let folder = self.folder_of(source)?;
             let path = folder.join(&agent.name).with_extension(ENDING);
-            write(&path, text, source, None).map_err(|error| at(&path, error))?;
+            write(&path, text, readers(source), None).map_err(|error| at(&path, error))?;
             return Ok(FileShown::new(path, text));
         };
         self.is_as_shown(source, over)?;
@@ -171,7 +168,7 @@ impl AgentFolders {
             && over.leads_to.is_none();
         if renamed {
             let path = over.path.with_file_name(format!("{}.{ENDING}", agent.name));
-            write(&path, text, source, None).map_err(|error| at(&path, error))?;
+            write(&path, text, readers(source), None).map_err(|error| at(&path, error))?;
             if let Err(error) = std::fs::remove_file(&over.path) {
                 // One agent, one file: the old one stays, so the new one goes.
                 let _ = std::fs::remove_file(&path);
@@ -181,7 +178,7 @@ impl AgentFolders {
         }
         // A link stays one, and the file it leads to is changed.
         let file = over.leads_to.as_ref().unwrap_or(&over.path);
-        write(file, text, source, Some(file)).map_err(|error| at(file, error))?;
+        write(file, text, readers(source), Some(file)).map_err(|error| at(file, error))?;
         let shown = FileShown::new(&over.path, text);
         Ok(match &over.leads_to {
             Some(target) => shown.leading_to(target),
@@ -323,25 +320,14 @@ impl Found {
         }
     }
 
-    /// The Markdown files in `folder`, by name.
     fn files_in(&mut self, folder: &Path, source: AgentSource) -> Vec<PathBuf> {
-        let Ok(entries) = std::fs::read_dir(folder) else {
-            return Vec::new();
-        };
-        let paths = entries.filter_map(|entry| Some(entry.ok()?.path()));
-        let mut paths: Vec<_> = paths
-            .filter(|path| path.extension().is_some_and(|ending| ending == ENDING))
-            .filter(|path| !stem(path).starts_with('.'))
-            .take(MOST_IN_A_FOLDER + 1)
-            .collect();
-        paths.sort();
-        if paths.len() > MOST_IN_A_FOLDER {
-            paths.truncate(MOST_IN_A_FOLDER);
+        let (paths, are_all) = markdown_files::in_folder(folder);
+        if !are_all {
             self.problems.push(AgentProblem {
                 source,
                 path: folder.to_path_buf(),
                 why: WhyNoAgent::TooMany {
-                    looked_at: MOST_IN_A_FOLDER,
+                    looked_at: paths.len(),
                 },
                 read: None,
             });
@@ -350,58 +336,12 @@ impl Found {
     }
 }
 
-impl ReadFile {
-    fn shown(&self, path: &Path) -> FileShown {
-        let shown = FileShown::new(path, &self.text);
-        match &self.leads_to {
-            Some(target) => shown.leading_to(target),
-            None => shown,
-        }
+/// What belongs to the project is for whoever may read the project.
+const fn readers(source: AgentSource) -> For {
+    match source {
+        AgentSource::Own => For::Owner,
+        AgentSource::Project => For::Everybody,
     }
-}
-
-/// A file's name without its ending.
-fn stem(path: &Path) -> String {
-    let stem = path.file_stem().unwrap_or_default();
-    stem.to_string_lossy().into_owned()
-}
-
-/// Puts `text` at `path` in one step, so that nobody finds half a file. With
-/// no file to put it `over`, there must be none.
-fn write(path: &Path, text: &str, source: AgentSource, over: Option<&Path>) -> io::Result<()> {
-    let folder = path.parent().unwrap_or(Path::new("."));
-    let mut draft = tempfile::Builder::new();
-    #[cfg(unix)]
-    let new = {
-        use std::os::unix::fs::PermissionsExt as _;
-        // What belongs to the project is for whoever may read the project.
-        // The account's own mask is applied to it.
-        std::fs::Permissions::from_mode(match source {
-            AgentSource::Own => 0o600,
-            AgentSource::Project => 0o666,
-        })
-    };
-    #[cfg(unix)]
-    draft.permissions(new);
-    #[cfg(not(unix))]
-    let _ = source;
-    let mut draft = draft.tempfile_in(folder)?;
-    draft.write_all(text.as_bytes())?;
-    draft.as_file().sync_all()?;
-    match over {
-        Some(over) => {
-            let as_before = std::fs::metadata(over)?.permissions();
-            // Replacing it would get around that.
-            if as_before.readonly() {
-                return Err(io::ErrorKind::PermissionDenied.into());
-            }
-            draft.as_file().set_permissions(as_before)?;
-            draft.persist(path)
-        }
-        None => draft.persist_noclobber(path),
-    }
-    .map(drop)
-    .map_err(|error| error.error)
 }
 
 /// Where the text of an agent is saved.
