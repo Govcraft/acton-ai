@@ -323,7 +323,9 @@ impl ActonAIBuilder {
         let agreed = crate::agreements::shared_file()
             .and_then(|file| Some(file.parent()?.to_path_buf()))
             .into_iter()
-            .chain(crate::config::records::ConfigRecords::own().agreed);
+            .chain(crate::config::records::ConfigRecords::own().agreed)
+            // And so is which tasks there are, and how far they are.
+            .chain(crate::projects::work::default_place());
         for path in agreed {
             builder = builder.shield_from_tools(path);
         }

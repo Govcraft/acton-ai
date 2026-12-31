@@ -648,3 +648,44 @@ async fn words_go_with_a_no_and_with_nothing_else() {
     }
     app.ai.shutdown().await.expect("a clean shutdown");
 }
+
+#[tokio::test]
+async fn an_agents_own_folder_is_its_own_for_tools_that_work_there_alone() {
+    let calls = |id| {
+        let content = json!({"path": "src/lib.rs", "content": "new"});
+        Round::tool_call(id, "write_file", content)
+    };
+    let (one, two) = (calls("call_1"), calls("call_2"));
+    let rounds = vec![one, Round::text("done"), two, Round::text("done")];
+    let server = MockServer::start(rounds).await;
+    let config = format!(
+        "default_provider = \"mock\"\n{}\n[sandbox]\nenabled = false\n",
+        server.provider_toml("mock", "mock-model")
+    );
+    let config: ActonAIConfig = toml::from_str(&config).expect("it parses");
+    let (own, persons) = (tempfile::tempdir(), tempfile::tempdir());
+    let (own, persons) = (own.expect("a folder"), persons.expect("a folder"));
+    let launch = async |workspace: &std::path::Path| {
+        let approvals = Approvals::as_configured().edits_freely_in(own.path());
+        let defaults = SafeDefaults::new(workspace).ask_through(&approvals);
+        let ai = ActonAI::builder().app_name("own-folder");
+        let ai = ai.with_safe_defaults(config.clone(), defaults);
+        ai.expect("the defaults apply").launch().await
+    };
+
+    let refused = launch(persons.path()).await.expect_err("another folder");
+    assert!(refused.to_string().contains("own folder"), "{refused}");
+
+    let ai = launch(own.path()).await.expect("launches");
+    let turn = ai.prompt("please").use_builtins();
+    turn.collect().await.expect("the turn ends");
+    assert!(own.path().join("src/lib.rs").exists());
+
+    // The same call by an agent that works in the person's folder. Nobody
+    // is there to ask, so it is refused.
+    let turn = ai.prompt("please").use_builtins_in(persons.path());
+    turn.collect().await.expect("the turn ends");
+    assert!(!persons.path().join("src").exists());
+    assert_eq!(server.remaining_rounds(), 0);
+    ai.shutdown().await.expect("a clean shutdown");
+}

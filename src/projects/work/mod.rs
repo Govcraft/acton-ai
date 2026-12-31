@@ -1,0 +1,326 @@
+//! Tasks of a project that a person hands to agents.
+//!
+//! A task is one saved chat, run by one [agent](crate::agents). It can be
+//! read, steered and answered like any other chat, and several work at the
+//! same time. One that changes files gets a [worktree](crate::worktrees) of
+//! its own, so that no task is in another's way or in the person's. When an
+//! agent is done, the person looks at the change and merges it, keeps it as
+//! a branch, or throws it away.
+//!
+//! [`ProjectWork`] is the actor that has the tasks of one project. It says
+//! how everything stands in one [`ProjectView`].
+//!
+//! | The person wants to | Send |
+//! | --- | --- |
+//! | give work to an agent | [`HandOut`] |
+//! | read a task's chat, and write in it | [`OpenTask`], then use its [`Session`] |
+//! | say more to an agent, whether its task is open or not | [`FollowUp`] |
+//! | begin one that waits from an earlier run | [`StartTask`] |
+//! | stop one | [`StopTask`] |
+//! | see what it changed | [`LookAtTask`], [`ReadTaskDiff`] |
+//! | merge it, keep it, throw it away or close it | [`SettleTask`] |
+//! | call it something else | [`RenameTask`] |
+//! | know what other programs did meanwhile | [`LookAtTasks`] |
+//! | leave the project | [`LeaveProject`] |
+//!
+//! Everything here is the person's to say. No tool of a model sends any of
+//! these messages, and a task's agent has none that merges or starts
+//! another task.
+//!
+//! # What an agent may do
+//!
+//! In a worktree, `write_file` and `edit_file` change files without a
+//! question. Everything else asks as in a chat, a shell command too, and the
+//! question waits in the task's chat until the person answers it. Without a
+//! worktree, as in a folder without git, an agent works in the person's own
+//! files: then it asks for each edit, and only one task that writes is at
+//! work at a time. [`ProjectView::no_worktrees`] says why. A task that was
+//! handed out to look only has no tool that changes a file.
+//!
+//! Each task has a runtime of its own
+//! [beside](crate::facade::ActonAIBuilder::beside) the application's, with
+//! the providers that may see the project and no other. What tasks spend
+//! counts for the application's cap.
+//!
+//! # Several programs
+//!
+//! The tasks are in files that all programs of a person share, and a task is
+//! worked on by whoever has its chat open. For the others it is
+//! [`TaskNow::Elsewhere`]: they can't stop, merge or write in it. A chat can
+//! be deleted by a program that knows nothing of tasks. Its task then
+//! [says so](TaskView::chat_is_gone), and its change can still be merged.
+//!
+//! [`Session`]: crate::session::sessions::Session
+
+mod actor;
+mod files;
+mod messages;
+mod runs;
+mod steps;
+mod task;
+
+use std::fmt;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+pub use actor::ProjectWork;
+pub use files::UnreadableTask;
+pub use messages::{
+    FollowUp, FollowedUp, HandOut, HandedOut, LeaveProject, LookAtTask, LookAtTasks, OpenTask,
+    ProjectLeft, ReadTaskDiff, RenameTask, SettleTask, StartTask, StopTask, TaskChangeLooked,
+    TaskDiffRead, TaskOpened, TaskSaid, TasksLooked, WatchTasks, WatchingTasks,
+};
+pub use runs::{TaskRuns, WorkConfig};
+pub use task::{Task, TaskStage};
+
+use super::folder::FoundProject;
+use crate::session::note::NewPlace;
+use crate::types::ChangeId;
+use crate::worktrees::{MergeAs, NotKept, NotMade, NotMerged, WorktreeError};
+
+/// A project and everything that is handed out in it, at one moment.
+#[derive(Clone, Debug, Default)]
+#[non_exhaustive]
+pub struct ProjectView {
+    /// The project, as its file was last read. `None` before the actor runs.
+    pub project: Option<Arc<FoundProject>>,
+    /// The tasks, by number.
+    pub tasks: Arc<[TaskView]>,
+    /// Files of tasks that can't be read, as when a newer version wrote
+    /// them. They stay as they are.
+    pub unreadable: Arc<[UnreadableTask]>,
+    /// Why agents work in the project's own folder and not in worktrees,
+    /// once that is known. `None` too when the project says that they do.
+    pub no_worktrees: Option<NotMade>,
+}
+
+impl ProjectView {
+    /// The task with this number.
+    #[must_use]
+    pub fn task(&self, number: u32) -> Option<&TaskView> {
+        self.tasks.iter().find(|view| view.task.number == number)
+    }
+}
+
+/// A task, at one moment.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct TaskView {
+    /// What is kept of it.
+    pub task: Arc<Task>,
+    /// What it does.
+    pub now: TaskNow,
+    /// Its chat and its runtime, while they are open here.
+    pub runs: Option<TaskRuns>,
+    /// Whether its chat was deleted. What it changed can still be looked at
+    /// and merged.
+    pub chat_is_gone: bool,
+}
+
+/// What a task does at this moment.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum TaskNow {
+    /// Nothing, and its chat is not open. [`Task::stage`] says how far it
+    /// is.
+    AtRest,
+    /// It begins as soon as it can.
+    Queued(QueuedFor),
+    /// Its worktree is made and its runtime starts.
+    Starting,
+    /// Its agent works.
+    Working,
+    /// Its agent waits for the person's answers to so many questions. They
+    /// are in the task's chat.
+    Asks(usize),
+    /// Its chat is open, and its agent has nothing to do.
+    Open,
+    /// It is being stopped, merged, or taken away.
+    Stopping,
+    /// Another program has it.
+    Elsewhere,
+}
+
+impl TaskNow {
+    /// Whether it takes one of the places for tasks at work.
+    #[must_use]
+    pub const fn is_at_work(&self) -> bool {
+        matches!(self, Self::Starting | Self::Working | Self::Asks(_))
+    }
+}
+
+/// What a task waits for before it begins.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum QueuedFor {
+    /// As many tasks are at work as may be.
+    Place,
+    /// The model on this machine answers one task at a time, unless the
+    /// project says how many tasks may be at work.
+    Model,
+    /// The task with this number works in the same files.
+    Files(u32),
+}
+
+/// What the person decided about a task.
+///
+/// The change is the one they looked at with [`LookAtTask`]. When the agent
+/// changed something since, nothing happens, and they look again.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Settle {
+    /// The change goes to their folder.
+    Merge {
+        /// What they looked at.
+        change: ChangeId,
+        /// The branch they were told it goes to.
+        onto: String,
+        /// Whether it is committed there.
+        how: MergeAs,
+    },
+    /// The change becomes a branch, for later.
+    KeepAsBranch {
+        /// What they looked at.
+        change: ChangeId,
+        /// The new branch.
+        branch: String,
+        /// The message of its commit.
+        message: String,
+    },
+    /// The change is gone for good.
+    ThrowAway,
+    /// There is nothing to merge. Refused with [`TaskError::HasChange`]
+    /// where there is.
+    Close,
+}
+
+/// Why something was not done with a task.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum TaskError {
+    /// The project has no task with this number.
+    NoSuchTask,
+    /// The project names no folder.
+    NoFolder,
+    /// There is no agent of this name that may be used, or it is not on the
+    /// project's team.
+    NoAgent {
+        /// The name.
+        name: String,
+    },
+    /// The configuration has no provider of this name.
+    NoProvider {
+        /// The name.
+        name: String,
+    },
+    /// The provider is not among those that may see the project.
+    MayNotSee {
+        /// Its name.
+        provider: String,
+    },
+    /// The chat would go to somebody new. Ask the person, and say
+    /// [`agreed`](OpenTask::agreed) when they do.
+    NewPlace(Box<NewPlace>),
+    /// Another program has the task open.
+    OpenElsewhere,
+    /// Its chat is open in this program as a chat of its own.
+    ChatOpenHere,
+    /// Its chat was deleted.
+    ChatGone,
+    /// Its chat could not be opened.
+    ChatNotOpened {
+        /// Why.
+        why: String,
+    },
+    /// There is nothing to begin: its chat began already. Send
+    /// [`FollowUp`].
+    HasBegun,
+    /// It is being stopped just now.
+    Stopping,
+    /// The person is done with it.
+    IsOver,
+    /// It has no worktree, so there is no change to look at.
+    NoWorktree,
+    /// No worktree could be made.
+    NotMade(NotMade),
+    /// The agent could not be started.
+    NotStarted {
+        /// Why.
+        why: String,
+    },
+    /// The worktree could not be used.
+    Worktree(WorktreeError),
+    /// The change was not merged.
+    NotMerged(NotMerged),
+    /// The change did not become a branch.
+    NotABranch(NotKept),
+    /// It can't be closed, because it has a change that nobody decided
+    /// about.
+    HasChange,
+    /// The chat didn't take the message.
+    NotSaid {
+        /// Why.
+        why: String,
+    },
+    /// A newer version wrote the task's file.
+    NotReadable {
+        /// What this one can't read.
+        why: String,
+    },
+    /// The task's file could not be written.
+    NotKept {
+        /// Why.
+        why: String,
+    },
+}
+
+impl fmt::Display for TaskError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NoSuchTask => f.write_str("the project has no such task"),
+            Self::NoFolder => f.write_str("the project names no folder to work in"),
+            Self::NoAgent { name } => {
+                write!(f, "no agent '{name}' may work on this project")
+            }
+            Self::NoProvider { name } => write!(f, "no provider is named '{name}'"),
+            Self::MayNotSee { provider } => write!(
+                f,
+                "the provider '{provider}' is not among those that may see this project"
+            ),
+            Self::NewPlace(_) => {
+                f.write_str("the task's chat would be sent to a provider that has not seen it")
+            }
+            Self::OpenElsewhere => f.write_str("another program has the task open"),
+            Self::ChatOpenHere => f.write_str("the task's chat is open as a chat of its own"),
+            Self::ChatGone => f.write_str("the task's chat was deleted"),
+            Self::ChatNotOpened { why } => write!(f, "the task's chat was not opened: {why}"),
+            Self::HasBegun => f.write_str("the task has begun already"),
+            Self::Stopping => f.write_str("the task is being stopped"),
+            Self::IsOver => f.write_str("the task is over"),
+            Self::NoWorktree => f.write_str("the task has no worktree of its own"),
+            Self::NotMade(why) => why.fmt(f),
+            Self::NotStarted { why } => write!(f, "the agent could not start: {why}"),
+            Self::Worktree(why) => why.fmt(f),
+            Self::NotMerged(why) => why.fmt(f),
+            Self::NotABranch(why) => why.fmt(f),
+            Self::HasChange => {
+                f.write_str("the task has a change that was not merged, kept or thrown away")
+            }
+            Self::NotSaid { why } => write!(f, "the agent was not told: {why}"),
+            Self::NotReadable { why } => write!(
+                f,
+                "the task's file can't be read, and stays as it is: {why}"
+            ),
+            Self::NotKept { why } => write!(f, "the task's file was not written: {why}"),
+        }
+    }
+}
+
+impl std::error::Error for TaskError {}
+
+/// Where tasks are kept unless somebody says otherwise: `tasks` in
+/// acton-ai's data folder. `None` on a system that names no such folder.
+#[must_use]
+pub fn default_place() -> Option<PathBuf> {
+    dirs::data_dir().map(|data| data.join("acton-ai").join("tasks"))
+}

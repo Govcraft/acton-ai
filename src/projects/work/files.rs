@@ -1,0 +1,364 @@
+//! The files that tasks are kept in, and the actor that writes them.
+//!
+//! Each task is a JSON file, `<project>/<number>.json`. Several programs can
+//! have the same project open, so nobody writes back what they read earlier:
+//! a [`Changed`] says what is different, and the file is read again under the
+//! folder's lock just before it is written. A file that has something in it
+//! this version doesn't know, as a newer one writes it, is never written.
+
+use std::fs::File;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use acton_reactive::prelude::*;
+
+use super::task::{Task, TaskStage};
+use super::TaskError;
+use crate::owner_only;
+use crate::tell;
+use crate::types::{ConversationId, WorktreeId};
+use crate::worktrees::write_whole;
+
+const ENDING: &str = "json";
+
+/// A task's file that this version can't read. It stays as it is, and so
+/// does its worktree.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct UnreadableTask {
+    /// The task's number.
+    pub number: u32,
+    /// Its file.
+    pub path: PathBuf,
+    /// What is in the way.
+    pub why: String,
+}
+
+/// Every task of a project, by number.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(super) struct TaskList {
+    pub(super) tasks: Vec<Task>,
+    pub(super) unreadable: Vec<UnreadableTask>,
+}
+
+/// To the [`TaskFiles`]: read them all.
+#[acton_message]
+pub(super) struct ReadTasks;
+
+#[acton_message]
+pub(super) struct TasksRead {
+    pub(super) result: Result<Arc<TaskList>, TaskError>,
+}
+
+impl Request for ReadTasks {
+    type Response = TasksRead;
+}
+
+/// To the [`TaskFiles`]: keep this one. It gets its number.
+#[acton_message]
+pub(super) struct AddTask(pub(super) Task);
+
+/// To the [`TaskFiles`]: this is different about a task.
+#[acton_message]
+pub(super) struct ChangeTask {
+    pub(super) number: u32,
+    pub(super) change: Changed,
+}
+
+/// What is different about a task.
+#[derive(Clone, Debug)]
+pub(super) enum Changed {
+    /// Nothing: only what the file says now is wanted.
+    Nothing,
+    Stage(TaskStage),
+    /// The person decided this, and it is about to be carried out. `None`
+    /// when that came to nothing.
+    EndsAs(Option<TaskStage>),
+    /// What it is only when an agent worked on it until now.
+    StageIfWorking(TaskStage),
+    Worktree(WorktreeId),
+    /// Its chat begins.
+    Begins(ConversationId),
+    Title(String),
+}
+
+/// The task as its file says from now on.
+#[acton_message]
+pub(super) struct TaskKept {
+    pub(super) result: Result<Task, TaskError>,
+}
+
+impl Request for AddTask {
+    type Response = TaskKept;
+}
+
+impl Request for ChangeTask {
+    type Response = TaskKept;
+}
+
+/// Keeps the tasks of one project in their files, one change after the other.
+#[acton_actor]
+pub(super) struct TaskFiles {
+    folder: Option<Arc<Path>>,
+}
+
+impl TaskFiles {
+    pub(super) async fn start(runtime: &mut ActorRuntime, folder: PathBuf) -> ActorHandle {
+        let mut files = runtime.new_actor_with_name::<Self>("task_files".to_string());
+        files.model.folder = Some(folder.into());
+        files
+            .mutate_on::<ReadTasks>(|actor, ctx| {
+                let asker = ctx.reply_envelope();
+                let work = actor.model.beside(read_all);
+                Reply::pending(async move {
+                    let result = work.await.map(Arc::new);
+                    tell::the_asker(&asker, TasksRead { result }).await;
+                })
+            })
+            .mutate_on::<AddTask>(|actor, ctx| {
+                let asker = ctx.reply_envelope();
+                let task = ctx.message().0.clone();
+                let work = actor.model.beside(move |folder| add(folder, task));
+                Reply::pending(async move {
+                    let result = work.await;
+                    tell::the_asker(&asker, TaskKept { result }).await;
+                })
+            })
+            .mutate_on::<ChangeTask>(|actor, ctx| {
+                let asker = ctx.reply_envelope();
+                let ChangeTask { number, change } = ctx.message().clone();
+                let work = actor
+                    .model
+                    .beside(move |folder| make_change(folder, number, change));
+                Reply::pending(async move {
+                    let result = work.await;
+                    tell::the_asker(&asker, TaskKept { result }).await;
+                })
+            });
+        files.start().await
+    }
+
+    /// Does `work`, which blocks, off the threads that the actors run on.
+    fn beside<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&Path) -> Result<T, TaskError> + Send + 'static,
+    ) -> impl std::future::Future<Output = Result<T, TaskError>> + Send + 'static {
+        let folder = self.folder.clone().unwrap_or_else(|| Path::new("").into());
+        async move {
+            let done = runtime::task::spawn_blocking(move || work(&folder)).await;
+            done.unwrap_or_else(|error| Err(not_kept(&io::Error::other(error))))
+        }
+    }
+}
+
+fn not_kept(error: &io::Error) -> TaskError {
+    TaskError::NotKept {
+        why: error.to_string(),
+    }
+}
+
+fn file_of(folder: &Path, number: u32) -> PathBuf {
+    folder.join(format!("{number:04}.{ENDING}"))
+}
+
+fn read(path: &Path) -> Result<Task, TaskError> {
+    let text = match std::fs::read(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Err(TaskError::NoSuchTask),
+        Err(error) => return Err(not_kept(&error)),
+    };
+    let read = serde_json::from_slice(&text);
+    read.map_err(|error| TaskError::NotReadable {
+        why: error.to_string(),
+    })
+}
+
+/// The files with a number for a name, by that.
+fn numbered(folder: &Path) -> io::Result<Vec<(u32, PathBuf)>> {
+    let entries = match std::fs::read_dir(folder) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    let mut numbered = Vec::new();
+    for entry in entries {
+        let path = entry?.path();
+        let is_ours = path.extension().is_some_and(|ending| ending == ENDING);
+        let stem = path.file_stem().and_then(|stem| stem.to_str());
+        if let Some(number) = stem.filter(|_| is_ours).and_then(|stem| stem.parse().ok()) {
+            numbered.push((number, path));
+        }
+    }
+    numbered.sort();
+    Ok(numbered)
+}
+
+fn read_all(folder: &Path) -> Result<TaskList, TaskError> {
+    let mut list = TaskList::default();
+    for (number, path) in numbered(folder).map_err(|error| not_kept(&error))? {
+        match read(&path) {
+            Ok(task) if task.number == number => list.tasks.push(task),
+            Ok(_) => list.unreadable.push(UnreadableTask {
+                number,
+                path,
+                why: "its number is not the one of its file".to_string(),
+            }),
+            // It went a moment ago.
+            Err(TaskError::NoSuchTask) => {}
+            Err(why) => list.unreadable.push(UnreadableTask {
+                number,
+                path,
+                why: why.to_string(),
+            }),
+        }
+    }
+    Ok(list)
+}
+
+/// Holds the folder's lock until it is dropped. Whoever has it writes one
+/// small file.
+fn lock(folder: &Path) -> io::Result<File> {
+    owner_only::create_dir_all(folder)?;
+    let file = owner_only::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(folder.join("lock"))?;
+    match file.lock() {
+        // There is nothing to lock with on some network folders.
+        Err(error) if error.kind() == io::ErrorKind::Unsupported => {}
+        locked => locked?,
+    }
+    Ok(file)
+}
+
+fn add(folder: &Path, task: Task) -> Result<Task, TaskError> {
+    numbered_anew(folder, task).map_err(|error| not_kept(&error))
+}
+
+fn numbered_anew(folder: &Path, mut task: Task) -> io::Result<Task> {
+    let _held = lock(folder)?;
+    let last = numbered(folder)?.last().map_or(0, |(number, _)| *number);
+    task.number = last.saturating_add(1);
+    // The end of its id, so that no chat of the person's has the name.
+    let id = task.id.to_string();
+    let end = id.get(id.len().saturating_sub(4)..).unwrap_or_default();
+    task.chat = format!("{}-{}-{end}", task.chat, task.number);
+    save(folder, &task)?;
+    Ok(task)
+}
+
+fn save(folder: &Path, task: &Task) -> io::Result<()> {
+    write_whole(
+        &file_of(folder, task.number),
+        &serde_json::to_vec_pretty(task)?,
+    )
+}
+
+fn make_change(folder: &Path, number: u32, change: Changed) -> Result<Task, TaskError> {
+    let _held = lock(folder).map_err(|error| not_kept(&error))?;
+    let was = read(&file_of(folder, number))?;
+    let mut task = was.clone();
+    match change {
+        Changed::Nothing => {}
+        Changed::Title(title) => task.title = title,
+        _ if task.stage.is_over() => return Err(TaskError::IsOver),
+        Changed::Stage(stage) => {
+            task.stage = stage;
+            task.ends_as = None;
+        }
+        Changed::EndsAs(stage) => task.ends_as = stage,
+        Changed::StageIfWorking(stage) => {
+            if task.stage == TaskStage::Working {
+                task.stage = stage;
+            }
+        }
+        Changed::Worktree(worktree) => task.worktree = Some(worktree),
+        Changed::Begins(conversation) => {
+            task.conversation = Some(conversation);
+            task.stage = TaskStage::Working;
+        }
+    }
+    if task != was {
+        task.revision = task.revision.saturating_add(1);
+        save(folder, &task).map_err(|error| not_kept(&error))?;
+    }
+    Ok(task)
+}
+
+#[cfg(test)]
+pub(super) mod tests {
+    use super::*;
+    use crate::types::ProjectTaskId;
+
+    pub(in super::super) fn a_task(words: &str) -> Task {
+        Task {
+            id: ProjectTaskId::new(),
+            number: 0,
+            title: super::super::task::title_of(words),
+            words: words.to_string(),
+            agent: None,
+            provider: "local".to_string(),
+            writes: true,
+            folder: PathBuf::from("/work/shop"),
+            worktree: None,
+            chat: "shop".to_string(),
+            conversation: None,
+            made_at: 0,
+            stage: TaskStage::Waiting,
+            ends_as: None,
+            revision: 0,
+        }
+    }
+
+    #[test]
+    fn what_another_program_changed_meanwhile_stays() {
+        let dir = tempfile::tempdir().expect("a folder");
+        let folder = dir.path().join("shop");
+        assert_eq!(read_all(&folder), Ok(TaskList::default()));
+        let one = add(&folder, a_task("One")).expect("kept");
+        let two = add(&folder, a_task("Two")).expect("kept");
+        assert_eq!((one.number, two.number), (1, 2));
+        assert!(two.chat.starts_with("shop-2-"), "{}", two.chat);
+
+        // One program names it, and another says how far it is.
+        make_change(&folder, 1, Changed::Title("Renamed".to_string())).expect("kept");
+        let working = make_change(&folder, 1, Changed::Stage(TaskStage::Working));
+        let working = working.expect("kept");
+        assert_eq!(working.title, "Renamed");
+        assert_eq!(working.revision, 2);
+
+        // What the person decided is not taken back by an agent's end.
+        make_change(&folder, 1, Changed::Stage(TaskStage::ThrownAway)).expect("kept");
+        let late = make_change(&folder, 1, Changed::StageIfWorking(TaskStage::Stopped));
+        assert_eq!(late, Err(TaskError::IsOver));
+        let list = read_all(&folder).expect("read");
+        assert_eq!(list.tasks[0].stage, TaskStage::ThrownAway);
+        assert_eq!(list.tasks[1], two);
+    }
+
+    #[test]
+    fn the_file_of_a_newer_version_is_left_as_it_is() {
+        let dir = tempfile::tempdir().expect("a folder");
+        let task = add(dir.path(), a_task("One")).expect("kept");
+        let path = file_of(dir.path(), 1);
+        let text = std::fs::read_to_string(&path).expect("read");
+        for newer in [
+            text.replacen('{', "{\n  \"cap\": 5,", 1),
+            text.replace("\"waiting\"", "\"dreaming\""),
+        ] {
+            assert_ne!(newer, text);
+            std::fs::write(&path, &newer).expect("written");
+            let list = read_all(dir.path()).expect("read");
+            assert_eq!(list.tasks, []);
+            assert_eq!(list.unreadable[0].number, 1);
+            let not = make_change(dir.path(), 1, Changed::Stage(TaskStage::Stopped));
+            assert!(matches!(not, Err(TaskError::NotReadable { .. })), "{not:?}");
+            assert_eq!(std::fs::read_to_string(&path).expect("read"), newer);
+        }
+        // Its number is not given to another.
+        assert_eq!(add(dir.path(), task).expect("kept").number, 2);
+    }
+}

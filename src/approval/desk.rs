@@ -137,10 +137,10 @@ use crate::memory::persistence::BUSY_WAIT;
 use crate::memory::{LookUpCall, MEMORY_FORGET_TOOL, MEMORY_UPDATE_TOOL};
 use crate::policy::{name_matches, ApprovalDecision, ToolInvocation};
 use crate::secrets::{SecretSource, Secrets};
-use crate::tools::builtins::file_to_write;
 use crate::tools::present_plan::{self, PRESENT_PLAN_TOOL};
 use crate::tools::security::PathValidator;
 use crate::tools::sources::WEB_FETCH_TOOL;
+use crate::tools::MayChange;
 use crate::types::{ConversationId, TurnId};
 
 /// How long the hook waits on the desk: as long as a person takes.
@@ -506,12 +506,20 @@ impl Approvals {
     /// Lets the file tools change files in `folder` without a question. See
     /// [An agent with a folder of its own](self#an-agent-with-a-folder-of-its-own).
     ///
-    /// Name only a folder that is there for the agent alone. Give its tools
-    /// the same folder as their workspace.
+    /// Name only a folder that is there for the agent alone, and give the
+    /// runtime the same one as its
+    /// [`workspace`](crate::facade::ActonAIBuilder::workspace): with another
+    /// one the launch fails. A prompt or an agent whose tools were given
+    /// another folder is asked about its changes there.
     #[must_use]
     pub fn edits_freely_in(mut self, folder: impl Into<PathBuf>) -> Self {
         self.own_folder = Some(folder.into().into());
         self
+    }
+
+    /// The folder that is the agent's own, if there is one.
+    pub(crate) fn own_folder(&self) -> Option<&Path> {
+        self.own_folder.as_deref()
     }
 
     fn under(rules: ApprovalRules) -> Self {
@@ -980,13 +988,15 @@ impl Approvals {
         let Some(folder) = self.own_folder.clone() else {
             return false;
         };
-        let tool = invocation.tool_name.clone();
-        let path = invocation.arguments.get("path");
-        let path = path.and_then(serde_json::Value::as_str);
-        let (true, Some(path)) = (is_file_tool(&tool), path.map(str::to_string)) else {
+        // The tool says which file. It can work in another folder than this
+        // one, and would find another file by the same path.
+        let MayChange::File(file) = invocation.may_change.clone() else {
             return false;
         };
-        let look = move || changes_only_in(&folder, &tool, &path);
+        if !is_file_tool(&invocation.tool_name) {
+            return false;
+        }
+        let look = move || changes_only_in(&folder, &file);
         tokio::task::spawn_blocking(look).await.unwrap_or(false)
     }
 }
@@ -1021,11 +1031,19 @@ fn unavailable(tool: &str, cause: &dyn std::fmt::Display) -> ApprovalDecision {
     ApprovalDecision::deny(refusal::unavailable(tool))
 }
 
-/// Whether a call of `tool` for `path` changes a file in `folder` and that
-/// file alone. The tool looks once more when it runs.
-fn changes_only_in(folder: &Path, tool: &str, path: &str) -> bool {
+/// Whether a call that changes `file` changes something in `folder` alone.
+///
+/// The tool looks once more at the way to the file when it runs, but not at
+/// further names of it. A command of the model's can't give it one after
+/// this: on Linux the sandbox lets none link a file from one folder to
+/// another.
+fn changes_only_in(folder: &Path, file: &Path) -> bool {
     let validator = PathValidator::scoped(folder.to_path_buf());
-    let Ok(file) = file_to_write(tool, Some(folder), &validator, path) else {
+    let checked = match file.exists() {
+        true => validator.validate_file(file),
+        false => validator.validate_parent(file),
+    };
+    let Ok(file) = checked else {
         return false;
     };
     let spot = validator.spot(&file);
@@ -1904,6 +1922,8 @@ impl Desk {
 mod tests {
     use super::*;
     use crate::actor_host::ActorHost;
+    use crate::tools::builtins::WriteFileTool;
+    use crate::tools::ToolExecutorTrait;
     use crate::types::{CorrelationId, TurnId};
     use serde_json::json;
 
@@ -1918,6 +1938,7 @@ mod tests {
             agent: None,
             delegated_by: None,
             begun_by: None,
+            may_change: crate::tools::MayChange::Anything,
         }
     }
 
@@ -2013,10 +2034,18 @@ mod tests {
         approvals.open(&mut runtime, named, None, secrets).await;
 
         // Nobody is there to ask, so whatever would be asked about is refused.
-        let runs = async |tool: &str, arguments: serde_json::Value| {
-            approvals.decide(call(tool, arguments)).await == ApprovalDecision::Approve
+        let runs_in = async |root: &Path, tool: &str, arguments: serde_json::Value| {
+            let writes = WriteFileTool::new().with_root(root.to_path_buf());
+            let mut call = call(tool, arguments);
+            if tool == "write_file" {
+                call.may_change = writes.may_change(&call.arguments);
+            } else if tool == "edit_file" {
+                call.may_change = MayChange::File(root.join("src/lib.rs"));
+            }
+            approvals.decide(call).await == ApprovalDecision::Approve
         };
-        let path = |path: &str| serde_json::json!({ "path": path });
+        let runs = async |tool: &str, arguments| runs_in(&own, tool, arguments).await;
+        let path = |path: &str| serde_json::json!({ "path": path, "content": "new" });
         assert!(runs("edit_file", path("src/lib.rs")).await);
         assert!(runs("write_file", path("new/deep.rs")).await);
         let whole = own.join("src/lib.rs");
@@ -2037,6 +2066,12 @@ mod tests {
         assert!(!runs("bash", serde_json::json!({"command": "ls"})).await);
         assert!(!runs("web_fetch", serde_json::json!({"url": "x"})).await);
         assert!(!runs("mine", path("src/lib.rs")).await);
+
+        // The same path means another file to a tool that works elsewhere.
+        let elsewhere = top.join("elsewhere");
+        std::fs::create_dir_all(elsewhere.join("src")).expect("made");
+        std::fs::write(elsewhere.join("src/lib.rs"), "yours").expect("written");
+        assert!(!runs_in(&elsewhere, "write_file", path("src/lib.rs")).await);
 
         assert!(approvals.set_mode(ApprovalMode::Deny).await);
         assert!(!runs("edit_file", path("src/lib.rs")).await);

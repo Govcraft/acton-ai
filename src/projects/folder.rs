@@ -305,10 +305,16 @@ fn key_of(name: &str) -> String {
     key.truncate(MOST_IN_A_KEY);
     match key.trim_end_matches('-') {
         "" => "project".to_string(),
-        // Windows keeps these names for devices, with any ending.
-        device @ ("con" | "prn" | "aux" | "nul") => format!("project-{device}"),
+        device if is_a_device(device) => format!("project-{device}"),
         key => key.to_string(),
     }
+}
+
+/// Whether Windows keeps this name for a device, with any ending.
+fn is_a_device(key: &str) -> bool {
+    let port = key.strip_prefix("com").or(key.strip_prefix("lpt"));
+    matches!(key, "con" | "prn" | "aux" | "nul")
+        || port.is_some_and(|port| matches!(port.as_bytes(), [b'1'..=b'9']))
 }
 
 #[cfg(test)]
@@ -322,6 +328,9 @@ mod tests {
             ("  Tea & Café!  ", "tea-caf"),
             ("茶", "project"),
             ("Con", "project-con"),
+            ("COM1", "project-com1"),
+            ("lpt9", "project-lpt9"),
+            ("com10", "com10"),
             ("../../etc", "etc"),
         ] {
             assert_eq!(key_of(name), key);

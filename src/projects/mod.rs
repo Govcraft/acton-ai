@@ -35,6 +35,7 @@
 mod file;
 mod folder;
 mod keeper;
+pub mod work;
 
 pub use file::{ProjectFile, ProjectFileError, ProjectFileErrorKind, ProjectTakes};
 pub use folder::{

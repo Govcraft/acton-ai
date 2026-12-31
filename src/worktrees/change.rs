@@ -142,7 +142,9 @@ pub struct Merged {
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum WorktreeError {
-    /// There is no such worktree any more.
+    /// There is no such worktree any more: it was merged, kept as a branch
+    /// or thrown away, or somebody took its folder away. One that can't be
+    /// read is no reason to say so.
     NoSuchWorktree,
     /// Another program works on the worktrees of this folder.
     Busy,

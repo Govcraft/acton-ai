@@ -1048,6 +1048,14 @@ impl ToolStep {
         tool.executor.cannot_work(arguments, self.sent_before)
     }
 
+    /// What the tool says that the call may change.
+    fn may_change(&self) -> MayChange {
+        let tool = self.tool.as_ref();
+        tool.map_or(MayChange::Nothing, |tool| {
+            tool.executor.may_change(&self.call.arguments)
+        })
+    }
+
     /// Whether the rules leave this call to a hook.
     fn needs_approval(&self) -> bool {
         self.policy.as_ref().is_some_and(|policy| {
@@ -1227,6 +1235,7 @@ impl ToolStep {
             }
         }
 
+        let may_change = std::panic::catch_unwind(AssertUnwindSafe(|| self.may_change()))?;
         let invocation = crate::policy::ToolInvocation {
             tool_name: self.call.name.clone(),
             arguments: self.call.arguments.clone(),
@@ -1237,6 +1246,7 @@ impl ToolStep {
             agent: self.origin.agent.clone(),
             delegated_by: self.origin.delegated_by().cloned(),
             begun_by: self.origin.begun_by().cloned(),
+            may_change,
         };
 
         Ok(policy.decide(invocation, &self.counts).await)

@@ -1701,6 +1701,7 @@ pub(crate) mod tests {
             agent: None,
             delegated_by: None,
             begun_by: None,
+            may_change: crate::tools::MayChange::Anything,
         }
     }
 

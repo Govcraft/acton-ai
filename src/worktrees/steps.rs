@@ -308,7 +308,10 @@ impl Steps {
         let (tree, left_out) = if self.has_files(&about) {
             self.agents_files(&about, &start).await?
         } else {
-            let was = was.clone().ok_or(WorktreeError::NoSuchWorktree)?;
+            let was = was.clone().ok_or_else(|| {
+                let why = "git has nothing any more of what was in the worktree";
+                WorktreeError::Failed(why.to_string())
+            })?;
             (was, Vec::new())
         };
         let change = match (&about.change, was) {
@@ -547,7 +550,11 @@ impl Steps {
     /// What is known of `id`.
     pub(super) fn about(&self, id: &WorktreeId) -> Result<About, WorktreeError> {
         let about = self.place.read(id);
-        let about = about.map_err(|_| WorktreeError::NoSuchWorktree)?;
+        let about = about.map_err(|error| match error.kind() {
+            std::io::ErrorKind::NotFound => WorktreeError::NoSuchWorktree,
+            // It is there, and a newer program may have written about it.
+            _ => error.into(),
+        })?;
         match about.goes || about.start.is_none() {
             true => Err(WorktreeError::NoSuchWorktree),
             false => Ok(about),
