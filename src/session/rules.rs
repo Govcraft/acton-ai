@@ -488,7 +488,7 @@ pub enum Effect {
     /// for it.
     AnswerSetting {
         /// The proposal.
-        proposal: ProposeSetting,
+        proposal: Box<ProposeSetting>,
         /// What they said.
         answer: SettingAnswer,
         /// What they wrote with it.
@@ -1148,7 +1148,7 @@ impl Rules {
             Event::SettingAnswered { id, answer, words } => {
                 let at = self.proposed.iter().position(|open| open.id == id);
                 return vec![at.map_or(Effect::NotOpen, |at| Effect::AnswerSetting {
-                    proposal: self.proposed.remove(at),
+                    proposal: Box::new(self.proposed.remove(at)),
                     answer,
                     words,
                 })];
