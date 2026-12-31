@@ -9,7 +9,9 @@ use std::time::Duration;
 use acton_ai::agents::{AgentFile, AgentFolders, AgentKeeper, SaveAgent, SaveAgentTo};
 use acton_ai::agreements::Agreements;
 use acton_ai::approval::desk::Answer;
-use acton_ai::config::{ActonAIConfig, SandboxFileConfig};
+use acton_ai::config::{
+    ActonAIConfig, Caller, ChangeSettings, SandboxFileConfig, SettingChange, SettingsOutcome,
+};
 use acton_ai::instructions::{AnswerAbout, InstructionFilesConfig};
 use acton_ai::memory::{DeleteSession, InitMemoryStore, MemoryStore, PersistenceConfig};
 use acton_ai::prelude::*;
@@ -752,5 +754,39 @@ async fn the_person_answers_about_the_instruction_files_of_a_task() {
     let asked = machine.model.asked.lock().expect("a lock").clone();
     let (system, _) = asked.last().expect("it was asked");
     assert!(system.contains("Use tabs."), "{system}");
+    app.ends().await;
+}
+
+/// The person's rule is one of the program's, and not one of the moment the
+/// project was opened in.
+#[tokio::test]
+async fn once_changes_are_refused_no_task_makes_one() {
+    let machine = Machine::new();
+    let app = machine.app(|_| {}).await;
+    let task = app.hand_out(None, "write milk.txt fresh").await;
+    task.expect("it is handed out");
+    app.answered(1).await;
+    assert_eq!(app.change(1).await.expect("it is read").files.len(), 1);
+
+    let change = SettingChange::set(["cli", "approval"], "deny");
+    let change = ChangeSettings::for_this_run([change], Caller::Person);
+    let changed = app.ai.change_settings(change).await.expect("it answers");
+    assert!(matches!(changed, SettingsOutcome::Changed { .. }));
+
+    // Neither the task that is open nor one that is handed out now, although
+    // both have a worktree of their own.
+    let told = app.follow_up(1, "write bread.txt fresh").await;
+    assert_eq!(told, Ok(()));
+    let task = app.hand_out(None, "write bread.txt fresh").await;
+    task.expect("it is handed out");
+    let refused = |view: &ProjectView| {
+        [1, 2].into_iter().all(|number| {
+            let task = view.task(number).map(|one| &one.task.stage);
+            matches!(task, Some(TaskStage::Answered { said }) if !said.contains("milk"))
+        })
+    };
+    app.once(refused).await;
+    assert_eq!(app.change(1).await.expect("it is read").files.len(), 1);
+    assert_eq!(app.change(2).await.expect("it is read").files, []);
     app.ends().await;
 }

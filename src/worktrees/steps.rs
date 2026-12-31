@@ -465,12 +465,19 @@ impl Steps {
         looked: &Looked,
         fits: Result<super::change::MergesInto, NotMerged>,
     ) -> Result<Change, WorktreeError> {
+        // The branch it was found to fit on, if they left it just now.
+        let branch = match &fits {
+            Ok(into) => Some(into.branch.clone()),
+            Err(_) => self.branch().await?,
+        };
         Ok(Change {
             id: looked.id.clone(),
             worktree: looked.about.id.clone(),
             files: self.files_between(&looked.start, &looked.change).await?,
             left_out: looked.left_out.clone(),
             fits,
+            branch,
+            wants_signing: self.wants_signing().await,
         })
     }
 
