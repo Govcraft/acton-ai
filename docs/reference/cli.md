@@ -652,6 +652,40 @@ A model goes on in the manner of the answers it reads, whatever its instructions
 
 **A chat that is under way goes to nobody new unasked.** When an agent's provider would take what was said so far to another service, the chat asks you before it opens, `/agent` asks before it changes, and `chat -m` is refused. `/agent none` asks as well when the chat was kept here by its agent and goes back to a service. To say yes there, name the provider too: `chat --agent NAME --provider PROVIDER -m "…"`.
 
+### Keep projects
+
+A project is what you work on: a goal, the folder it is about, the agents that work on it, the providers that may see it, what its tasks may use, and what everybody is told. Each is one Markdown file of yours in `~/.agents/projects`, which other applications built on acton-ai read too:
+
+```bash
+cd ~/code/stats-lib
+acton-ai project new "stats-lib 1.0" --goal "Ship 1.0 by the end of January." \
+  --team builder,reviewer --budget-usd 20 --task-budget-usd 2.50
+acton-ai project list
+acton-ai project show stats-lib-1-0
+acton-ai project edit stats-lib-1-0 --providers local   # change one thing
+acton-ai project edit stats-lib-1-0                     # or the whole file in your $EDITOR
+acton-ai project remove stats-lib-1-0 --force           # the file, never the folder
+```
+
+```markdown
+---
+name: stats-lib 1.0
+goal: Ship 1.0 by the end of January.
+folders: [/home/me/code/stats-lib]
+team: [builder, reviewer]
+budget_usd: 20
+task_budget_usd: 2.50
+---
+One change for each pull request.
+```
+
+- A project is about the folder you are in, unless you name one with `--folder`.
+- Its file is called after the name it gets first, and that is what you type for it. `project list` shows it. The name works too, as long as only one project has it.
+- Without `--team` every agent of yours works on it, and without `--providers` every provider you have set up may see it. `--every-agent` and `--every-provider` go back to that.
+- `--at-once` says how many tasks may be at work at the same time, and `--worktrees false` has agents work in your folder itself, one that changes files at a time.
+- `--budget-usd` and `--budget-tokens` limit what all tasks together may use, counted from the first one on. `--task-budget-usd` and `--task-budget-tokens` limit each. A limit in dollars alone needs a price for each provider that isn't on this machine. `--no-budget` and `--no-task-budget` take the limits away.
+- `project edit` keeps comments and settings it doesn't know. It never overwrites a change that somebody else made to the file in the meantime, and keeps what you wrote in your editor when it can't be saved.
+
 ### Find an earlier message
 
 Press Ctrl+R in the input box and type some letters of a message you sent before. The newest message that has them stands in the box, with the letters marked. Upper and lower case count the same.

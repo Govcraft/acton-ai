@@ -449,7 +449,7 @@ pub(super) fn tokens(usage: &Usage) -> String {
 }
 
 /// A number with its thousands set apart: `14,210`.
-fn grouped(number: u64) -> String {
+pub(crate) fn grouped(number: u64) -> String {
     let digits = number.to_string();
     let mut said = String::with_capacity(digits.len() + digits.len() / 3);
     for (index, digit) in digits.chars().enumerate() {

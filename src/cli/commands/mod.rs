@@ -11,6 +11,7 @@ pub mod introspect;
 mod job;
 pub mod login;
 pub mod memory;
+pub mod project;
 pub mod run_job;
 pub mod sampling;
 pub mod serve;
