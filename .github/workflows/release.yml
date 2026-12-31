@@ -167,7 +167,7 @@ jobs:
           cp "target/${TARGET}/release/acton-ai${BIN_EXT}" "staging/${ARCHIVE_NAME}/"
           mkdir -p "staging/${ARCHIVE_NAME}/skills"
           cp -R skills/acton-ai "staging/${ARCHIVE_NAME}/skills/"
-          for f in README.md LICENSE LICENSE-MIT LICENSE-APACHE; do
+          for f in README.md LICENSE-MIT; do
             if [ -f "$f" ]; then cp "$f" "staging/${ARCHIVE_NAME}/"; fi
           done
           \cd staging
@@ -186,7 +186,7 @@ jobs:
           Copy-Item "target/$env:TARGET/release/acton-ai$env:BIN_EXT" "staging/$archiveName/"
           New-Item -ItemType Directory -Force -Path "staging/$archiveName/skills" | Out-Null
           Copy-Item -Recurse "skills/acton-ai" "staging/$archiveName/skills/"
-          foreach ($f in @('README.md','LICENSE','LICENSE-MIT','LICENSE-APACHE')) {
+          foreach ($f in @('README.md','LICENSE-MIT')) {
             if (Test-Path $f) { Copy-Item $f "staging/$archiveName/" }
           }
           Compress-Archive -Path "staging/$archiveName" -DestinationPath "staging/$archiveName.zip"
