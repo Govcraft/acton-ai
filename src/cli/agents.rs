@@ -158,7 +158,7 @@ impl AgentDesk {
     {
         let told = match rest {
             "" => self.listed(chat, ai).await,
-            NO_AGENT => self.nobody(chat).await,
+            NO_AGENT => self.nobody(chat, ai, ask).await,
             name => self.runs_as(name, chat, ai, ask).await,
         };
         told.unwrap_or_else(|why| vec![format!("{why}.")])
@@ -211,11 +211,26 @@ impl AgentDesk {
         Ok(lines)
     }
 
-    async fn nobody(&self, chat: &Session) -> Result<Vec<String>, CliError> {
-        let settings = chat.view().settings;
-        let Some(was) = settings.own.agent() else {
+    async fn nobody<F>(
+        &self,
+        chat: &Session,
+        ai: &ActonAI,
+        ask: impl Fn(FileQuestion) -> F,
+    ) -> Result<Vec<String>, CliError>
+    where
+        F: Future<Output = Said>,
+    {
+        let view = chat.view();
+        let Some(was) = view.settings.own.agent() else {
             return Ok(vec!["This chat runs as no agent.".to_string()]);
         };
+        // An agent on this machine can have kept the chat here.
+        if let Some(location) = view.sent_elsewhere_as(None, &ai.providers()) {
+            let question = FileQuestion::about_no_agent(goes_to(&location));
+            if ask(question).await != Said::Use {
+                return Ok(Vec::new());
+            }
+        }
         let made = choose(chat, ConversationChoice::Agent(None)).await?;
         if let ChoiceMade::Refused(why) = made {
             return Err(CliError::request(why.to_string()));
@@ -242,13 +257,10 @@ impl AgentDesk {
         let agent = &found.agent;
         let providers = ai.providers();
         can_run(agent, &providers)?;
-        let goes = chat.view().sent_elsewhere_as(agent, &providers);
+        let goes = chat.view().sent_elsewhere_as(Some(agent), &providers);
         let mut wants = wants(agent, &providers);
         if let Some(location) = &goes {
-            let place = place(location);
-            wants.push(format!(
-                "this chat goes to: {place}, all of it, with your next message"
-            ));
+            wants.push(goes_to(location));
         }
         if !found.standing.in_force() {
             let said = ask(FileQuestion::about_agent(found, wants)).await;
@@ -342,6 +354,11 @@ pub(crate) fn answers_on(agent: &AgentFile, providers: &[ProviderInfo]) -> Strin
         Some(provider) => format!("'{shown}', at {}", place(&provider.location)),
         None => format!("'{shown}', which is not one of your providers"),
     }
+}
+
+fn goes_to(location: &ProviderLocation) -> String {
+    let place = place(location);
+    format!("this chat goes to: {place}, all of it, with your next message")
 }
 
 fn place(location: &ProviderLocation) -> String {

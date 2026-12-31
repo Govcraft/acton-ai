@@ -510,7 +510,10 @@ impl Command<'_> {
         })?;
         // Goes with the folder, unless there is something to keep in it.
         let folder = drafts()?;
-        let path = folder.path().join(format!("{name}.md"));
+        // A broken file is found by the end of its path, so what was typed
+        // for a name can be a path, and even that of the file itself.
+        let file = draft_of(name);
+        let path = folder.path().join(&file);
         std::fs::write(&path, text)?;
         let is_done = edit(editor, path.clone()).await?;
         let now = std::fs::read_to_string(&path)?;
@@ -532,7 +535,7 @@ impl Command<'_> {
             // An editor's way to say no, as `:cq` is in Vim.
             "nothing was saved, because the editor ended with an error".to_string()
         };
-        let kept = folder.keep().join(format!("{name}.md"));
+        let kept = folder.keep().join(&file);
         Err(CliError::request(format!(
             "{why}. What you wrote is in {}",
             kept.display()
@@ -588,6 +591,14 @@ fn drafts() -> std::io::Result<tempfile::TempDir> {
     let drafts = data.join("acton-ai").join("drafts");
     crate::owner_only::create_dir_all(&drafts)?;
     named.tempdir_in(drafts)
+}
+
+/// The name of the file in the drafts for what was typed as an agent's name,
+/// which can be a path.
+fn draft_of(name: &str) -> String {
+    let last = std::path::Path::new(name).file_name();
+    let last = last.map_or("agent".into(), std::ffi::OsStr::to_string_lossy);
+    format!("{last}.md")
 }
 
 /// The person's editor, as they name it for every program.

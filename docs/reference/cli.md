@@ -639,7 +639,7 @@ Name the line and the input that breaks it.
 
 **A project's agent asks first.** Somebody else may have written it. `chat --agent NAME` shows you its text, where it would send your chat and which tools it may use, and starts on your yes. The answer holds until the file changes. `chat -m` has nobody to ask and refuses it until then. One you make with `agent new --project` needs no further yes, and neither does a change you make with `agent edit` to one you agreed to.
 
-**A chat that is under way goes to nobody new unasked.** When an agent's provider would take what was said so far to another service, the chat asks you before it opens, `/agent` asks before it changes, and `chat -m` is refused. To say yes there, name the provider too: `chat --agent NAME --provider PROVIDER -m "…"`.
+**A chat that is under way goes to nobody new unasked.** When an agent's provider would take what was said so far to another service, the chat asks you before it opens, `/agent` asks before it changes, and `chat -m` is refused. `/agent none` asks as well when the chat was kept here by its agent and goes back to a service. To say yes there, name the provider too: `chat --agent NAME --provider PROVIDER -m "…"`.
 
 ### Find an earlier message
 

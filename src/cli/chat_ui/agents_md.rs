@@ -35,6 +35,9 @@ pub(super) const SHORTENED: &str = "This is not all of it. Ctrl+O opens the whol
 /// What Ctrl+O opens at a shortened question.
 pub(super) const WHOLE_FILE: &str = "the whole file";
 
+/// Why a [`Kind::Move`] is asked about.
+const TAKES_ELSEWHERE: &str = "takes this chat to another service";
+
 /// What the person said about a file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Said {
@@ -110,10 +113,24 @@ impl FileQuestion {
     pub(crate) fn about_move(found: &FoundAgent, wants: Vec<String>) -> Self {
         Self {
             kind: Kind::Move,
-            why: "takes this chat to another service",
+            why: TAKES_ELSEWHERE,
             text: Vec::new(),
             whole: None,
             ..Self::about_agent(found, wants)
+        }
+    }
+
+    /// The question about a chat that is to run as no agent any more, which
+    /// takes it to another service. `goes` says where.
+    pub(crate) fn about_no_agent(goes: String) -> Self {
+        Self {
+            called: "no agent".to_string(),
+            kind: Kind::Move,
+            why: TAKES_ELSEWHERE,
+            places: vec![goes],
+            text: Vec::new(),
+            whole: None,
+            answered: false,
         }
     }
 

@@ -792,7 +792,6 @@ pub(crate) async fn run(
     };
 
     let is_cut_off = signal.now_or_never().is_some();
-    let _stopping = crate::cli::runtime::Stopping::begins();
     turns.stop().await;
     let _ = clipboard.stop().await;
     if let Some(typed) = typed {
