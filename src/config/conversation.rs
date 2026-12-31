@@ -28,8 +28,9 @@ use serde::{Deserialize, Serialize};
 use super::list::{number, NextValue, SettingEntry, SettingSource, SettingsList, Untaken};
 use super::models::{model_name, provider_of};
 use super::tool::ConversationOn;
-use crate::agents::AgentFile;
+use crate::agents::{AgentFile, AskedAs};
 use crate::llm::{ReasoningEffort, SamplingParams};
+use crate::messages::Message;
 use crate::providers::{ProviderInfo, ProviderLocation};
 
 /// One conversation's own settings.
@@ -72,6 +73,9 @@ struct Kept {
     /// The same of the effort, which an agent with a provider replaces too.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     effort_before: Option<EffortBefore>,
+    /// Whom the model answered as so far. No choice of the person's.
+    #[serde(default, skip_serializing_if = "AskedAs::is_empty")]
+    asked_as: AskedAs,
 }
 
 /// A provider that an agent's own took the place of.
@@ -571,6 +575,12 @@ impl ConversationSettings {
             }
             ConversationChoice::Agent(None) => self.kept.without_agent(),
         }
+        if self.kept.agent != before.agent {
+            let Kept {
+                agent, asked_as, ..
+            } = &mut self.kept;
+            asked_as.changes(before.agent.as_ref(), agent.as_ref());
+        }
         self.kept != before
     }
 
@@ -638,6 +648,16 @@ impl ConversationSettings {
     #[must_use]
     pub const fn agent(&self) -> Option<&AgentFile> {
         self.kept.agent.as_ref()
+    }
+
+    /// The model is about to be asked the question with this number among all
+    /// the conversation ever held, with `history` before it. Gives what it is
+    /// to be told when somebody else answers by now than before.
+    pub(crate) fn asks(&mut self, question: usize, history: &[Message]) -> Option<String> {
+        let Kept {
+            agent, asked_as, ..
+        } = &mut self.kept;
+        asked_as.asks(agent.as_ref(), question, history)
     }
 
     /// Whether the conversation is on the provider that its agent names.

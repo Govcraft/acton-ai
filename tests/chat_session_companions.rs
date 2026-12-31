@@ -6,7 +6,9 @@ mod mock_llm;
 
 use std::time::Duration;
 
+use acton_ai::agents::AgentFile;
 use acton_ai::agreements::{Agreements, Answer as Agreed};
+use acton_ai::config::conversation::ConversationChoice;
 use acton_ai::config::tool::Asker;
 use acton_ai::instructions::{
     AnswerAbout, DecideLater, InForceNow, InstructionFiles, InstructionFilesConfig, LookNow,
@@ -17,6 +19,7 @@ use acton_ai::memory::{
 };
 use acton_ai::prelude::*;
 use acton_ai::session::chat::{Clear, Stop, Submit, TryAgain, CLOSE_LIMIT};
+use acton_ai::session::choices::{ChoiceMade, ChooseForConversation};
 use acton_ai::session::note::Ending;
 use acton_ai::session::open::OpenChat;
 use acton_ai::session::row::{Question, Row, What};
@@ -454,6 +457,47 @@ async fn news_waits_for_the_next_question_when_one_was_stopped_on_its_way() {
     session.close(PATIENCE).await;
     let again = read(&app.open(None).await.view().rows);
     assert_eq!(again, read(&rows));
+}
+
+/// The first message after another agent was taken is stopped before the model
+/// had it. It has what the model is told of that with it all the same.
+#[tokio::test]
+async fn a_question_that_was_stopped_on_its_way_has_the_news_of_who_answers() {
+    let app = App::new(["One.", "Arrr."].map(Round::text).into()).await;
+    let files = app.instructions("Use tabs.").await;
+    let session = app.open(Some(&files)).await;
+    let _there = session.attend().await;
+    let agree = async || {
+        let waits = once(&session, |view| !view.asked_files.is_empty()).await;
+        let shown = waits.asked_files[0].clone();
+        let answer = Agreed::Use;
+        let taken = files.ask(AnswerAbout { shown, answer }).await;
+        taken.expect("it answers").result.expect("it is kept");
+    };
+    say(&session, "one").await;
+    agree().await;
+    at_rest(&session, 2).await;
+
+    let pirate = ConversationChoice::agent(&AgentFile::new("pirate", "Talks like one."));
+    let taken = ChooseForConversation::new(pirate);
+    let taken = chat(&session).await.ask(taken).await;
+    assert_eq!(taken.expect("it answers"), ChoiceMade::Kept);
+    let file = app.folder.path().join("project/AGENTS.md");
+    std::fs::write(file, "Use spaces.").expect("a file");
+    say(&session, "two").await;
+    let waits = once(&session, |view| !view.asked_files.is_empty()).await;
+    let row = waits.turn.expect("it runs").row;
+    chat(&session).await.send(Stop { row }).await;
+    once(&session, |view| view.turn.is_none()).await;
+
+    chat(&session).await.send(TryAgain).await;
+    agree().await;
+    let done = |view: &View| view.turn.is_none() && app.requests().len() == 2;
+    once(&session, done).await;
+    let sent = &app.requests()[1];
+    let news = "The user has changed who answers.";
+    assert_eq!(sent.matches(news).count(), 1, "{sent}");
+    session.close(PATIENCE).await;
 }
 
 /// Two questions in a row are stopped: one while the model writes, the next

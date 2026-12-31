@@ -32,6 +32,7 @@ use super::took;
 use super::view::{EndedTurn, View};
 use super::when_done;
 use crate::accounting::UsageSnapshot;
+use crate::agents::is_told;
 use crate::approval::desk::{Answered, CallAnswered, Guard, GuardChanged};
 use crate::config::conversation::Finds;
 use crate::config::tool::PersonSpoke;
@@ -547,6 +548,8 @@ struct Asking {
     turn: TurnId,
     /// The answer before it, when that broke off.
     unfinished: Option<Unfinished>,
+    /// Whether it stands in the conversation already.
+    again: bool,
     content: Content,
     options: TurnOptions,
 }
@@ -1358,7 +1361,7 @@ fn from_the_rest(chat: &mut ManagedActor<Idle, ChatSession>) {
         }
         // The person may have moved the chat while it was prepared.
         actor.model.carried.asked_of = actor.model.choices.answers(&setup);
-        begin(&setup, asking, &mut doing);
+        begin(actor, &setup, asking, &mut doing);
         doing.all()
     });
     // A command nobody else shows. Its output is let through, so that the
@@ -1702,11 +1705,12 @@ fn ask(actor: &mut Chat, turn: TurnId, said: &Question, again: bool, doing: &mut
     let asking = Asking {
         turn: turn.clone(),
         unfinished,
+        again,
         content,
         options,
     };
     if !setup.companions.are_there() {
-        begin(&setup, asking, doing);
+        begin(actor, &setup, asking, doing);
         return;
     }
     actor.model.asking = Some(asking);
@@ -1730,7 +1734,7 @@ fn ask(actor: &mut Chat, turn: TurnId, said: &Question, again: bool, doing: &mut
 ///
 /// The question is in the conversation then, whether or not it had come that
 /// far, so that it is saved and can be tried again. So is what the model was
-/// to be told with it of the answer before.
+/// to be told with it of the answer before, and of who answers.
 fn leave_off(actor: &mut Chat, turn: TurnId) {
     let setup = actor.model.setup();
     let begins_at = actor.model.carried.ledger.begins_at();
@@ -1743,6 +1747,8 @@ fn leave_off(actor: &mut Chat, turn: TurnId) {
             What::Question(asked) => Some((at, asked.content())),
             _ => None,
         });
+    let news =
+        begins_at.and_then(|_| choices::news_of_who_answers(actor, &setup.conversation.history()));
     let ending = async move {
         let conversation = &setup.conversation;
         setup.ai.cancel_turn(&turn).await;
@@ -1755,6 +1761,10 @@ fn leave_off(actor: &mut Chat, turn: TurnId) {
             let before = Unfinished::of(&rows[..at], &conversation.history());
             if let Some(unfinished) = before {
                 unfinished.tell(conversation).await;
+            }
+            let news = news.filter(|_| !is_told(&conversation.history()));
+            if let Some(news) = news {
+                conversation.note(news).await;
             }
             conversation.leave_unanswered(question).await;
             over = conversation.sync().await;
@@ -1811,9 +1821,19 @@ fn begin_errand(actor: &mut Chat, row: RowId, text: Arc<str>, doing: &mut Doing)
 }
 
 /// Gives the conversation a question. How it ends comes back as messages.
-fn begin(setup: &Setup, mut asking: Asking, doing: &mut Doing) {
+fn begin(actor: &mut Chat, setup: &Setup, mut asking: Asking, doing: &mut Doing) {
     tell_unfinished(setup, asking.unfinished.take(), doing);
     let conversation = setup.conversation.clone();
+    // Another try has what the question was first sent with.
+    let news = (!asking.again)
+        .then(|| choices::news_of_who_answers(actor, &conversation.history()))
+        .flatten();
+    if let Some(news) = news {
+        let note = Arc::from(news.as_str());
+        actor.model.rules.apply(Event::Told { note });
+        let conversation = conversation.clone();
+        doing.then(async move { conversation.note(news).await });
+    }
     doing.then(async move {
         let Asking {
             content, options, ..

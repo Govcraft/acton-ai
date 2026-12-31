@@ -151,6 +151,12 @@ impl Ledger {
         is_to_come.then(|| self.saved.messages())
     }
 
+    /// How many questions the chat has had, which is the number of one that is
+    /// to come.
+    pub(super) const fn questions(&self) -> usize {
+        self.questions
+    }
+
     /// The conversation has the question of the turn that runs, last in
     /// `history` or, for another try, where it stood. It is to be saved
     /// under the row the answer will have.

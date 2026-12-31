@@ -13,10 +13,10 @@ use std::collections::BTreeMap;
 use serde::Serialize;
 use serde_json::Value;
 
-use super::history::{carried_in, check, of_messages, Carried};
+use super::history::{carried_in, check, of_messages, text_of, Carried};
 use super::{Case, CaseError, CaseErrorKind, Expect, Said, Speaker};
 use crate::config::redact;
-use crate::memory::OVERSIZED_TOOL_RESULT_PLACEHOLDER;
+use crate::memory::{note, OVERSIZED_TOOL_RESULT_PLACEHOLDER};
 use crate::record::RunRecord;
 use crate::secrets::Secrets;
 
@@ -557,8 +557,15 @@ fn make(record: &Value, options: CaseOptions) -> Result<MadeCase, CaseError> {
 /// setup's and stays out of a case, then what the person and the model
 /// said, then the turn's message. A turn that reached no model has no
 /// request, and its record's messages hold the same up to that message.
+///
+/// What the model was told with the message is sent as one with it. It is no
+/// part of what the person said, so it is the last of what was before.
 pub(crate) fn said_before(record: &Value) -> Result<Vec<Said>, CaseError> {
-    of_messages(sent_first(record)?.0)
+    let (before, ours) = sent_first(record)?;
+    let mut said = of_messages(before)?;
+    let told = note::only(&text_of(&ours["content"]));
+    said.extend(told.map(|told| Said::new(Speaker::User, told)));
+    Ok(said)
 }
 
 /// The turn's message as it was sent, and the messages before it.
@@ -787,6 +794,24 @@ mod tests {
             .expect("eval reads the case")
             .cases;
         assert_eq!(read[0].history.len(), 2);
+    }
+
+    #[test]
+    fn what_the_model_was_told_with_a_message_stands_before_it() {
+        let told = note::wrap("The user ran `ls`: a.txt");
+        let mut record = record();
+        record["meta"]["command"] = json!("chat");
+        record["meta"]["job"] = json!("chat");
+        record["meta"]["input"] = json!({ "stdin": "What is in it?", "params": {} });
+        record["rounds"] = json!([{
+            "messages_carried": 0,
+            "messages_added": [
+                { "role": "user", "content": format!("{told}\n\nWhat is in it?") },
+            ]
+        }]);
+        let case = made(&record, CaseOptions::new()).case;
+        assert_eq!(case.input.as_deref(), Some("What is in it?"));
+        assert_eq!(case.history, [Said::new(Speaker::User, told)]);
     }
 
     #[test]

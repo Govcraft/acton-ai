@@ -635,6 +635,8 @@ Name the line and the input that breaks it.
 
 **In an open chat,** `/agent` lists the agents and marks the one that answers. `/agent reviewer` runs the chat as that one from your next message, and `/agent none` puts it back on what it was on before. The status row shows the agent's name before the model. (`/agents` is another command: it asks about the project's instruction files again.)
 
+A model goes on in the manner of the answers it reads, whatever its instructions say by then. So when the chat has answers already, the first message after such a change has a short note before it that says who answers from here on. It is sent once, `/history` lists it as a note, and it never counts as something you said.
+
 **Where agents are kept.** Yours are in `~/.agents/agents`, and count in every project. A project's are in its `.agents/agents`, from the folder you are in up to the root of its checkout. `agent new --project` puts one there. You and a project can each have one of the same name. Yours is used then, and `agent list` names the other.
 
 **A project's agent asks first.** Somebody else may have written it. `chat --agent NAME` shows you its text, where it would send your chat and which tools it may use, and starts on your yes. The answer holds until the file changes. `chat -m` has nobody to ask and refuses it until then. One you make with `agent new --project` needs no further yes, and neither does a change you make with `agent edit` to one you agreed to.
@@ -1656,6 +1658,10 @@ $ acton-ai case ~/.local/share/acton-ai/turns/conv_01maq…/turn_01maq….json \
 {"id":"comments","input":"And how many are comments?","history":[{"role":"user","content":"How many lines does the config have?"},{"role":"assistant","content":"15 lines."}],"expect":{"contains":"3"},"meta":{"from_run":"turn_01maq…","job":"chat","run_status":"completed"}}
 $ acton-ai eval chat --dataset cases.jsonl
 ```
+
+What the model was told together with the message, such as the output of a
+command you ran with `!`, is no part of `input`. It is the last message of
+`history`, between two lines that mark it as a note.
 
 `meta` also names the provider, the model and the [setup](#the-setup-a-turn-was-made-with)
 the turn really ran on, which is not always what the chat started with.
