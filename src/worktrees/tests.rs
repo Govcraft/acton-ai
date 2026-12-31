@@ -36,6 +36,9 @@ impl Repository {
         std::fs::create_dir(this.top()).expect("made");
         this.git(&["init", "--quiet", "--initial-branch=main"]);
         this.git(&["config", "user.name", "A Person"]);
+        // Git for Windows would write other line endings than these files
+        // have. Tests of their own do that on every system.
+        this.git(&["config", "core.autocrlf", "false"]);
         this.git(&["config", "user.email", "person@example.invalid"]);
         this.write("long.txt", &lines(1..=20));
         this.write("short.txt", "short\n");
@@ -291,7 +294,13 @@ async fn a_look_finds_what_the_agent_changed_and_the_same_change_has_the_same_id
     let long = lines(1..=20).replace("line 3\n", "line three\n");
     write(&tree.folder, "long.txt", &long);
     std::fs::rename(tree.folder.join("short.txt"), tree.folder.join("brief.txt")).expect("moved");
-    write(&tree.folder, "new/ä \"b\".txt", "new\n");
+    // Git quotes such a name, which Windows doesn't have.
+    let odd = if cfg!(windows) {
+        "new/ä b.txt"
+    } else {
+        "new/ä \"b\".txt"
+    };
+    write(&tree.folder, odd, "new\n");
     write(&tree.folder, "target/built", "built\n");
 
     let steps = shop.steps().await;
@@ -308,7 +317,7 @@ async fn a_look_finds_what_the_agent_changed_and_the_same_change_has_the_same_id
         [
             ("brief.txt".into(), was, Some((0, 0))),
             ("long.txt".into(), HowChanged::Edited, Some((1, 1))),
-            ("new/ä \"b\".txt".into(), HowChanged::Added, Some((1, 0))),
+            (odd.into(), HowChanged::Added, Some((1, 0))),
         ]
     );
     let diff = steps
@@ -678,6 +687,42 @@ async fn line_endings_that_git_changes_are_no_change() {
     assert_eq!(shop.read("new.txt"), "new\r\n");
     assert_eq!(shop.git(&["show", "HEAD:windows.txt"]), "one\n2\nthree");
     assert_eq!(shop.status(), "");
+}
+
+#[tokio::test]
+async fn a_cut_off_merge_puts_files_back_with_the_line_endings_they_had() {
+    let shop = Repository::new();
+    shop.git(&["config", "core.autocrlf", "true"]);
+    for name in ["long.txt", "short.txt"] {
+        std::fs::remove_file(shop.top().join(name)).expect("removed");
+        shop.git(&["checkout", "--", name]);
+    }
+    assert_eq!(shop.read("short.txt"), "short\r\n");
+    let edited = shop.read("long.txt").replace("line 2\r", "line 2, mine\r");
+    shop.write("long.txt", &edited);
+    shop.git(&["add", "long.txt"]);
+    let tree = shop.begin().await;
+    let by_agent = edited.replace("line 18\r", "line 18, by the agent\r");
+    write(&tree.folder, "long.txt", &by_agent);
+    write(&tree.folder, "deep/new.txt", "one\r\ntwo\r\n");
+    std::fs::remove_file(tree.folder.join("short.txt")).expect("removed");
+    let before = (shop.whole(), shop.status());
+
+    let mut steps = shop.steps().await;
+    steps.cut = Some(Cut::FilesWritten);
+    let mut looked = steps.look(&tree.id).await.expect("looked at");
+    let not = steps.merge(&mut looked, "main", as_commit()).await;
+    assert!(not.is_err(), "it was cut off");
+    assert_eq!(shop.read("long.txt"), by_agent);
+    // As if git had come to the middle of it.
+    shop.write("deep/new.txt", "one\r\nt");
+
+    let left = shop.steps().await.settle(&tree.id).await;
+    assert_eq!(left, Ok(Settled::PutBack(Vec::new())));
+    assert_eq!((shop.whole(), shop.status()), before);
+    shop.merge(&tree, as_commit()).await.expect("merged");
+    assert_eq!(shop.read("long.txt"), by_agent);
+    assert_eq!(shop.status(), "M  long.txt");
 }
 
 #[cfg(unix)]
