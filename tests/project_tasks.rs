@@ -301,6 +301,11 @@ fn said(task: &Task) -> &str {
     }
 }
 
+fn throwing_away(change: &Change) -> Settle {
+    let change = Some(change.id.clone());
+    Settle::ThrowAway { change }
+}
+
 fn merging(change: &Change) -> Settle {
     let into = change.fits.as_ref().expect("it fits");
     Settle::Merge {
@@ -514,9 +519,14 @@ async fn a_task_goes_on_after_its_program_ended() {
         .expect("told");
     let task = app.answered(1).await;
     assert_eq!(task.worktree, worktree);
-    assert_eq!(app.change(1).await.expect("read").files.len(), 1);
-    let thrown = app.settle(1, Settle::ThrowAway).await.expect("thrown away");
-    assert_eq!(thrown.stage, TaskStage::ThrownAway);
+    let change = app.change(1).await.expect("read");
+    assert_eq!(change.files.len(), 1);
+    // Whoever has not seen the change doesn't throw it away.
+    let not = app.settle(1, Settle::ThrowAway { change: None }).await;
+    let since = TaskError::Worktree(WorktreeError::ChangedSince);
+    assert_eq!(not, Err(since));
+    let thrown = app.settle(1, throwing_away(&change)).await;
+    assert_eq!(thrown.expect("thrown away").stage, TaskStage::ThrownAway);
     app.ends().await;
 }
 
@@ -625,7 +635,8 @@ async fn a_task_can_be_ended_when_its_worktree_is_gone() {
         app.answered(number).await;
         app.stop(number).await.expect("it is stopped");
         let before = std::fs::read(file_of(&machine, number)).expect("read");
-        let thrown = app.settle(number, Settle::ThrowAway).await;
+        let change = app.change(number).await.expect("read");
+        let thrown = app.settle(number, throwing_away(&change)).await;
         assert_eq!(thrown.expect("thrown away").stage, TaskStage::ThrownAway);
         // The program was killed before it said so in the file, and nobody
         // knows what it did.
@@ -636,7 +647,7 @@ async fn a_task_can_be_ended_when_its_worktree_is_gone() {
     let app = machine.app(|_| {}).await;
     let gone = TaskError::Worktree(WorktreeError::NoSuchWorktree);
     assert_eq!(app.change(1).await, Err(gone));
-    for (number, how) in [(1, Settle::Close), (2, Settle::ThrowAway)] {
+    for (number, how) in [(1, Settle::Close), (2, Settle::ThrowAway { change: None })] {
         let ended = app.settle(number, how).await.expect("it is over");
         assert!(ended.stage.is_over(), "{ended:?}");
         assert_eq!(ended.stage, TaskStage::WorktreeGone);
@@ -669,7 +680,7 @@ async fn a_merge_that_was_not_noted_is_found_out() {
         commit: None,
     };
     // Whoever decides again hears what became of it.
-    let thrown = other.settle(1, Settle::ThrowAway).await;
+    let thrown = other.settle(1, Settle::ThrowAway { change: None }).await;
     assert_eq!(thrown.expect("it is over").stage, merged);
     // And whoever opens the project sees it.
     let view = other.look().await;

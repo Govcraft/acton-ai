@@ -1038,9 +1038,7 @@ async fn nothing_new_begins_while_a_cut_off_merge_cannot_be_settled() {
         matches!(&not, Err(NotMerged::Failed(why)) if is_cut(why)),
         "{not:?}"
     );
-    let worktree = tree.id.clone();
-    let not = running.worktrees.ask(ThrowAway { worktree }).await;
-    let not = not.expect("an answer").result;
+    let not = running.throw_away(&tree, Some(&change.id)).await;
     assert!(not.as_ref().is_err_and(is_cut), "{not:?}");
 
     std::fs::remove_file(&lock).expect("the other one is done");
@@ -1323,6 +1321,19 @@ impl Running {
         merged.expect("an answer").result
     }
 
+    async fn throw_away(
+        &self,
+        tree: &Worktree,
+        change: Option<&ChangeId>,
+    ) -> Result<(), WorktreeError> {
+        let throw = ThrowAway {
+            worktree: tree.id.clone(),
+            change: change.cloned(),
+        };
+        let thrown = self.worktrees.ask(throw).await;
+        thrown.expect("an answer").result
+    }
+
     async fn list(&self) -> Vec<Worktree> {
         let listed = self.worktrees.ask(ListWorktrees { with_room: true }).await;
         listed.expect("an answer").result.expect("listed")
@@ -1391,9 +1402,20 @@ async fn two_agents_work_at_once_and_the_person_merges_one_and_throws_the_other_
     let change = running.look(&other).await.expect("looked at");
     let clash = change.fits.clone();
     assert_eq!(clash, Err(NotMerged::Clashes(paths(&["short.txt"]))));
-    let worktree = other.id.clone();
-    let thrown = running.worktrees.ask(ThrowAway { worktree }).await;
-    thrown.expect("an answer").result.expect("gone");
+    write(&other.folder, "short.txt", "by two, again\n");
+    for seen in [Some(&change.id), None] {
+        let not = running.throw_away(&other, seen).await;
+        assert_eq!(not, Err(WorktreeError::ChangedSince));
+    }
+    assert!(other.folder.exists());
+    let change = running.look(&other).await.expect("looked at");
+    // What is no part of the change goes as well, so it counts too.
+    shop.git(&["init", "-q", &other.folder.join("own").to_string_lossy()]);
+    let not = running.throw_away(&other, Some(&change.id)).await;
+    assert_eq!(not, Err(WorktreeError::ChangedSince));
+    let change = running.look(&other).await.expect("looked at");
+    let thrown = running.throw_away(&other, Some(&change.id)).await;
+    thrown.expect("gone");
     assert_eq!(running.list().await, []);
     assert!(!other.folder.exists());
     // Git may keep the folder they were in, and nothing in it.
@@ -1402,6 +1424,25 @@ async fn two_agents_work_at_once_and_the_person_merges_one_and_throws_the_other_
 
     let heard = running.heard.changed.lock().expect("whole").clone();
     assert_eq!(heard, [1, 2, 1, 0]);
+}
+
+#[tokio::test]
+async fn a_worktree_that_nobody_can_look_into_can_still_be_thrown_away() {
+    let shop = Repository::new();
+    let running = Running::over(shop.config()).await;
+    let tree = running.make().await.expect("made");
+    write(&tree.folder, "short.txt", "by one\n");
+    // Somebody deletes the files before git has them.
+    std::fs::remove_dir_all(&tree.folder).expect("deleted");
+    let not = running.look(&tree).await;
+    let is_failed = |not: &WorktreeError| matches!(not, WorktreeError::Failed(_));
+    assert!(not.as_ref().is_err_and(is_failed), "{not:?}");
+
+    let seen = ChangeId::of(b"seen before");
+    let not = running.throw_away(&tree, Some(&seen)).await;
+    assert!(not.as_ref().is_err_and(is_failed), "{not:?}");
+    running.throw_away(&tree, None).await.expect("gone");
+    assert_eq!(running.list().await, []);
 }
 
 #[tokio::test]

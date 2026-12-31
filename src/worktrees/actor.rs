@@ -276,6 +276,13 @@ impl Request for KeepAsBranch {
 pub struct ThrowAway {
     /// Which one.
     pub worktree: WorktreeId,
+    /// The change that the person looked at. When there is another by now,
+    /// nothing is deleted, and the answer is
+    /// [`WorktreeError::ChangedSince`].
+    ///
+    /// `None` where [`LookAtChange`] can't tell what there is, so that they
+    /// can still be rid of it. Where it can by now, the answer is the same.
+    pub change: Option<ChangeId>,
 }
 
 /// Reply to [`ThrowAway`].
@@ -648,11 +655,8 @@ impl WorktreesConfig {
                     Err(error) => Err(error.into()),
                 },
             }),
-            Asked::Throw(ThrowAway { worktree }) => Said::Thrown(ThrownAway {
-                result: match steps.about(&worktree) {
-                    Ok(mut about) => steps.away(&mut about).await,
-                    Err(error) => Err(error),
-                },
+            Asked::Throw(throw) => Said::Thrown(ThrownAway {
+                result: throw_away(steps, &throw).await,
             }),
             Asked::List(ListWorktrees { with_room }) => Said::Listed(WorktreesListed {
                 result: steps.list(with_room).await,
@@ -737,6 +741,17 @@ async fn looked(
         true => Ok(looked),
         false => Err(WorktreeError::ChangedSince),
     }
+}
+
+/// Deletes a worktree with the change that was looked at, and with no other.
+async fn throw_away(steps: &Steps, throw: &ThrowAway) -> Result<(), WorktreeError> {
+    let mut about = match (steps.look(&throw.worktree).await, &throw.change) {
+        (Ok(looked), Some(seen)) if looked.id == *seen => looked.about,
+        (Ok(_), _) => return Err(WorktreeError::ChangedSince),
+        (Err(_), None) => steps.about(&throw.worktree)?,
+        (Err(why), Some(_)) => return Err(why),
+    };
+    steps.away(&mut about).await
 }
 
 impl Steps {

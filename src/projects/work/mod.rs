@@ -188,7 +188,11 @@ pub enum Settle {
         message: String,
     },
     /// The change is gone for good.
-    ThrowAway,
+    ThrowAway {
+        /// What they looked at. `None` where [`LookAtTask`] can't tell what
+        /// there is, and for a task without a worktree.
+        change: Option<ChangeId>,
+    },
     /// There is nothing to merge. Refused with [`TaskError::HasChange`]
     /// where there is.
     Close,

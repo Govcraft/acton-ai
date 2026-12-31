@@ -335,8 +335,15 @@ impl Steps {
                 change
             }
         };
+        // What is left out goes with the worktree, so it is part of what the
+        // person decides about.
+        let seen = left_out
+            .iter()
+            .fold(format!("{from}\n{tree}\n"), |seen, one| {
+                format!("{seen}{one:?}\n")
+            });
         Ok(Looked {
-            id: ChangeId::of(format!("{from}\n{tree}\n").as_bytes()),
+            id: ChangeId::of(seen.as_bytes()),
             about,
             start,
             change,
