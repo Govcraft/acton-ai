@@ -1,16 +1,30 @@
 # Acton AI
 
-Acton AI is a Rust framework and CLI for building AI agents. Define tools as Rust functions or connect to a Model Context Protocol (MCP) server. Acton AI checks each tool request against your rules, runs allowed calls, and sends the results back to the model.
+**See how often your agent is right.** One good answer proves little. Acton AI runs the same turn again, holds every answer to your checks, and gives a pass rate that says how far off it can still be. Keep a turn as a test case, and [`acton-ai eval`](https://github.com/Govcraft/acton-ai/blob/main/docs/reference/cli.md#evaluate-a-job) can fail your build when a new prompt or model does worse.
 
-[Acton Reactive](https://govcraft.github.io/acton-reactive/) supervises each agent, prompt, and tool call. You can set tool timeouts, switch providers on failure, or let an [ESP32 control the agent loop](#run-the-agent-loop-on-an-esp32) while a host handles inference.
+<picture>
+  <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/Govcraft/acton-ai/main/docs/public/chat/chat-again-light.png">
+  <img src="https://raw.githubusercontent.com/Govcraft/acton-ai/main/docs/public/chat/chat-again-dark.png" alt="A terminal. The person types /again 5. The chat says the turn runs 5 more times, each on its own copy of the files, with tools running unasked because the sandbox refused a test write, and what it will cost. After /again go, five rows each say passed, then: 5 of 5 passed, pass rate 100.0%, 5 runs: the true rate may be as low as 57%." width="760">
+</picture>
 
-If you would rather chat in a window than in a terminal, [Acton AI Desktop](https://github.com/Govcraft/acton-ai-desktop) is an app on the same engine. It is an early version that you build from source.
+```sh
+cargo install acton-ai --locked
+acton-ai chat
+```
 
-[Guides](https://govcraft.github.io/acton-ai/) · [Rust API](https://docs.rs/acton-ai/) · [Examples](https://github.com/Govcraft/acton-ai/tree/main/examples) · [CLI downloads](https://github.com/Govcraft/acton-ai/releases/latest) · [Desktop app](https://github.com/Govcraft/acton-ai-desktop) · [Upgrade to 0.44](https://govcraft.github.io/acton-ai/docs/upgrading-to-0-44)
+The first run sets up a provider with you: Anthropic, OpenAI, your ChatGPT plan, Ollama, or any server that speaks OpenAI's API. There are also [builds for Linux, macOS and Windows](https://github.com/Govcraft/acton-ai/releases/latest).
+
+Acton AI is an agent in your terminal and a Rust framework, on one engine. Define tools as Rust functions or connect Model Context Protocol (MCP) servers. Each tool call is checked against your rules, and every run can leave a record of what the model was sent, what its tools did and what it cost. [Acton Reactive](https://govcraft.github.io/acton-reactive/) actors supervise each agent, prompt and tool call.
+
+Prefer a window? [Acton AI Desktop](https://github.com/Govcraft/acton-ai-desktop) is an early version of an app on the same engine.
+
+[Guides](https://govcraft.github.io/acton-ai/) · [Rust API](https://docs.rs/acton-ai/) · [Examples](https://github.com/Govcraft/acton-ai/tree/main/examples) · [CLI reference](https://github.com/Govcraft/acton-ai/blob/main/docs/reference/cli.md) · [CLI downloads](https://github.com/Govcraft/acton-ai/releases/latest) · [Desktop app](https://github.com/Govcraft/acton-ai-desktop) · [Upgrade to 0.44](https://govcraft.github.io/acton-ai/docs/upgrading-to-0-44)
+
+<sub>The reference on `main` describes the newest source, which is ahead of the latest release. Comparing several models in one `eval`, and projects whose agents work on tasks side by side, are in the source and not released yet.</sub>
 
 ## What the chat shows you
 
-`acton-ai chat` is an agent in your terminal, in your repository. It is built for the engineer who has to say why an answer was right, and whether it will be right again.
+`acton-ai chat` works in your repository. It is built for the engineer who has to say why an answer was right, and whether it will be right again.
 
 **A turn becomes a test.** After any turn, `/case` asks the model what a right answer must pass and checks this turn's answer against it. `/case keep` adds it to `cases.jsonl`, and `acton-ai eval chat --dataset cases.jsonl --approval auto` runs it like any other eval.
 
@@ -19,12 +33,7 @@ If you would rather chat in a window than in a terminal, [Acton AI Desktop](http
   <img src="https://raw.githubusercontent.com/Govcraft/acton-ai/main/docs/public/chat/chat-case-dark.png" alt="A terminal. The person types /case after a turn. The chat shows a case named refund-test-count with the check contains 4 tests and tools_called bash, and says this turn's answer passes it. The person types /case keep and the chat says the case was added to cases.jsonl and prints the eval command that runs it." width="760">
 </picture>
 
-**One answer is a sample.** `/again 5` runs the same turn five more times and holds every answer to the check. In a git repository each run works on its own copy of your files. The pass rate comes with how far off it can still be after that many runs.
-
-<picture>
-  <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/Govcraft/acton-ai/main/docs/public/chat/chat-again-light.png">
-  <img src="https://raw.githubusercontent.com/Govcraft/acton-ai/main/docs/public/chat/chat-again-dark.png" alt="A terminal. The person types /again 5. The chat says the turn runs 5 more times, each on its own copy of the files, with tools running unasked because the sandbox refused a test write, and what it will cost. After /again go, five rows each say passed, then: 5 of 5 passed, pass rate 100.0%, 5 runs: the true rate may be as low as 57%." width="760">
-</picture>
+**One answer is a sample.** `/again 5` runs the same turn five more times and holds every answer to the check. In a git repository each run works on its own copy of your files. The pass rate comes with how far off it can still be after that many runs. The picture at the top is one such run.
 
 **Every turn leaves a record.** The line under an answer says what the turn called, what you approved, how long it took and what it cost, in dollars when your config gives the provider a price and in tokens otherwise. `/receipt` shows the rest, and the record is a JSON file on your disk.
 
@@ -33,9 +42,9 @@ If you would rather chat in a window than in a terminal, [Acton AI Desktop](http
   <img src="https://raw.githubusercontent.com/Govcraft/acton-ai/main/docs/public/chat/chat-receipt-dark.png" alt="A terminal. A question about tests, two bash commands each approved by the person, and the answer. Under it one line: 2 tool calls, 2 you approved, 12 seconds, 6 cents, recorded. Then /receipt lists the turn's id, model, setup id, tools, tokens, cost against a 5 dollar cap, and the record file." width="760">
 </picture>
 
-<sub>Captured from the program itself, with a scripted model in place of a provider. The figures show the layout and are not measurements.</sub>
+<sub>These pictures and the one at the top are captured from the program itself, with a scripted model in place of a provider. The figures show the layout and are not measurements.</sub>
 
-The chat also lists [the pages an answer drew on](https://govcraft.github.io/acton-ai/#where-an-answer-came-from) and shows [what the model no longer has](https://govcraft.github.io/acton-ai/#what-the-model-lost) in a long conversation. Install the CLI as [below](#run-a-job-from-the-command-line) and run `acton-ai chat`: the first run sets up a provider with you.
+The chat also lists [the pages an answer drew on](https://govcraft.github.io/acton-ai/#where-an-answer-came-from) and shows [what the model no longer has](https://govcraft.github.io/acton-ai/#what-the-model-lost) in a long conversation.
 
 ## Try it locally
 
@@ -150,8 +159,8 @@ devices/agent/run.sh native
 
 ## Contributing and license
 
-See the [development setup](https://govcraft.github.io/acton-ai/docs/development-setup). Please [open an issue](https://github.com/Govcraft/acton-ai/issues) to discuss substantial changes before sending a pull request.
+[CONTRIBUTING.md](https://github.com/Govcraft/acton-ai/blob/main/CONTRIBUTING.md) says how to build and test, and what a pull request needs. Report a security problem [privately](https://github.com/Govcraft/acton-ai/blob/main/SECURITY.md).
 
-The [acton-ai crate](https://crates.io/crates/acton-ai) is published under the [MIT license](https://github.com/Govcraft/acton-ai/blob/main/LICENSE-MIT).
+Acton AI is under the [MIT license](https://github.com/Govcraft/acton-ai/blob/main/LICENSE-MIT).
 
 A built binary contains two crates under the [Mozilla Public License 2.0](https://www.mozilla.org/MPL/2.0/), both unchanged. Their source is on crates.io: [nucleo-matcher](https://crates.io/crates/nucleo-matcher) and [option-ext](https://crates.io/crates/option-ext).
