@@ -344,7 +344,11 @@ pub(super) mod tests {
         let (_host, mut runtime) = ActorHost::launch().await.expect("the actors start");
         let clipboard = Clipboard::reading(&mut runtime, || {
             static ASKED: AtomicBool = AtomicBool::new(false);
-            assert!(ASKED.swap(true, Ordering::SeqCst), "the first breaks off");
+            if !ASKED.swap(true, Ordering::SeqCst) {
+                // Without a backtrace, which can take a slow machine longer
+                // than a clipboard gets.
+                std::panic::resume_unwind(Box::new("the first breaks off"));
+            }
             Ok(copied("copied picture"))
         });
         let clipboard = clipboard.await;

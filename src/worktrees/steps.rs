@@ -134,6 +134,7 @@ impl Steps {
             too_large: Vec::new(),
             not_copied: Vec::new(),
             is_partial: false,
+            lost_files: false,
             rests_since: None,
             goes: false,
         };
@@ -213,6 +214,8 @@ impl Steps {
         let start = about.start.clone().ok_or(WorktreeError::NoSuchWorktree)?;
         if !self.has_files(&about) {
             let commit = about.change.clone().unwrap_or_else(|| start.clone());
+            // This takes files away only from one that rests.
+            about.lost_files |= !about.is_partial && about.rests_since.is_none();
             self.partly(&mut about, true)?;
             self.drop_files(id).await?;
             match about.own.clone().filter(|own| own.is_dir()) {
@@ -571,6 +574,7 @@ impl Steps {
                 false => top.join(&about.inside),
             },
             has_files: self.has_files(about),
+            lost_files: about.lost_files,
             top,
             made_from: about.top.join(&about.inside),
             branch: about.branch.clone(),

@@ -7,8 +7,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use acton_ai::agents::{AgentFile, AgentFolders, AgentKeeper, SaveAgent, SaveAgentTo};
+use acton_ai::agreements::Agreements;
 use acton_ai::approval::desk::Answer;
 use acton_ai::config::{ActonAIConfig, SandboxFileConfig};
+use acton_ai::instructions::{AnswerAbout, InstructionFilesConfig};
 use acton_ai::memory::{DeleteSession, InitMemoryStore, MemoryStore, PersistenceConfig};
 use acton_ai::prelude::*;
 use acton_ai::projects::work::{
@@ -201,6 +203,8 @@ impl Machine {
         };
         let (tasks, worktrees) = (root.join("tasks"), root.join("worktrees"));
         let config = WorkConfig::new(&ai, config, &store, &agents, tasks, worktrees);
+        let answers = Agreements::spawn(&mut runtime, root.join("agreed.jsonl")).await;
+        let config = config.instructions(InstructionFilesConfig::new(answers));
         let work = ProjectWork::start(&config.adding(adds), &project).await;
         App {
             ai,
@@ -720,5 +724,33 @@ async fn whoever_waits_for_a_task_hears_that_the_person_leaves() {
     let (opened, left) = tokio::join!(app.open(2), app.work.ask(LeaveProject));
     assert_eq!(opened.err(), Some(TaskError::Stopping));
     left.expect("it answers");
+    app.ends().await;
+}
+
+#[tokio::test]
+async fn the_person_answers_about_the_instruction_files_of_a_task() {
+    let machine = Machine::new();
+    std::fs::write(machine.shop().join("AGENTS.md"), "Use tabs.\n").expect("written");
+    let app = machine.app(|_| {}).await;
+    app.hand_out(None, "hello").await.expect("handed out");
+    let asks = |view: &ProjectView| view.task(1).is_some_and(|one| one.now == TaskNow::Asks(1));
+    app.once(asks).await;
+    let runs = app.open(1).await.expect("it is open");
+    let shown = runs.session.view().asked_files[0].clone();
+    // It is the project's own file, and not the copy in the worktree.
+    assert_eq!(shown.path.parent(), Some(machine.shop().as_path()));
+
+    let given = runs.instructions;
+    let given = given.expect("the agents are given such files");
+    let view = given.view.borrow().clone();
+    let asked = view.next().expect("one is asked about");
+    assert_eq!(&*asked.text, "Use tabs.\n");
+    let answer = acton_ai::agreements::Answer::Use;
+    let taken = given.files.ask(AnswerAbout { shown, answer }).await;
+    taken.expect("it answers").result.expect("it is kept");
+    app.answered(1).await;
+    let asked = machine.model.asked.lock().expect("a lock").clone();
+    let (system, _) = asked.last().expect("it was asked");
+    assert!(system.contains("Use tabs."), "{system}");
     app.ends().await;
 }
