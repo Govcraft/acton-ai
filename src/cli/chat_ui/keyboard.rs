@@ -97,6 +97,9 @@ fn reads_with(mut keys: Keys, mut reads: Reads, screen: &ActorHandle) {
                 reads = back;
             }
         }
+        // The screen's end waits for this task, so the next question on the
+        // terminal gets all that is typed.
+        keys.end().await;
     });
 }
 

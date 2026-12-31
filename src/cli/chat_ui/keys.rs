@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use acton_reactive::prelude::runtime::sync::CancellationToken;
 use crossterm::event::Event;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 /// The most events that are handed over at once.
 const AT_ONCE: usize = 4096;
@@ -23,6 +23,10 @@ const AT_ONCE: usize = 4096;
 /// How long a thread that waits for a key takes at most to see that it is
 /// told to stop.
 const LOOKS_UP: Duration = Duration::from_millis(50);
+
+/// How long the end of the reading is waited for. The library may not return
+/// from a terminal that is gone, and leaving does not depend on it.
+const ENDS_WITHIN: Duration = Duration::from_secs(2);
 
 /// Where the keys come from.
 pub(super) trait Source: Send + 'static {
@@ -72,6 +76,8 @@ pub(super) struct Keys {
     typed: mpsc::UnboundedReceiver<Typed>,
     /// Stops the thread. `None` while it does not read.
     reading: Option<CancellationToken>,
+    /// Nothing is ever sent on it: it closes when the thread has ended.
+    ended: Option<oneshot::Receiver<()>>,
 }
 
 impl Keys {
@@ -86,7 +92,11 @@ impl Keys {
         // it ends, and the library may not return from a terminal that is
         // gone.
         let thread = std::thread::Builder::new().name("keys".to_string());
-        let thread = thread.spawn(move || reads(source, &begun, &hands_over));
+        let (ends, ended) = oneshot::channel::<()>();
+        let thread = thread.spawn(move || {
+            let _ends = ends;
+            reads(source, &begun, &hands_over);
+        });
         if let Err(error) = thread {
             tracing::warn!(%error, "the keys can't be read");
         }
@@ -94,6 +104,7 @@ impl Keys {
             begin,
             typed,
             reading: None,
+            ended: Some(ended),
         }
     }
 
@@ -141,8 +152,23 @@ impl Keys {
     }
 }
 
+impl Keys {
+    /// Ends the reading for good. Once this returns, nothing here takes what
+    /// is typed from whoever reads the terminal next.
+    pub(super) async fn end(mut self) {
+        let ended = self.ended.take();
+        drop(self);
+        let Some(ended) = ended else { return };
+        if tokio::time::timeout(ENDS_WITHIN, ended).await.is_err() {
+            tracing::warn!("the terminal is still being read");
+        }
+    }
+}
+
 impl Drop for Keys {
     fn drop(&mut self) {
+        // First, so that the thread knows that nobody would get what it reads.
+        self.typed.close();
         if let Some(reading) = &self.reading {
             reading.cancel();
         }
@@ -270,6 +296,21 @@ mod tests {
         waited.recv().await.expect("the thread reads");
         come.send(Some('a')).expect("the thread waits for it");
         assert_eq!(events(keys.next().await), [press('a')]);
+    }
+
+    #[tokio::test]
+    async fn it_has_ended_only_when_nothing_reads_any_more() {
+        let (mut keys, mut waited, come) = told();
+        assert!(keys.next().now_or_never().is_none());
+        waited.recv().await.expect("the thread reads");
+        let mut ends = pin!(keys.end());
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+            assert!(ends.as_mut().now_or_never().is_none(), "it reads still");
+        }
+        come.send(None).expect("the thread waits for it");
+        ends.await;
+        assert!(waited.recv().await.is_none(), "the thread is gone");
     }
 
     #[tokio::test]
