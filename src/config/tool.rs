@@ -34,7 +34,7 @@
 //! - The person agreed to go from one value to another. When the setting
 //!   is no longer at the value they were shown, the change is not made.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
