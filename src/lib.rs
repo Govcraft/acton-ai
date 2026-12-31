@@ -137,6 +137,7 @@ pub mod tools;
 pub mod types;
 
 pub mod skills;
+pub mod worktrees;
 
 /// Re-export of the [`schemars`] crate that generated schemas are built with.
 ///

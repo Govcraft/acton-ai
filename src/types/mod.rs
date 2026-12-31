@@ -1,13 +1,14 @@
 //! Core type definitions for the Acton-AI framework.
 //!
 //! This module contains all domain-specific types including:
-//! - Identity types (AgentFileId, AgentId, BatchId, CheckId, CheckRequestId, CheckpointId, CommandId, ConversationId, CorrelationId, MemoryId, MessageId, NewChatId, SetupId, TaskId, TrailId, TurnId, ToolName)
+//! - Identity types (AgentFileId, AgentId, BatchId, ChangeId, CheckId, CheckRequestId, CheckpointId, CommandId, ConversationId, CorrelationId, MemoryId, MessageId, NewChatId, SetupId, TaskId, TrailId, TurnId, ToolName, WorktreeId)
 //! - Configuration types
 //! - State enumerations
 
 mod agent_file_id;
 mod agent_id;
 mod batch_id;
+mod change_id;
 mod check_id;
 mod check_request_id;
 mod checkpoint_id;
@@ -28,10 +29,12 @@ mod tool_call_id;
 mod tool_name;
 mod trail_id;
 mod turn_id;
+mod worktree_id;
 
 pub use agent_file_id::{AgentFileId, InvalidAgentFileId};
 pub use agent_id::{AgentId, InvalidAgentId};
 pub use batch_id::{BatchId, InvalidBatchId};
+pub use change_id::{ChangeId, InvalidChangeId};
 pub use check_id::{CheckId, InvalidCheckId};
 pub use check_request_id::{CheckRequestId, InvalidCheckRequestId};
 pub use checkpoint_id::{CheckpointId, InvalidCheckpointId};
@@ -52,3 +55,4 @@ pub use tool_call_id::{InvalidToolCallId, ToolCallId};
 pub use tool_name::{InvalidToolName, ToolName};
 pub use trail_id::{InvalidTrailId, TrailId};
 pub use turn_id::{InvalidTurnId, TurnId};
+pub use worktree_id::{InvalidWorktreeId, WorktreeId};

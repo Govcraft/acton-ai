@@ -644,7 +644,7 @@ Name the line and the input that breaks it.
 
 **In an open chat,** `/agent` lists the agents and marks the one that answers. `/agent reviewer` runs the chat as that one from your next message, and `/agent none` puts it back on what it was on before. The status row shows the agent's name before the model. (`/agents` is another command: it asks about the project's instruction files again.)
 
-A model goes on in the manner of the answers it reads, whatever its instructions say by then. So when the chat has answers already, the first message after such a change has a short note before it that says who answers from here on. It is sent once, `/history` lists it as a note, and it never counts as something you said.
+A model goes on in the manner of the answers it reads, whatever its instructions say by then. So when the chat has answers already, the first message after such a change has a short note before it that says who answers from here on. It is sent once, `/history` lists it as a note, and it never counts as something you said. A model can still fall back into the manner of an agent that has left the chat. A new chat is the clean way.
 
 **Where agents are kept.** Yours are in `~/.agents/agents`, and count in every project. A project's are in its `.agents/agents`, from the folder you are in up to the root of its checkout. `agent new --project` puts one there. You and a project can each have one of the same name. Yours is used then, and `agent list` names the other.
 
