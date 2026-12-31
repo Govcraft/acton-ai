@@ -626,7 +626,7 @@ fn chosen(
     providers: &[ProviderInfo],
 ) -> Result<ConversationSettings, NotChosen> {
     let mut own = own.clone();
-    let brings_a_model = matches!(choose.choice, ConversationChoice::Agent(Some(_)));
+    let is_agent = matches!(choose.choice, ConversationChoice::Agent(_));
     let named = |name: &str| providers.iter().find(|provider| provider.name == name);
     if choose.follows {
         // The runtime knows where a provider sends to.
@@ -653,9 +653,11 @@ fn chosen(
             }
         }
     }
-    // An agent can bring one that is still to be added. What it takes is not
-    // known yet.
-    if brings_a_model && matches!(own.opens_on(&Finds::new(providers)), OpensOn::ToAdd { .. }) {
+    // An agent can bring a model that is still to be added, and what that
+    // takes is not known yet. Its own provider is there. The one that the
+    // chat is back on can be gone, and then the chat says so.
+    let opens_on = own.opens_on(&Finds::new(providers));
+    if is_agent && !matches!(opens_on, OpensOn::Chosen(_) | OpensOn::Default) {
         return Ok(own);
     }
     let on = match own.provider() {

@@ -65,6 +65,44 @@ struct Kept {
     reasoning_effort: Option<ReasoningEffort>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     temperature: Option<f64>,
+    /// What the conversation was on before its agent brought a provider.
+    /// `None` when the provider in force is no agent's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    provider_before: Option<ProviderBefore>,
+    /// The same of the effort, which an agent with a provider replaces too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    effort_before: Option<EffortBefore>,
+}
+
+/// A provider that an agent's own took the place of.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+struct ProviderBefore {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    hosted_at: Option<String>,
+}
+
+/// An effort that an agent's own took the place of.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+struct EffortBefore {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    level: Option<ReasoningEffort>,
+}
+
+impl Kept {
+    /// Takes the agent away and puts back what it had replaced. What the
+    /// person chose since stays.
+    fn without_agent(&mut self) {
+        self.agent = None;
+        if let Some(before) = self.provider_before.take() {
+            self.provider = before.name;
+            self.provider_hosted_at = before.hosted_at;
+        }
+        if let Some(before) = self.effort_before.take() {
+            self.reasoning_effort = before.level;
+        }
+    }
 }
 
 /// A value for one of the settings a conversation can have for itself.
@@ -79,15 +117,18 @@ pub enum ConversationChoice {
     /// How varied the model's wording is.
     Temperature(Option<f64>),
     /// Who the conversation runs as. The agent's provider and effort become
-    /// the conversation's own with it, and without one of its own it is on
-    /// the configuration's. The person can choose another afterwards.
+    /// the conversation's own with it, and the person can choose another
+    /// afterwards. An agent that names no provider says nothing about where
+    /// the conversation goes, so it stays where it was before any agent. The
+    /// same holds for the effort, but an effort chosen for one model is not
+    /// used with an agent's other one.
     ///
     /// The conversation keeps the agent as it is given here. A change to its
     /// file reaches the conversation when it is chosen again. So give one
     /// that [may be used](crate::agents::AgentList::get).
     ///
-    /// `None` runs it as nobody in particular, and takes back what came with
-    /// the agent.
+    /// `None` runs it as nobody in particular, on what it was on before the
+    /// agent.
     Agent(Option<Box<AgentFile>>),
 }
 
@@ -450,10 +491,12 @@ impl ConversationSettings {
             ConversationChoice::Provider(provider) => {
                 self.kept.provider = None;
                 self.kept.provider_hosted_at = None;
+                self.kept.provider_before = None;
                 self.asked_provider = provider.map(|provider| provider.name);
             }
             ConversationChoice::Effort(level) => {
                 self.kept.reasoning_effort = None;
+                self.kept.effort_before = None;
                 self.asked.reasoning_effort = level;
             }
             ConversationChoice::Temperature(value) => {
@@ -474,38 +517,44 @@ impl ConversationSettings {
                     Some(provider) => (Some(provider.name), provider.hosted_at),
                     None => (None, None),
                 };
+                self.kept.provider_before = None;
+                // It was chosen for the model from before.
+                if let Some(before) = &mut self.kept.effort_before {
+                    before.level = None;
+                }
             }
             ConversationChoice::Effort(level) => {
                 self.asked.reasoning_effort = None;
                 self.kept.reasoning_effort = level;
+                self.kept.effort_before = None;
             }
             ConversationChoice::Temperature(value) => {
                 self.asked.temperature = None;
                 self.kept.temperature = value;
             }
             ConversationChoice::Agent(Some(agent)) => {
-                self.asked_provider = None;
-                self.asked.reasoning_effort = None;
-                self.kept.provider.clone_from(&agent.provider);
-                self.kept.provider_hosted_at = None;
-                self.kept.reasoning_effort = agent.effort;
+                self.kept.without_agent();
+                if let Some(name) = &agent.provider {
+                    let asked = self.asked_provider.take();
+                    let kept = self.kept.provider.replace(name.clone());
+                    self.kept.provider_before = Some(ProviderBefore {
+                        hosted_at: self.kept.provider_hosted_at.take(),
+                        name: kept.or(asked),
+                    });
+                }
+                if agent.provider.is_some() || agent.effort.is_some() {
+                    let asked = self.asked.reasoning_effort.take();
+                    let level = self.kept.reasoning_effort.or(asked);
+                    self.kept.effort_before = Some(EffortBefore { level });
+                    self.kept.reasoning_effort = agent.effort;
+                }
                 self.kept.agent = Some(AgentFile {
                     // They mean nothing here, and are not kept.
                     unknown: Vec::new(),
                     ..*agent
                 });
             }
-            ConversationChoice::Agent(None) => {
-                if let Some(was) = self.kept.agent.take() {
-                    if was.provider.is_some() && was.provider == self.kept.provider {
-                        self.kept.provider = None;
-                        self.kept.provider_hosted_at = None;
-                    }
-                    if was.effort == self.kept.reasoning_effort {
-                        self.kept.reasoning_effort = None;
-                    }
-                }
-            }
+            ConversationChoice::Agent(None) => self.kept.without_agent(),
         }
         self.kept != before
     }
@@ -539,6 +588,13 @@ impl ConversationSettings {
             let there = there.or_else(|| finds.answering(&finds.further_model(name)?));
             let there = there.ok_or_else(|| NotChosen::NoProvider { name: name.clone() })?;
             self.kept.provider_hosted_at = there.location.hosted_host().map(str::to_string);
+        } else if let Some(effort) = agent.effort {
+            let on = match self.provider() {
+                Some(name) => provider_called(name, providers),
+                None => providers.iter().find(|provider| provider.is_default),
+            };
+            on.map_or(Ok(()), |on| on.check_effort(effort))
+                .map_err(unfit)?;
         }
         Ok(self)
     }
@@ -1243,10 +1299,51 @@ mod tests {
         moved.keep(ConversationChoice::provider(&providers[0]));
         moved.keep(ConversationChoice::Agent(None));
         assert_eq!(moved.provider(), Some("local"));
+    }
 
-        // One that names no provider is on whichever answers.
-        let plain = moved.running_as(&agent(None, None), &providers);
-        assert_eq!(plain.expect("nothing is missing").provider(), None);
+    /// Somebody who talks to a model of their own must not be sent to the
+    /// default by an agent that says nothing about a provider.
+    #[test]
+    fn an_agent_that_names_no_provider_leaves_the_conversation_where_it_was() {
+        let here = provider("local", false, ProviderLocation::ThisMachine);
+        let away = provider("away", true, hosted());
+        let providers = [here, away];
+        let mut start = ConversationSettings::default();
+        start.keep(ConversationChoice::provider(&providers[0]));
+        start.keep(ConversationChoice::Effort(Some(ReasoningEffort::Low)));
+        let run = |own: &ConversationSettings, agent: &AgentFile| {
+            let own = own.clone().running_as(agent, &providers);
+            own.expect("nothing is missing")
+        };
+        let on = |own: &ConversationSettings| {
+            let effort = own.sampling().reasoning_effort;
+            (own.provider().map(str::to_string), effort)
+        };
+        let local = Some("local".to_string());
+        let low = Some(ReasoningEffort::Low);
+
+        let plain = run(&start, &agent(None, None));
+        assert_eq!(on(&plain), (local.clone(), low));
+        // Also after another agent had moved it, and after it was saved.
+        let moved = run(&start, &agent(Some("away"), None));
+        assert_eq!(on(&moved), (Some("away".to_string()), None));
+        let moved = ConversationSettings::read(moved.written().as_deref());
+        assert_eq!(on(&run(&moved, &agent(None, None))), (local.clone(), low));
+        let mut back = moved.clone();
+        back.keep(ConversationChoice::Agent(None));
+        assert_eq!(back, start);
+        // An effort that was chosen for one model does not go to another.
+        let mut by_hand = moved;
+        by_hand.keep(ConversationChoice::provider(&providers[1]));
+        by_hand.keep(ConversationChoice::Agent(None));
+        assert_eq!(on(&by_hand), (Some("away".to_string()), None));
+
+        // What a flag asked for counts as well.
+        let asked = ConversationSettings::default();
+        let asked = asked.asked_for(local.clone(), SamplingParams::default());
+        assert_eq!(run(&asked, &agent(None, None)).provider(), Some("local"));
+        let moved = run(&asked, &agent(Some("away"), None));
+        assert_eq!(run(&moved, &agent(None, None)).provider(), Some("local"));
     }
 
     #[test]

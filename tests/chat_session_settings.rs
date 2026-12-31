@@ -1228,6 +1228,36 @@ async fn a_chat_runs_as_an_agent_with_its_model_tools_and_instructions() {
     assert_eq!(request["reasoning_effort"], serde_json::Value::Null);
 }
 
+/// The person moved the chat, and an agent that says nothing about a model is
+/// no reason to send it back to the default.
+#[tokio::test]
+async fn an_agent_that_names_no_provider_leaves_the_chat_where_the_person_moved_it() {
+    let one = MockServer::start(vec![Round::text("Small.")]).await;
+    let other = MockServer::start(vec![Round::text("Noted."), Round::text("Again.")]).await;
+    let folder = tempfile::tempdir().expect("a folder");
+    let app = App::new(&two(&one, &other), &folder).await;
+    let session = app.open().await;
+    let moved = choose(&session, provider(&app.ai, "other")).await;
+    assert_eq!(moved, ChoiceMade::Kept);
+
+    let notes = AgentFile::new("notes", "Keeps notes.");
+    let reviewer = ConversationChoice::agent(&reviewer("one"));
+    for (choices, says) in [
+        (vec![ConversationChoice::agent(&notes)], 2),
+        (vec![reviewer, ConversationChoice::agent(&notes)], 4),
+    ] {
+        for choice in choices {
+            assert_eq!(choose(&session, choice).await, ChoiceMade::Kept);
+        }
+        say(&session, "write this down").await;
+        let by = answered(&session, says).await.answered_by;
+        let by = by.expect("it says so");
+        assert_eq!(by.provider, "other");
+        assert_eq!(by.agent.as_deref(), Some("notes"));
+    }
+    assert_eq!(one.requests().len(), 0);
+}
+
 /// Nothing goes to another model than the agent's unasked.
 #[tokio::test]
 async fn an_agent_whose_provider_is_not_there_is_not_run_on_another() {
