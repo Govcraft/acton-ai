@@ -102,6 +102,9 @@ async fn the_file_tools_keep_to_what_is_left_open() {
     assert!(held.closed.contains(&sign_in), "{held:?}");
     assert!(held.shielded.contains(&home.join("app")), "{held:?}");
     assert!(held.unwritable.contains(&settings), "{held:?}");
+    if let Some(agents) = acton_ai::agents::own_folder() {
+        assert!(held.unwritable.contains(&agents), "{held:?}");
+    }
     assert_eq!(held.confinement, Confinement::None);
     ai.shutdown().await.unwrap();
 }

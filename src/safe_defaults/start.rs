@@ -263,8 +263,9 @@ impl ActonAIBuilder {
     ///    [`SafeStart::sign_in`] to all built-in tools;
     /// 2. has the file tools refuse what the person agreed to, and the
     ///    application's own files;
-    /// 3. has the file tools leave the person's configuration files and
-    ///    their skills in `~/.agents/skills` as they are;
+    /// 3. has the file tools leave the person's configuration files, their
+    ///    skills in `~/.agents/skills` and their agents in
+    ///    `~/.agents/agents` as they are;
     /// 4. works out whether every shell command has to be put to the
     ///    person, and holds the approval desk to it;
     /// 5. tells the model the date, unless the configuration says not to.
@@ -331,6 +332,11 @@ impl ActonAIBuilder {
             .chain(placed(start.settings))
         {
             builder = builder.keep_tools_from_changing(file);
+        }
+        // Their own agents run without a question, with the provider and
+        // the tools that their file names.
+        if let Some(agents) = crate::agents::own_folder() {
+            builder = builder.keep_tools_from_changing(agents);
         }
         builder.start = AtLaunch {
             asked,
