@@ -141,11 +141,24 @@ pub mod refusal {
     /// unless another does better in such a replay.
     pub(crate) fn declined_saying(tool: &str, words: &str) -> String {
         format!(
-            "This `{tool}` call did not run and changed nothing: the user said no to it as it \
-             was, and told you what to do instead. Their message is below. Follow it now and go \
+            "This `{tool}`{SAID_NO}, and told you what to do instead. Their message is below. Follow it now and go \
              on with the task, making a new, changed call where one is needed. They are asked \
              about each call.\n\nThe user's message: {words}"
         )
+    }
+
+    /// The person said no to something that a project's coordinator wanted to
+    /// start, without a word why.
+    pub(crate) const NOT_STARTED: &str =
+        "The user said no to this, so nothing was started. Don't ask for the same again.";
+
+    const SAID_NO: &str = " call did not run and changed nothing: the user said no to it as it was";
+
+    /// Whether what a tool returned says that the person was asked by the
+    /// tool itself and said no.
+    pub(crate) fn is_a_no(returned: &str) -> bool {
+        returned == NOT_STARTED
+            || (returned.starts_with("This `") && returned.contains(&format!("`{SAID_NO}")))
     }
 
     /// The model sent again, in the same turn, the call the person had just

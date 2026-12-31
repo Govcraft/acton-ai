@@ -434,7 +434,8 @@ impl App {
         given.expect("it answers").result.expect("it is kept")
     }
 
-    /// Writes something else into the project's file.
+    /// Writes something else into the project's file, and waits until who has
+    /// its tasks has heard of it.
     pub async fn changes(&self, change: impl FnOnce(&mut ProjectFile)) {
         let looked = self.projects.ask(LookAtProjects).await;
         let found = looked.expect("it answers").now;
@@ -444,6 +445,11 @@ impl App {
         let text = project.written_into(&found.text).expect("written");
         let to = SaveProjectTo::Over(found.shown);
         let saved = self.projects.ask(SaveProject { to, text }).await;
-        saved.expect("it answers").result.expect("it is saved");
+        let saved = saved.expect("it answers").result.expect("it is saved");
+        let is_heard = |view: &ProjectView| {
+            let known = view.project.as_ref();
+            known.is_some_and(|known| known.text == saved.text)
+        };
+        self.once(is_heard).await;
     }
 }

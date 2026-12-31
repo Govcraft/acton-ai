@@ -15,7 +15,8 @@ use super::super::reports::{
 use super::super::steps::{coordinator, Coordinates};
 use super::super::task::COORDINATOR;
 use super::*;
-use crate::session::chat::{Stop, TasksHaveNews};
+use crate::session::chat::{TasksHaveNews, TasksStopped};
+use crate::types::ConversationId;
 
 /// How long the coordinator waits for more answers before it goes on, so
 /// that those which come close together are one turn.
@@ -24,6 +25,9 @@ const GOES_ON_AFTER: Duration = Duration::from_secs(1);
 /// The coordinator's chat, beside what it may start.
 #[derive(Debug, Default)]
 pub(super) struct Hears {
+    /// The conversation that was told all this. Another one begins when
+    /// somebody deleted the chat.
+    told_in: Option<ConversationId>,
     /// What it was told last of each task. One that went to work since isn't
     /// here.
     knows: BTreeMap<u32, String>,
@@ -107,24 +111,34 @@ impl ProjectWork {
             .collect()
     }
 
-    /// How many answers wait for the coordinator to go on by itself. None
-    /// when it may not.
-    fn has_to_go_on(&self) -> usize {
+    /// What the coordinator goes on for by itself and has not been told yet.
+    /// None when it may not go on.
+    fn answers_to_hear(&self) -> Vec<News> {
         let Some(own) = &self.tasks.coordinator else {
-            return 0;
+            return Vec::new();
         };
         // The person stopped its last answer.
         let is_quiet = own.task.stage == TaskStage::Stopped;
-        let is_free = own.now == TaskNow::Open && self.leaving.is_empty();
+        let is_here = own.runs.is_some() && self.leaving.is_empty();
         // Where a request is refused anyway, or the person wants quiet, the
         // news waits for them.
-        if !is_free || is_quiet || self.lead.is_stopped() || self.is_used_up() {
+        if !is_here || is_quiet || self.lead.is_stopped() || self.is_used_up() {
+            return Vec::new();
+        }
+        let news = self.news().into_iter();
+        news.filter(|news| news.wakes).collect()
+    }
+
+    /// How many answers wait for the coordinator to go on by itself. None
+    /// while it answers.
+    fn has_to_go_on(&self) -> usize {
+        let own = self.tasks.coordinator.as_ref();
+        if own.is_none_or(|own| own.now != TaskNow::Open) {
             return 0;
         }
         let woke = |news: &News| self.hears.woke.get(&news.report.task) == Some(&news.known_by);
-        let news = self.news();
-        let waits = news.iter().filter(|news| news.wakes && !woke(news));
-        waits.count()
+        let waits = self.answers_to_hear().into_iter();
+        waits.filter(|news| !woke(news)).count()
     }
 
     /// Has nothing that is news now make the coordinator go on by itself.
@@ -142,6 +156,7 @@ impl ProjectWork {
             agent: own.task.agent.clone(),
             provider: own.task.provider.clone(),
             spending: self.used_by(own),
+            goes_on: !self.answers_to_hear().is_empty(),
         })
     }
 }
@@ -199,7 +214,6 @@ pub(super) fn handlers(work: &mut ManagedActor<Idle, ProjectWork, Supervising>) 
                 return answer(actor, asker, opened);
             }
         };
-        let is_new = task.conversation.is_none();
         let model = &mut actor.model;
         if model
             .tasks
@@ -207,15 +221,8 @@ pub(super) fn handlers(work: &mut ManagedActor<Idle, ProjectWork, Supervising>) 
             .as_ref()
             .is_none_or(|own| own.child.is_none())
         {
-            if is_new {
-                // It begins with what comes from now on, and can look at the
-                // rest.
-                let news = model.news().into_iter();
-                let knows = news.map(|news| (news.report.task, news.known_by));
-                model.hears.knows.extend(knows);
-            } else {
-                model.hears.knows.clone_from(&task.knows);
-            }
+            model.hears.knows.clone_from(&task.knows);
+            model.hears.told_in.clone_from(&task.conversation);
             // Nothing begins by itself because a program was started.
             model.lets_news_wait();
         }
@@ -231,9 +238,6 @@ pub(super) fn handlers(work: &mut ManagedActor<Idle, ProjectWork, Supervising>) 
         own.agreed = agreed;
         own.task = task;
         begin(actor, COORDINATOR);
-        if is_new {
-            keeps(actor);
-        }
         actor.model.publish();
     });
     work.mutate_on_sync::<ReportsForTurn>(|actor, ctx| {
@@ -280,6 +284,25 @@ pub(super) fn handlers(work: &mut ManagedActor<Idle, ProjectWork, Supervising>) 
     });
 }
 
+/// The coordinator's chat is open. A new one begins with what comes from now
+/// on, and can look at the rest.
+pub(super) fn is_open(actor: &mut Work) {
+    let model = &mut actor.model;
+    let own = model.tasks.coordinator.as_ref();
+    let Some(now) = own.and_then(|own| own.task.conversation.clone()) else {
+        return;
+    };
+    if model.hears.told_in.replace(now.clone()) == Some(now) {
+        return;
+    }
+    model.hears.knows.clear();
+    let news = model.news().into_iter();
+    let knows = news.map(|news| (news.report.task, news.known_by));
+    model.hears.knows = knows.collect();
+    model.lets_news_wait();
+    keeps(actor);
+}
+
 /// Sees to what the coordinator hears, after anything changed.
 pub(super) fn hears(actor: &mut Work) {
     let model = &mut actor.model;
@@ -319,14 +342,8 @@ pub(super) fn stops_answering(actor: &Work) {
         return;
     };
     actor.handle().tracker().spawn(async move {
-        let row = runs
-            .session
-            .view()
-            .turn
-            .as_ref()
-            .map(|turn| turn.row.clone());
-        if let (Some(row), Some(chat)) = (row, runs.session.running().await) {
-            chat.send(Stop { row }).await;
+        if let Some(chat) = runs.session.running().await {
+            chat.send(TasksStopped).await;
         }
     });
 }

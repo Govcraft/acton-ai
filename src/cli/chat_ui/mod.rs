@@ -27,6 +27,7 @@ mod live;
 mod markdown;
 mod painter;
 mod pictures;
+pub(crate) mod project;
 mod question;
 mod receipt;
 pub mod render;
@@ -87,12 +88,14 @@ use crate::session::view::View;
 use self::chats::{Another, TakeAnother};
 use self::clipboard::{Clipboard, CopiedRead, NoPicture, ReadCopied, ANSWERS};
 use self::line::{Ask, LineChats, Next, Turns};
+pub(crate) use self::project::{ProjectSide, TaskSaid};
 pub use self::screen::Facts;
 use self::screen::{NO_PLAN, NO_PLAN_YET};
 use self::skills::Skills;
+pub use self::slash::Place;
 use self::style::Theme;
 use crate::input::{PlanWords, SavedUnsent, Unsent};
-use crate::projects::work::StopTask;
+use crate::projects::work::{LeaveProject, StopTask};
 use crate::tools::present_plan::GO_AHEAD;
 
 /// Options bag for [`run`]. Passing a struct keeps the signature stable as
@@ -138,6 +141,9 @@ pub struct RunOptions {
     pub(crate) others: Option<chats::Finding>,
     /// What went wrong as the chat was changed, in sentences.
     pub(crate) trouble: Vec<String>,
+    /// The project, in the chat with its coordinator. Only the pinned chat
+    /// shows it.
+    pub(crate) project: Option<ProjectSide>,
 }
 
 /// The chat that a screen shows.
@@ -157,7 +163,9 @@ pub(crate) enum TheChat {
 #[derive(Debug)]
 pub(crate) struct Leave {
     pub(crate) work: ActorHandle,
-    pub(crate) task: u32,
+    /// The task whose chat it is. `None` for the coordinator's, with which
+    /// the whole project is left.
+    pub(crate) task: Option<u32>,
 }
 
 /// The chat on the screen.
@@ -195,7 +203,10 @@ impl OnScreen {
             _ if is_cut_off => self.session.cut_off(CHAT_SAVES_WITHIN).await,
             None => self.session.close(CLOSE_LIMIT).await,
             Some(Leave { work, task }) => {
-                work.send(StopTask { number: task }).await;
+                match task {
+                    Some(number) => work.send(StopTask { number }).await,
+                    None => work.send(LeaveProject).await,
+                }
                 let closed = self.session.closed();
                 match runtime::time::timeout(CLOSE_LIMIT * 2, closed).await {
                     Ok(view) => view,
@@ -449,7 +460,7 @@ pub(crate) async fn run(
         typed,
         render_markdown,
         facts: Facts {
-            workspace, task, ..
+            workspace, place, ..
         },
         settings,
         agents,
@@ -466,6 +477,8 @@ pub(crate) async fn run(
         went_back: _,
         others,
         mut trouble,
+        // A project's chat opens on the screen only.
+        project: _,
     } = options;
 
     let on_screen = chat.begin(ai).await?;
@@ -497,7 +510,7 @@ pub(crate) async fn run(
     let earlier = earlier.unwrap_or_default();
     let unsent = not_sent(typed.as_ref(), &mut trouble).await;
     let skills = Skills::of(ai);
-    let mut editor = editor::build(earlier, skills.clone(), task);
+    let mut editor = editor::build(earlier, skills.clone(), place);
     let _pastes = editor::WholePastes::ask_for();
     let left_prompt = DefaultPrompt::new(
         DefaultPromptSegment::Basic(theme.user_prompt_label.clone()),
@@ -652,7 +665,7 @@ pub(crate) async fn run(
         }
         let waits = skills.waits(trimmed);
         let action = slash::parse(trimmed);
-        if let Some(why) = slash::not_in_a_task(&action, task) {
+        if let Some(why) = slash::not_here(&action, place) {
             println!("{why}");
             continue;
         }
@@ -696,11 +709,11 @@ pub(crate) async fn run(
                 }
             }
             slash::SlashAction::Help => {
-                match task {
-                    None => println!("{}", slash::HELP_TEXT),
-                    Some(_) => {
+                match place {
+                    Place::Own => println!("{}", slash::HELP_TEXT),
+                    _ => {
                         println!("Commands:");
-                        for (name, what) in slash::commands(task) {
+                        for (name, what) in slash::commands(place) {
                             println!("  {name:<18}{what}");
                         }
                     }
@@ -844,6 +857,10 @@ pub(crate) async fn run(
                 for line in runs_as.told(rest, &session, ai, ask_about_file).await {
                     println!("{}", fitted(&line, room, 0));
                 }
+            }
+            // A project's chat is on the screen only.
+            action @ (slash::SlashAction::Tasks(_) | slash::SlashAction::Stop(_)) => {
+                println!("{}", slash::not_here(&action, place).unwrap_or_default());
             }
             slash::SlashAction::Agents => line::ask_about_files_again(&agents, &skills).await,
             slash::SlashAction::TakesNothing(usage) => println!("{usage}"),

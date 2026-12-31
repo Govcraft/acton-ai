@@ -26,8 +26,8 @@ const COMPLETION_MENU: &str = "completion_menu";
 /// typed.
 struct SlashCompleter {
     skills: Skills,
-    /// The task whose chat it is, if it is one.
-    task: Option<u32>,
+    /// Whose chat it is.
+    place: slash::Place,
 }
 
 impl Completer for SlashCompleter {
@@ -37,7 +37,7 @@ impl Completer for SlashCompleter {
         if pos != line.len() {
             return Vec::new();
         }
-        let own = slash::completions(line, self.task).into_iter();
+        let own = slash::completions(line, self.place).into_iter();
         let own = own.map(|(name, what)| (name.to_string(), what.to_string()));
         let skills = self.skills.offered(line).into_iter();
         own.chain(skills.map(|skill| (skill.name, skill.what)))
@@ -182,12 +182,12 @@ fn bindings() -> Keybindings {
 /// Builds the editor, with what was typed in the session before, oldest
 /// first. The editor writes none of it down: what is typed can hold a key,
 /// so the chat's own writer does.
-pub(super) fn build(earlier: Vec<String>, skills: Skills, task: Option<u32>) -> Reedline {
+pub(super) fn build(earlier: Vec<String>, skills: Skills, place: slash::Place) -> Reedline {
     let editor = Reedline::create()
         // Without this the terminal delivers a paste as typed keys, and
         // every line break in it sends what came before as its own message.
         .use_bracketed_paste(true)
-        .with_completer(Box::new(SlashCompleter { skills, task }))
+        .with_completer(Box::new(SlashCompleter { skills, place }))
         // A command with one match is filled in at once, with no menu.
         .with_quick_completions(true)
         .with_menu(ReedlineMenu::EngineCompleter(Box::new(
@@ -216,7 +216,7 @@ mod tests {
     fn completer() -> SlashCompleter {
         SlashCompleter {
             skills: Skills::default(),
-            task: None,
+            place: slash::Place::Own,
         }
     }
 

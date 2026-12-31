@@ -11,6 +11,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use super::{Effect, Line, Screen, Tone, SPINNER};
 use crate::cli::chat_ui::back_view::{self, Did, Panel};
+use crate::cli::chat_ui::slash::Place;
 use crate::cli::chat_ui::text::truncate;
 use crate::session::back::{ConversationBack, Places, WentBack};
 
@@ -95,7 +96,7 @@ impl Screen {
             self.interrupt();
             return;
         }
-        if self.facts.task.is_some() {
+        if self.facts.place != Place::Own {
             return;
         }
         let armed = self.back.armed.take();

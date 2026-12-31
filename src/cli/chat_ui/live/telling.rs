@@ -17,6 +17,7 @@ use super::super::agents_md::{AgentsDesk, FileQuestion};
 use super::super::receipt::{Plans, Receipt, Spends};
 use super::super::screen::{Latest, Over};
 use super::super::skills::Skills;
+use super::super::slash::Place;
 use super::super::text::{Line, Tone};
 use super::super::{pictures, sources};
 use super::{failure_lines, word_about, Say, Seen};
@@ -47,8 +48,8 @@ pub(super) struct Sources {
     pub(super) agents: Option<AgentsDesk>,
     /// The agents the chat can run as.
     pub(super) runs_as: Option<AgentDesk>,
-    /// The task whose chat it is, if it is one.
-    pub(super) task: Option<u32>,
+    /// Whose chat it is.
+    pub(super) place: Place,
     /// Who keeps this chat's settings.
     pub(super) keeper: Option<ActorHandle>,
     /// Held while the person is asked about files, so that they are asked
@@ -214,7 +215,7 @@ impl Sources {
         Over {
             row: last.row.clone(),
             failure: match &last.result {
-                Err(failure) if !failure.is_turn_cancelled() => failure_lines(failure, self.task),
+                Err(failure) if !failure.is_turn_cancelled() => failure_lines(failure, self.place),
                 _ => Vec::new(),
             },
             used: answered.map(|response| {
@@ -275,6 +276,11 @@ impl Sources {
     /// Asks about each instruction file that waits for the person's word.
     pub(super) async fn settle_files(&self) {
         let Some(desk) = &self.agents else { return };
+        self.settle(desk).await;
+    }
+
+    /// The same for the files of a task's agent.
+    pub(super) async fn settle(&self, desk: &AgentsDesk) {
         let _one = self.asking.lock().await;
         while let Some((shown, question)) = desk.next().await {
             self.ask_about(desk, shown, question).await;

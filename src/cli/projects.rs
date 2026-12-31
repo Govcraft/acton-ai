@@ -17,7 +17,10 @@ use super::settings::tilde;
 use crate::accounting::Allowance;
 use crate::approval::make_safe;
 use crate::projects::work::default_place;
-use crate::projects::{own_folder, FoundProject, LookAtProjects, ProjectKeeper, ProjectList};
+use crate::projects::{
+    own_folder, FoundProject, LookAtProjects, ProjectChangeError, ProjectFile, ProjectKeeper,
+    ProjectList, SaveProject, SaveProjectTo,
+};
 
 /// How long the keeper gets for a look or a change. The files are small and
 /// on this machine.
@@ -74,6 +77,23 @@ impl ProjectDesk {
             .ok_or_else(|| not_one(&now, name))
     }
 
+    /// Saves `changed` over the file of the project that was `found`.
+    ///
+    /// # Errors
+    ///
+    /// When it can't be written, as when somebody else changed it meanwhile.
+    pub(crate) async fn change(
+        &self,
+        found: FoundProject,
+        changed: &ProjectFile,
+    ) -> Result<FoundProject, CliError> {
+        let text = changed.written_into(&found.text);
+        let text = text.map_err(|error| CliError::request(error.to_string()))?;
+        let to = SaveProjectTo::Over(found.shown);
+        let saved = self.ask(SaveProject { to, text }).await?.result;
+        saved.map_err(|why| not_saved(&why))
+    }
+
     /// The project that the person calls `name`, or else the one that is
     /// about `folder`, the folder they are in.
     ///
@@ -116,6 +136,14 @@ fn named<'a>(list: &'a ProjectList, name: &str) -> Option<&'a FoundProject> {
         let mut called = list.iter().filter(|found| found.project.name == name);
         called.next().filter(|_| called.next().is_none())
     })
+}
+
+/// Why a project's file is as it was.
+pub(crate) fn not_saved(why: &ProjectChangeError) -> CliError {
+    CliError::request(format!(
+        "nothing was saved: {}",
+        make_safe(&why.to_string())
+    ))
 }
 
 /// Why the person's word `name` is no project.
@@ -170,4 +198,27 @@ pub(crate) fn limit(most: Allowance) -> Option<String> {
         .map(|tokens| format!("{} tokens", grouped(tokens)));
     let both: Vec<_> = dollars.into_iter().chain(tokens).collect();
     (!both.is_empty()).then(|| both.join(" or "))
+}
+
+/// Reads an amount such as `2.50`.
+pub(crate) fn parse_dollars(typed: &str) -> Result<f64, String> {
+    let amount = typed.strip_prefix('$').unwrap_or(typed).parse::<f64>();
+    let amount = amount.ok().filter(|dollars| dollars.is_finite());
+    amount
+        .filter(|dollars| *dollars > 0.0)
+        .ok_or_else(|| "expected an amount in dollars above zero, such as 5 or 2.50".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_amount_is_above_zero() {
+        assert_eq!(parse_dollars("2.50"), Ok(2.5));
+        assert_eq!(parse_dollars("$5"), Ok(5.0));
+        for wrong in ["", "0", "-1", "2,50", "NaN", "inf", "five"] {
+            assert!(parse_dollars(wrong).is_err(), "{wrong}");
+        }
+    }
 }

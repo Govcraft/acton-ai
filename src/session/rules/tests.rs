@@ -579,6 +579,29 @@ fn news_of_tasks_begins_a_turn_when_nothing_runs_or_waits() {
 }
 
 #[test]
+fn news_of_tasks_waits_for_the_person_once_they_stopped_everything() {
+    let mut rules = Rules::default();
+    let effects = rules.apply(tasks_have_news());
+    assert!(goes_on(&rules, &effects), "{effects:?}");
+    let effects = rules.apply(Event::TasksStopped);
+    assert!(
+        matches!(effects[..], [Effect::CancelTurn { .. }]),
+        "{effects:?}"
+    );
+
+    // It was on its way when they stopped everything.
+    let (mut rules, row) = while_saving(Outcome::answered("1"));
+    assert_eq!(rules.apply(tasks_have_news()), []);
+    assert_eq!(rules.apply(Event::TasksStopped), []);
+    let effects = saved(&mut rules, row);
+    assert!(!goes_on(&rules, &effects), "{effects:?}");
+    assert_eq!(rules.apply(tasks_have_news()), []);
+
+    submit(&mut rules, "two");
+    assert!(!rules.tasks_stopped);
+}
+
+#[test]
 fn an_answered_question_is_asked_once_more() {
     let mut rules = after(Outcome::answered("1"));
     assert_eq!(rules.view().retry(), Some(Retry::AskAgain));

@@ -105,6 +105,9 @@ use crate::session::note::NewPlace;
 use crate::types::ChangeId;
 use crate::worktrees::{MergeAs, NotKept, NotMade, NotMerged, WorktreeError};
 
+/// How [`TaskError::NobodyToAsk`] begins.
+pub(crate) const WOULD_BE_ASKED: &str = "the user would have to be asked";
+
 /// A project and everything that is handed out in it, at one moment.
 #[derive(Clone, Debug, Default)]
 #[non_exhaustive]
@@ -174,6 +177,33 @@ impl ProjectView {
     #[must_use]
     pub fn task(&self, number: u32) -> Option<&TaskView> {
         self.tasks.iter().find(|view| view.task.number == number)
+    }
+
+    /// Whether something goes on here without the person: an agent works or
+    /// begins as soon as there is a place, or the coordinator answers, or is
+    /// about to hear of an answer.
+    ///
+    /// What waits for the person counts too while somebody is there to
+    /// answer it. A front end where nobody is, such as a script's, waits
+    /// until this is over. A task that waits for the project's budget is not
+    /// under way.
+    #[must_use]
+    pub fn is_under_way(&self) -> bool {
+        let is_busy = |now: &TaskNow| {
+            now.is_at_work()
+                || matches!(now, TaskNow::Stopping)
+                || matches!(now, TaskNow::Queued(why) if *why != QueuedFor::Budget)
+        };
+        // Its answer is on its way to the task's file.
+        let is_ending =
+            |one: &TaskView| one.now == TaskNow::Open && one.task.stage == TaskStage::Working;
+        let answers = |own: &coordinator::CoordinatorView| {
+            let turn = |runs: &TaskRuns| runs.session.view().turn.is_some();
+            is_busy(&own.now) || own.goes_on || own.runs.as_ref().is_some_and(turn)
+        };
+        let mut tasks = self.tasks.iter();
+        tasks.any(|one| is_busy(&one.now) || is_ending(one))
+            || self.coordinator.as_ref().is_some_and(answers)
     }
 }
 
@@ -447,10 +477,7 @@ impl fmt::Display for TaskError {
                 write!(f, "the user said no to it, and wrote: {words}")
             }
             Self::NobodyToAsk { why } => {
-                write!(
-                    f,
-                    "the user would have to be asked, and nobody is there: {why}"
-                )
+                write!(f, "{WOULD_BE_ASKED}, and nobody is there: {why}")
             }
         }
     }

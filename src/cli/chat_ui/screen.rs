@@ -39,8 +39,10 @@ use crate::types::{ProposalId, TurnId};
 
 use super::composer::Composer;
 use super::markdown::{Markdown, Piece};
+use super::project::ForProject;
 use super::receipt::{tokens_in_short, Brief, Plans, Spends};
 use super::skills::{started_line, text_rows, Skills, SKILLS_SHOWN};
+use super::slash::Place;
 use super::text::{count, elapsed, truncate, width, Line, Tone};
 use super::viewer::{AllOf, Did, Kept, Viewer};
 use super::{back_view, question, settings_view, slash, tool_render, tool_view};
@@ -51,6 +53,7 @@ mod chats;
 mod drops;
 mod files;
 mod plan;
+mod project;
 mod reopened;
 mod search;
 mod seen;
@@ -158,9 +161,9 @@ pub struct Facts {
     /// The directory the tools work in. A path under it is shown without
     /// it, as the person would type it.
     pub workspace: Option<std::path::PathBuf>,
-    /// The number of the task whose chat this is, when it is one. It goes
-    /// without what belongs to a chat of the person's own.
-    pub task: Option<u32>,
+    /// Whose chat it is. One of a task or of a project goes without what
+    /// belongs to a chat of the person's own.
+    pub place: Place,
 }
 
 /// Something for the actor to do after a change.
@@ -221,6 +224,10 @@ pub(crate) enum Effect {
     Search(u64),
     /// They want the model's calls held to this.
     Guard(Guard),
+    /// Something for the project, in the chat with its coordinator.
+    Project(ForProject),
+    /// This question of the project's is off the screen.
+    Heard(u64),
     /// Something for whoever lists the project's files.
     Files(Looking),
     /// A paste for them to read: it may be a picture that was dropped.
@@ -384,6 +391,20 @@ enum About {
         /// Whether the person may also save the change.
         can_save: bool,
     },
+    /// Something that a project's coordinator wants to start.
+    Start {
+        /// Whether a limit for the project would answer it.
+        can_limit: bool,
+        /// Whether it is a new task, and not more for one there is.
+        is_new: bool,
+    },
+    /// A call of an agent in another chat, a task's.
+    OfTask {
+        /// The task.
+        task: u32,
+        /// As with a [call](Self::Call).
+        each_time: bool,
+    },
     /// A project's instruction file.
     File {
         /// Whether an answer about it stands already.
@@ -421,6 +442,8 @@ struct Asking {
     /// Whether the person is writing what goes with their no. The input box
     /// is for that then.
     saying: bool,
+    /// Whether what they write is a limit for the project, and not a no.
+    limiting: bool,
     /// What the box does not hold now: what they have written so far, or,
     /// while they write it, the message they had begun.
     aside: Composer,
@@ -543,6 +566,8 @@ pub(crate) struct Screen {
     /// `/sessions` and `/new`: the change to another chat.
     chats: chats::Chats,
     searching: search::Searching,
+    /// The project whose coordinator the chat is with.
+    project: project::Project,
     plan_first: plan::PlanFirst,
     /// How many calls of this turn the person said yes to when asked.
     approved: usize,
@@ -627,6 +652,7 @@ impl Screen {
             back: back::Back::default(),
             chats: chats::Chats::default(),
             searching: search::Searching::default(),
+            project: project::Project::default(),
             plan_first: plan::PlanFirst::default(),
             approved: 0,
             brief: None,
@@ -1060,7 +1086,9 @@ impl Screen {
     fn writing_command(&self) -> bool {
         // While a change to a setting waits for its word, or a question for
         // what goes with a no, what is typed is an answer to that and nothing else, whatever it starts with.
-        !self.settings.holds_the_box()
+        // A coordinator's chat has no shell of the person's.
+        self.facts.place != Place::Project
+            && !self.settings.holds_the_box()
             && !self.is_saying()
             && self.composer.text().starts_with(shell::MARK)
     }
@@ -1477,6 +1505,7 @@ impl Screen {
             },
             opens,
             saying: false,
+            limiting: false,
             aside: Composer::default(),
         });
     }
@@ -1522,6 +1551,7 @@ impl Screen {
             },
             opens,
             saying: false,
+            limiting: false,
             aside: Composer::default(),
         });
         ticket
@@ -1571,6 +1601,7 @@ impl Screen {
             },
             opens,
             saying: false,
+            limiting: false,
             aside: Composer::default(),
         });
     }
@@ -1587,6 +1618,9 @@ impl Screen {
         let gone = self.asking.remove(at);
         if let Some(mut gone) = gone.filter(|gone| gone.saying) {
             gone.turn_over(&mut self.composer);
+            if gone.limiting {
+                gone.aside.clear();
+            }
             // Words nobody waits for any more are still the person's. They
             // stay in the box, unless a message was already in it.
             if self.composer.is_empty() {
@@ -1594,7 +1628,11 @@ impl Screen {
             }
         }
         self.let_go_of_whole(ticket);
-        self.answered_with(ticket, Answer::No, None);
+        if self.is_of_the_project(ticket) {
+            self.effects.push(Effect::Heard(ticket));
+        } else {
+            self.answered_with(ticket, Answer::No, None);
+        }
         if at == 0 {
             // The question changed under the person's hand. A key on its
             // way to the one that left must not answer the one that took
@@ -1634,6 +1672,10 @@ impl Screen {
             // Only a question about a file takes it.
             (Choice::Later, _) => Answer::No,
         };
+        if matches!(asking.about, About::Start { .. } | About::OfTask { .. }) {
+            self.answered_of_project(&asking, answer, words, now);
+            return;
+        }
         let (mark, tone, said) = match (answer, asking.about) {
             (Answer::Yes, About::Setting { .. }) => ("✓", Tone::Good, "yes, for this chat"),
             (Answer::Always, About::Setting { .. }) => {
@@ -1879,6 +1921,20 @@ impl Screen {
                 asking.turn_over(&mut self.composer);
                 return;
             }
+            if matches!(key.code, KeyCode::Char('l' | 'L'))
+                && !(control || alt)
+                && matches!(
+                    asking.about,
+                    About::Start {
+                        can_limit: true,
+                        ..
+                    }
+                )
+            {
+                asking.limiting = true;
+                asking.turn_over(&mut self.composer);
+                return;
+            }
             let answer = match key.code {
                 // A file can be left for another time. It stays out until
                 // then, so nothing hangs on it.
@@ -1897,9 +1953,16 @@ impl Screen {
                 // stands anyway.
                 KeyCode::Char('a' | 'A') => match asking.about {
                     About::Call { each_time: false }
+                    | About::OfTask {
+                        each_time: false, ..
+                    }
                     | About::Plan
                     | About::Setting { can_save: true } => Some(Answer::Always),
                     About::Call { each_time: true }
+                    | About::OfTask {
+                        each_time: true, ..
+                    }
+                    | About::Start { .. }
                     | About::Setting { can_save: false }
                     | About::File { .. } => None,
                 },
@@ -1931,6 +1994,9 @@ impl Screen {
             KeyCode::Char('c') if control => self.control_c(at),
             KeyCode::Char('d') if control => {
                 if self.composer.is_empty() {
+                    if self.warns_of_leaving(at) {
+                        return;
+                    }
                     self.effects.push(Effect::Quit);
                 } else {
                     self.composer.delete();
@@ -1976,6 +2042,9 @@ impl Screen {
                 self.composer.backspace();
                 self.composer.insert('\n');
             }
+            KeyCode::Enter if self.asking.front().is_some_and(|asking| asking.limiting) => {
+                self.sets_limit(at);
+            }
             KeyCode::Enter => {
                 let words = self.composer.take().map(|words| words.trim().to_string());
                 self.answer(Choice::Answer(Answer::No), words, at);
@@ -1989,6 +2058,9 @@ impl Screen {
     /// time the person asks to write it.
     fn say_nothing(&mut self, at: Instant) {
         if let Some(asking) = self.asking.front_mut() {
+            if std::mem::take(&mut asking.limiting) {
+                self.composer.clear();
+            }
             asking.turn_over(&mut self.composer);
             // They were typing a moment ago.
             asking.typing = true;
@@ -2236,6 +2308,7 @@ impl Screen {
         // they had left waiting here.
         if self.is_not_for_a_task(&text)
             || self.asks_for_another_chat(&text)
+            || self.is_for_the_project(&text, at)
             || self.does_paste(&text, at)
         {
             return;
@@ -2295,7 +2368,7 @@ impl Screen {
             return;
         }
         let typed = self.composer.text();
-        let own = slash::completions(typed, self.facts.task).into_iter();
+        let own = slash::completions(typed, self.facts.place).into_iter();
         let skills = self.skills.offered(typed).into_iter();
         let mut matches: Vec<String> = own
             .map(|(name, _)| name.to_string())
@@ -2578,6 +2651,10 @@ impl Screen {
         let front = self.asking.front();
         if let Some(asking) = front.filter(|asking| matches!(asking.about, About::File { .. })) {
             rows.push(file_row(asking, room));
+        } else if let Some(asking) = front
+            .filter(|asking| matches!(asking.about, About::Start { .. } | About::OfTask { .. }))
+        {
+            rows.push(project::row(asking, room));
         } else if let Some(asking) = front.filter(|asking| asking.about == About::Plan) {
             let chosen = asking.chosen.map(|(choice, _)| choice);
             rows.push(plan::choices(asking.saying, chosen, room));
@@ -2670,6 +2747,7 @@ impl Screen {
             ));
         }
 
+        rows.extend(self.project.row(room));
         rows.extend(self.beside.rows(spin, now));
 
         // The settings panel takes what the terminal has left above the
@@ -2699,7 +2777,7 @@ impl Screen {
             self.composer.text()
         };
         rows.extend(searches.map(|(row, _)| row));
-        for (name, what) in slash::completions(typed, self.facts.task) {
+        for (name, what) in slash::completions(typed, self.facts.place) {
             rows.push(
                 Line::plain("  ")
                     .with(Tone::Accent, format!("{name:<10}"))
@@ -2793,14 +2871,27 @@ impl Screen {
             }
         }
         if self.composer.is_empty() {
-            let hint = if self.is_saying() {
+            let is_limit = self.asking.front().is_some_and(|asking| asking.limiting);
+            let hint = if is_limit {
+                "How many dollars may all tasks cost together? Such as 5 or 2.50".to_string()
+            } else if self.is_saying() {
                 "What should the model do instead?".to_string()
             } else if let Some(asking) = self.asking.front() {
                 let keys = match asking.about {
+                    About::Start {
+                        can_limit: true, ..
+                    } => "y, l or n",
                     About::Call { each_time: true }
+                    | About::OfTask {
+                        each_time: true, ..
+                    }
+                    | About::Start { .. }
                     | About::File { .. }
                     | About::Setting { can_save: false } => "y or n",
                     About::Call { each_time: false }
+                    | About::OfTask {
+                        each_time: false, ..
+                    }
                     | About::Plan
                     | About::Setting { can_save: true } => "y, a or n",
                 };
@@ -2812,6 +2903,8 @@ impl Screen {
                 "Say something while it works; it goes in at the next step".to_string()
             } else if self.busy {
                 "Type the next message; Enter queues it".to_string()
+            } else if self.facts.place == Place::Project {
+                "Give the project work, or ask how it stands; / for commands".to_string()
             } else if self.files.is_on() {
                 "Message the model, @ for files, / for commands, ! to run a command".to_string()
             } else {
@@ -3022,7 +3115,9 @@ impl Screen {
             let tone = if plan.at_cap() { Tone::Busy } else { Tone::Dim };
             parts.push((tone, plan.said()));
         }
-        if let Some(spend) = self.spend.while_on(provider) {
+        // In a project's chat the row of the tasks has it.
+        let spend = self.spend.while_on(provider);
+        if let Some(spend) = spend.filter(|_| self.facts.place != Place::Project) {
             // At the cap the next request is refused, which is worth more
             // than a dim figure.
             let tone = match spend.cap_microusd {
@@ -3390,7 +3485,7 @@ mod tests {
                 safety: "sandbox on".to_string(),
                 safety_short: "sandbox".to_string(),
                 workspace: Some("/work/app".into()),
-                task: None,
+                place: Place::Own,
             },
             Vec::new(),
         )
@@ -4811,7 +4906,7 @@ mod tests {
                 safety: "sandbox on · asks before changes".to_string(),
                 safety_short: "sandbox · asks".to_string(),
                 workspace: None,
-                task: None,
+                place: Place::Own,
             },
             Vec::new(),
         )
@@ -5669,7 +5764,7 @@ mod tests {
                 safety: "sandbox on".to_string(),
                 safety_short: "sandbox".to_string(),
                 workspace: None,
-                task: None,
+                place: Place::Own,
             },
             Vec::new(),
         );

@@ -7,6 +7,18 @@
 
 use crate::input::PlanWords;
 
+/// Whose chat a command is typed in.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Place {
+    /// The person's own.
+    #[default]
+    Own,
+    /// The one of the task with this number.
+    Task(u32),
+    /// The one with a project's coordinator.
+    Project,
+}
+
 /// The action a slash command maps to.
 #[derive(Debug, PartialEq, Eq)]
 pub enum SlashAction<'a> {
@@ -63,6 +75,12 @@ pub enum SlashAction<'a> {
     Agent(&'a str),
     /// `/agents` — ask about the project's `AGENTS.md` files again.
     Agents,
+    /// `/task`: what the `task` command does, in the chat with a project's
+    /// coordinator. Carries what follows the command.
+    Tasks(&'a str),
+    /// `/stop`: stop every task of the project. Carries what follows the
+    /// command: nothing, or the number of the only one to stop.
+    Stop(&'a str),
     /// `/exit`, `/quit`, or `/q`.
     Exit,
     /// Unrecognized `/something` — name is the raw first token.
@@ -121,6 +139,8 @@ pub fn parse(input: &str) -> SlashAction<'_> {
         "/agent" => SlashAction::Agent(rest),
         "/agents" if rest.is_empty() => SlashAction::Agents,
         "/agents" => SlashAction::TakesNothing(AGENTS_USAGE),
+        "/task" | "/tasks" => SlashAction::Tasks(rest),
+        "/stop" => SlashAction::Stop(rest),
         "/exit" | "/quit" | "/q" if rest.is_empty() => SlashAction::Exit,
         "/exit" | "/quit" | "/q" => SlashAction::TakesNothing(EXIT_USAGE),
         other => SlashAction::Unknown(other),
@@ -272,6 +292,8 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("/agents", "use or leave out this project's AGENTS.md"),
     ("/login", "sign in with ChatGPT to use your plan"),
     ("/logout", "sign out of ChatGPT on this machine"),
+    ("/task", "see the tasks; /task merge 3 merges one"),
+    ("/stop", "stop every agent; /stop 3 stops one task"),
     ("/exit", "end the session"),
 ];
 
@@ -282,29 +304,43 @@ pub const COMMANDS: &[(&str, &str)] = &[
 /// command already followed by a space get no suggestions. Letters fit in
 /// either case, as in the names of skills.
 ///
-/// `task` is the number of the task whose chat it is typed in, if it is one.
-pub fn completions(typed: &str, task: Option<u32>) -> Vec<(&'static str, &'static str)> {
+/// `place` is the chat that it is typed in.
+pub fn completions(typed: &str, place: Place) -> Vec<(&'static str, &'static str)> {
     if !typed.starts_with('/') || typed.contains(char::is_whitespace) {
         return Vec::new();
     }
-    commands(task)
+    commands(place)
         .filter(|(name, _)| name.starts_with(&typed.to_lowercase()))
         .collect()
 }
 
 /// The commands that do something in this chat.
-pub fn commands(task: Option<u32>) -> impl Iterator<Item = (&'static str, &'static str)> {
+pub fn commands(place: Place) -> impl Iterator<Item = (&'static str, &'static str)> {
     let all = COMMANDS.iter().copied();
-    all.filter(move |(name, _)| not_in_a_task(&parse(name), task).is_none())
+    all.filter(move |(name, _)| not_here(&parse(name), place).is_none())
 }
 
-/// Why `action` does nothing in the chat of `task`, as a sentence. `None`
-/// when it does, and in any other chat.
+/// Why `action` does nothing in the chat of this `place`, as a sentence.
+/// `None` when it does something.
+pub fn not_here(action: &SlashAction<'_>, place: Place) -> Option<String> {
+    match (action, place) {
+        (SlashAction::Tasks(_) | SlashAction::Stop(_), Place::Own | Place::Task(_)) => {
+            Some(format!(
+                "This belongs to the chat of a project. `{} project chat` opens it.",
+                crate::cli::program_name()
+            ))
+        }
+        (_, Place::Own) => None,
+        (_, Place::Task(task)) => not_in_a_task(action, task),
+        (_, Place::Project) => not_with_a_coordinator(action),
+    }
+}
+
+/// Why `action` does nothing in the chat of `task`.
 ///
 /// What a task's agent, folder and model are was said when the task was
 /// handed out, and its change is decided about as a whole.
-pub fn not_in_a_task(action: &SlashAction<'_>, task: Option<u32>) -> Option<String> {
-    let task = task?;
+fn not_in_a_task(action: &SlashAction<'_>, task: u32) -> Option<String> {
     let program = crate::cli::program_name();
     Some(match action {
         SlashAction::Sessions(_) | SlashAction::New => format!(
@@ -325,6 +361,33 @@ pub fn not_in_a_task(action: &SlashAction<'_>, task: Option<u32>) -> Option<Stri
         }
         SlashAction::Case(_) | SlashAction::Context(_) | SlashAction::Again(_) => {
             "This needs the record of a turn, and the turns of a task are not recorded here."
+                .to_string()
+        }
+        _ => return None,
+    })
+}
+
+/// The same with a project's coordinator, which is who the project says.
+fn not_with_a_coordinator(action: &SlashAction<'_>) -> Option<String> {
+    let program = crate::cli::program_name();
+    Some(match action {
+        SlashAction::Sessions(_) | SlashAction::New => format!(
+            "This is the chat of a project. /exit leaves it, and `{program} chat` opens your \
+             other chats."
+        ),
+        SlashAction::Back => "This chat does not go back, because its tasks have begun. Say \
+                              what should be different, or stop one with /stop NUMBER."
+            .to_string(),
+        SlashAction::Settings(_) | SlashAction::Model(_) | SlashAction::Agent(_) => format!(
+            "The coordinator is the agent that the project names, with its model. `{program} \
+             project edit PROJECT --coordinator NAME` names another, from the next time you open \
+             this chat."
+        ),
+        SlashAction::Receipt => "/task says what each task has used, and the row above the box \
+                                 what all of them have."
+            .to_string(),
+        SlashAction::Case(_) | SlashAction::Context(_) | SlashAction::Again(_) => {
+            "This needs the record of a turn, and the turns of a project are not recorded here."
                 .to_string()
         }
         _ => return None,
@@ -432,23 +495,24 @@ mod tests {
     #[test]
     fn a_partly_typed_command_completes_to_the_commands_it_starts() {
         let names = |typed| -> Vec<&str> {
-            completions(typed, None)
+            completions(typed, Place::Own)
                 .into_iter()
                 .map(|(name, _)| name)
                 .collect()
         };
         assert_eq!(names("/h"), ["/help", "/history"]);
         assert_eq!(names("/hist"), ["/history"]);
-        assert_eq!(names("/").len(), COMMANDS.len());
+        // Two are of a project's chat.
+        assert_eq!(names("/").len(), COMMANDS.len() - 2);
         assert!(names("/nope").is_empty());
     }
 
     #[test]
     fn only_a_command_being_typed_gets_suggestions() {
-        assert!(completions("hello", None).is_empty());
-        assert!(completions("open /tmp/x", None).is_empty());
-        assert!(completions("/clear now", None).is_empty());
-        assert!(completions("", None).is_empty());
+        assert!(completions("hello", Place::Own).is_empty());
+        assert!(completions("open /tmp/x", Place::Own).is_empty());
+        assert!(completions("/clear now", Place::Own).is_empty());
+        assert!(completions("", Place::Own).is_empty());
     }
 
     #[test]
@@ -471,17 +535,33 @@ mod tests {
 
     #[test]
     fn a_task_is_offered_only_what_works_in_its_chat() {
-        assert_eq!(commands(None).count(), COMMANDS.len());
-        let names: Vec<_> = commands(Some(3)).map(|(name, _)| name).collect();
+        let in_projects = ["/task", "/stop"];
+        assert_eq!(
+            commands(Place::Own).count(),
+            COMMANDS.len() - in_projects.len()
+        );
+        let names: Vec<_> = commands(Place::Task(3)).map(|(name, _)| name).collect();
         for own in ["/sessions", "/new", "/back", "/settings", "/agent", "/case"] {
             assert!(!names.contains(&own), "{own}");
-            assert!(not_in_a_task(&parse(own), None).is_none(), "{own}");
+            assert!(not_here(&parse(own), Place::Own).is_none(), "{own}");
         }
         for works in ["/clear", "/history", "/plan", "/agents", "/exit"] {
             assert!(names.contains(&works), "{works}");
         }
-        assert!(completions("/se", Some(3)).is_empty());
-        let why = not_in_a_task(&parse("/back"), Some(3)).expect("it goes nowhere");
+        assert!(completions("/se", Place::Task(3)).is_empty());
+        let why = not_here(&parse("/back"), Place::Task(3)).expect("it goes nowhere");
         assert!(why.contains("task throw-away 3"), "{why}");
+
+        let names: Vec<_> = commands(Place::Project).map(|(name, _)| name).collect();
+        for its in in_projects.into_iter().chain(["/clear", "/exit"]) {
+            assert!(names.contains(&its), "{its}");
+        }
+        for own in ["/sessions", "/back", "/model", "/agent", "/again"] {
+            assert!(!names.contains(&own), "{own}");
+        }
+        for other in [Place::Own, Place::Task(3)] {
+            let why = not_here(&parse("/task merge 3"), other).expect("there is no project");
+            assert!(why.contains("project chat"), "{why}");
+        }
     }
 }

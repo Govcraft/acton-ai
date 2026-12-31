@@ -684,6 +684,7 @@ One change for each pull request.
 - Without `--team` every agent of yours works on it, and without `--providers` every provider you have set up may see it. `--every-agent` and `--every-provider` go back to that.
 - `--at-once` says how many tasks may be at work at the same time, and `--worktrees false` has agents work in your folder itself, one that changes files at a time.
 - `--budget-usd` and `--budget-tokens` limit what all tasks together may use, counted from the first one on. `--task-budget-usd` and `--task-budget-tokens` limit each. A limit in dollars alone needs a price for each provider that isn't on this machine. `--no-budget` and `--no-task-budget` take the limits away.
+- `--coordinator NAME` has an agent of yours [coordinate the work](#talk-with-a-projects-coordinator), and `--no-coordinator` goes back to one without a role on your default provider. `--coordinator-asks true` has you asked before each task that it starts.
 - `project edit` keeps comments and settings it doesn't know. It never overwrites a change that somebody else made to the file in the meantime, and keeps what you wrote in your editor when it can't be saved.
 - `project remove` is refused while the project has a task that waits, is at work, or has a worktree that you did not merge, keep or throw away. A new project never takes over the finished tasks of an older one of the same name, or what they cost.
 
@@ -726,6 +727,43 @@ The project is the one about the folder you are in. `--project KEY`, before the 
 - Edits of yours that are not committed stay as they are in a merge. Where your branch changed in the same places, nothing is merged and `task merge` says which files clash.
 - A task that is open in another program says `open elsewhere`. Stop it there before you go on with it here.
 - Where git can't make worktrees, as in a folder without a repository, an agent works in your folder itself. There every change needs your OK, so without `task open` it can only look.
+
+### Talk with a project's coordinator
+
+The coordinator is a model that you tell what you want. It splits that into tasks, hands them to the project's agents, reads what they answer, and tells you how it stands:
+
+```bash
+cd ~/code/stats-lib
+acton-ai project edit stats-lib-1-0 --coordinator lead --budget-usd 20
+acton-ai project chat                   # the project about this folder
+acton-ai project chat stats-lib-1-0 -m "Add streaming percentiles, with tests."
+```
+
+You write to it in the box at the bottom, as in `acton-ai chat`. The row above the box says how the tasks stand and what they used of the project's limit. When agents have answered, the coordinator goes on by itself.
+
+**It starts tasks by itself within the project's limit.** You are asked first
+
+- while the project has no limit, unless the agent's model runs on this machine. `y` starts this one task, and `l` lets you type a limit in dollars, which is saved with the project and starts it,
+- after eight tasks since you last wrote,
+- before it tells an agent more in a task that you handed out yourself,
+- each time, with `--coordinator-asks true`.
+
+What an agent in a task needs your OK for is asked in this chat too, with the number of the task. `n` says no, and Tab says no with a few words on what to do instead.
+
+| Command | What it does |
+|---|---|
+| `/task` | Lists the tasks. Behind it goes whatever `acton-ai task` takes: `/task show 3`, `/task diff 3`, `/task merge 3`. It doesn't wait for an agent, and the coordinator hears what you did |
+| `/stop` | Stops the coordinator and every agent. Nothing starts until you write again. `/stop 3` stops only task 3 |
+| Ctrl+D | Leaves, and stops them too. While agents work you have to press it twice. The next `project chat` goes on where you left |
+
+- The coordinator reads the project's files and has the tools for tasks. It can't change a file, run a command, use the web, stop a task, change a limit, or merge. That is yours.
+- It is the agent that `--coordinator` names, with that agent's model and instructions. Without one it is an agent without a role on your default provider.
+- What it costs itself counts for the project's limit.
+- One program at a time has the chat. A task that is open here can't be opened with `acton-ai task open` at the same time.
+- `/sessions`, `/new`, `/back`, `/settings`, `/model` and `/agent` are not there, and neither are `/receipt`, `/case`, `/context`, `/again` and your own `!` commands.
+- It needs a terminal that can keep the input box at the bottom.
+
+**With `-m`** it says one thing and waits until the coordinator and all of its agents are done. Each answer of the coordinator goes to standard output, and what happens beside it to standard error. With `--json` it is one line with the `answers` and the open `tasks`. Nobody is asked anything meanwhile: a task that you would be asked about does not start, and an agent's command is refused as in `task new`. Ctrl+C stops everybody, and what they did so far is kept.
 
 ### Find an earlier message
 

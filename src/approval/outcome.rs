@@ -11,12 +11,14 @@
 use serde_json::Value;
 
 use super::{make_safe, on_one_line};
+use crate::approval::refusal::is_a_no;
 use crate::policy::HOOK_REFUSED;
 
 /// The arguments one of which says what a call does, the most telling
-/// first. `content` comes last: a file write names its path, and a fact
-/// being saved has nothing else to show.
-const TELLING: [&str; 8] = [
+/// first. `words` is what an agent is told that is handed a task. `content`
+/// comes last: a file write names its path, and a fact being saved has
+/// nothing else to show.
+const TELLING: [&str; 9] = [
     "command",
     "path",
     "file_path",
@@ -24,6 +26,7 @@ const TELLING: [&str; 8] = [
     "expression",
     "url",
     "repository",
+    "words",
     "content",
 ];
 
@@ -79,6 +82,14 @@ pub fn headline(arguments: &Value) -> Headline {
             within: text("path").map(on_one_line),
         };
     }
+    // A task that is read has a number and no name yet.
+    if let (1, Some(task)) = (fields.len(), fields.get("task").and_then(Value::as_u64)) {
+        return Headline {
+            argument: Some("task".to_string()),
+            text: task.to_string(),
+            within: None,
+        };
+    }
     TELLING
         .iter()
         // A repository says what a call does only when it stands alone.
@@ -103,6 +114,9 @@ pub enum Outcome {
         /// Why, without the words every failure starts with.
         reason: String,
     },
+    /// The tool asked the person itself, as one does that starts a task, and
+    /// they said no.
+    Declined,
     /// A file was edited.
     #[non_exhaustive]
     Edited {
@@ -188,6 +202,28 @@ pub enum Outcome {
         /// How many results it gave.
         results: u64,
     },
+    /// An agent was handed one of a project's tasks, or the task was read.
+    #[non_exhaustive]
+    Task {
+        /// The task's number.
+        number: u64,
+        /// Whose it is. `None` for an agent without a role.
+        agent: Option<String>,
+        /// How it stood when it was read. `None` when it was handed out.
+        state: Option<String>,
+    },
+    /// A project's tasks were listed.
+    #[non_exhaustive]
+    Tasks {
+        /// How many there are.
+        tasks: u64,
+    },
+    /// The agents were listed that a project's tasks can be handed to.
+    #[non_exhaustive]
+    Team {
+        /// How many there are.
+        agents: u64,
+    },
     /// The tool answered with text.
     #[non_exhaustive]
     Said {
@@ -210,7 +246,7 @@ impl Outcome {
     #[must_use]
     pub fn failed(&self) -> bool {
         match self {
-            Self::Failed { .. } => true,
+            Self::Failed { .. } | Self::Declined => true,
             Self::Ran { exit_code } => *exit_code != 0,
             Self::Fetched { status, .. } => *status >= 400,
             _ => false,
@@ -249,6 +285,7 @@ pub fn outcome(arguments: &Value, success: bool, summary: &str, output: Option<&
     }
     let known = match output {
         Some(Value::Object(fields)) => of_fields(arguments, fields),
+        Some(Value::String(text)) if is_a_no(text) => Some(Outcome::Declined),
         Some(Value::String(text)) => Some(of_text(text)),
         _ => None,
     };
@@ -324,6 +361,25 @@ fn of_fields(arguments: &Value, fields: &serde_json::Map<String, Value>) -> Opti
             done: on_one_line(done),
             id: on_one_line(id),
             content: make_safe(content),
+        });
+    }
+    let by = text("provider").or_else(|| text("handed_out_by"));
+    if let (Some(number), Some(agent), Some(_)) = (number("task"), fields.get("agent"), by) {
+        let is_read = fields.contains_key("asked");
+        return Some(Outcome::Task {
+            number,
+            agent: agent.as_str().map(on_one_line),
+            state: text("state").filter(|_| is_read).map(on_one_line),
+        });
+    }
+    if let (Some(tasks), Some(_)) = (list("tasks"), text("spent")) {
+        return Some(Outcome::Tasks {
+            tasks: tasks.len() as u64,
+        });
+    }
+    if let Some(agents) = list("team") {
+        return Some(Outcome::Team {
+            agents: agents.len() as u64,
         });
     }
     list("results").map(|results| Outcome::Searched {
@@ -414,6 +470,46 @@ mod tests {
 
     fn ended(output: Value) -> Outcome {
         outcome(&json!({}), true, "summary", Some(&output))
+    }
+
+    #[test]
+    fn what_came_of_a_call_about_a_projects_tasks() {
+        let started = json!({ "task": 3, "agent": "tester", "provider": "local", "state": "x" });
+        let read = json!({
+            "task": 3, "agent": null, "handed_out_by": "you", "state": "at work", "asked": "x"
+        });
+        assert_eq!(
+            ended(started),
+            Outcome::Task {
+                number: 3,
+                agent: Some("tester".to_string()),
+                state: None,
+            }
+        );
+        assert_eq!(
+            ended(read),
+            Outcome::Task {
+                number: 3,
+                agent: None,
+                state: Some("at work".to_string()),
+            }
+        );
+        let tasks = json!({ "tasks": [{ "task": 3 }], "spent": "$1" });
+        assert_eq!(ended(tasks), Outcome::Tasks { tasks: 1 });
+        assert_eq!(
+            ended(json!({ "team": [{}, {}] })),
+            Outcome::Team { agents: 2 }
+        );
+        for no in [
+            crate::approval::refusal::NOT_STARTED.to_string(),
+            crate::approval::refusal::declined_saying("start_task", "Too much."),
+        ] {
+            assert_eq!(ended(Value::from(no)), Outcome::Declined);
+        }
+
+        let words = headline(&json!({ "changes_files": true, "words": "Add\ntea." }));
+        assert_eq!(words.text, "Add tea.");
+        assert_eq!(headline(&json!({ "task": 3 })).text, "3");
     }
 
     #[test]

@@ -7,23 +7,25 @@
 //! the command stops the agent.
 
 mod open;
-mod words;
+mod typed;
+pub(super) mod words;
 
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use serde_json::{json, Value};
 
+pub(super) use self::typed::does;
 use self::words::{
     after, amount, changed, diff_line, left, listed, not_done, not_fitting, row, settled, shown,
 };
 use super::chat::{answer_in, until_answered, Arriving};
-use super::project::parse_dollars;
 use crate::accounting::{dollars_to_microusd, Allowance};
 use crate::approval::make_safe;
 use crate::cli::error::{CliError, SENT_NOTHING};
 use crate::cli::output::{OutputMode, OutputWriter, ResponseMetadata};
 use crate::cli::program_name;
+use crate::cli::projects::parse_dollars;
 use crate::cli::runtime::show_failed_requests;
 use crate::cli::stopping::{runs_end, unless, RunsEnded};
 use crate::cli::tasks::{Answers, TaskDesk};
@@ -227,21 +229,22 @@ pub async fn execute<'a>(
     };
     let named = args.project.as_deref();
     let desk = TaskDesk::open(config_path.into(), provider, trust, named, answers);
+    let desk = desk.await?;
     let command = Command {
-        desk: desk.await?,
+        desk: &desk,
         output,
     };
     let done = command.run(&args.command, ended.as_ref()).await;
     // Everybody lets go whether or not the command worked, and what the
     // command said is what is reported.
-    let closed = command.desk.close().await;
+    let closed = desk.close().await;
     done?;
     closed
 }
 
 /// One run of the command.
 struct Command<'a> {
-    desk: TaskDesk,
+    desk: &'a TaskDesk,
     output: &'a OutputWriter,
 }
 
@@ -764,7 +767,7 @@ struct Answered<'a> {
 }
 
 /// A task as `--json` prints it.
-fn told(view: &TaskView) -> Value {
+pub(super) fn told(view: &TaskView) -> Value {
     let (task, spending) = (&view.task, &view.spending);
     let dollars = |microusd: u64| microusd as f64 / 1_000_000.0;
     json!({

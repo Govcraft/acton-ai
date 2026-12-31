@@ -18,6 +18,7 @@ use super::runtime::CliRuntime;
 use super::trust::{Trust, TrustArgs};
 use super::typed::ChatTyped;
 use super::{first_run, own_files, ConfigSource};
+use crate::accounting::dollars_to_microusd;
 use crate::config::{ActonAIConfig, CliFileConfig};
 use crate::facade::ActonAIBuilder;
 use crate::memory::FactStoreConfig;
@@ -50,6 +51,7 @@ pub(crate) struct TaskDesk {
     /// What the configuration says of the command line.
     pub(crate) defaults: CliFileConfig,
     work: ActorHandle,
+    projects: ProjectDesk,
     pub(crate) project: FoundProject,
 }
 
@@ -104,10 +106,11 @@ impl TaskDesk {
         let how = (answers, instructions);
         let opened = Self::over(&runtime, config, explicit, &trust, how, named).await;
         match opened {
-            Ok((work, project)) => Ok(Self {
+            Ok((work, projects, project)) => Ok(Self {
                 runtime,
                 defaults,
                 work,
+                projects,
                 project,
             }),
             Err(why) => {
@@ -124,7 +127,7 @@ impl TaskDesk {
         trust: &Trust,
         (answers, instructions): (Answers, Option<Answers>),
         named: Option<&str>,
-    ) -> Result<(ActorHandle, FoundProject), CliError> {
+    ) -> Result<(ActorHandle, ProjectDesk, FoundProject), CliError> {
         let mut actors = runtime.ai.runtime().clone();
         let projects = ProjectDesk::open(&mut actors).await?;
         let project = projects.chosen(named, &trust.workspace).await?;
@@ -174,7 +177,8 @@ impl TaskDesk {
             }
             _ => how,
         };
-        Ok((ProjectWork::start(&how, &project).await, project))
+        let work = ProjectWork::start(&how, &project).await;
+        Ok((work, projects, project))
     }
 
     /// Asks the project's actor one thing.
@@ -206,6 +210,21 @@ impl TaskDesk {
     pub(crate) async fn look(&self) -> Result<ProjectView, CliError> {
         let looked = self.ask(LookAtTasks).await?.result;
         looked.map_err(|why| CliError::request(why.to_string()))
+    }
+
+    /// Has all of the project's tasks together cost `dollars` at the most
+    /// from now on, and says what the project says then. A limit in tokens
+    /// stays as it is.
+    ///
+    /// # Errors
+    ///
+    /// When there is no such project any more, and when its file can't be
+    /// written.
+    pub(crate) async fn limit(&self, dollars: f64) -> Result<FoundProject, CliError> {
+        let found = self.projects.find(&self.project.key).await?;
+        let mut changed = found.project.clone();
+        changed.budget.microusd = Some(dollars_to_microusd(dollars));
+        self.projects.change(found, &changed).await
     }
 
     /// Lets go of every task and ends the actors.
