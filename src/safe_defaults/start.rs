@@ -60,6 +60,7 @@ pub struct SafeStart {
     sign_ins: Vec<PathBuf>,
     own_files: Vec<PathBuf>,
     settings: Vec<PathBuf>,
+    also_read: Vec<PathBuf>,
 }
 
 impl SafeStart {
@@ -72,6 +73,7 @@ impl SafeStart {
             sign_ins: Vec::new(),
             own_files: Vec::new(),
             settings: Vec::new(),
+            also_read: Vec::new(),
         }
     }
 
@@ -192,6 +194,14 @@ impl SafeStart {
     /// `config.toml` files are held the same way without being named.
     pub fn settings_file(mut self, file: impl Into<PathBuf>) -> Self {
         self.settings.push(file.into());
+        self
+    }
+
+    /// Has the tools read in `folder` too, and change nothing there. See
+    /// [`tools_also_read`](ActonAIBuilder::tools_also_read), also for what
+    /// that means where commands run without a sandbox.
+    pub fn also_reads(mut self, folder: impl Into<PathBuf>) -> Self {
+        self.also_read.push(folder.into());
         self
     }
 }
@@ -335,6 +345,9 @@ impl ActonAIBuilder {
         {
             builder = builder.keep_tools_from_changing(file);
         }
+        for folder in placed(start.also_read) {
+            builder = builder.tools_also_read(folder);
+        }
         // Their own agents run without a question, with the provider and
         // the tools that their file names.
         // A project's file says which providers may see the project.
@@ -379,6 +392,9 @@ pub struct Safeguards {
     pub shielded: Vec<PathBuf>,
     /// Files and folders the file tools may read and not change.
     pub unwritable: Vec<PathBuf>,
+    /// Folders the tools read beside the one they work in, and change
+    /// nothing in.
+    pub also_read: Vec<PathBuf>,
     /// Folders of the application's own that stayed open, because the tools
     /// work inside them.
     pub left_open: Vec<PathBuf>,
@@ -427,6 +443,7 @@ impl ActonAI {
             closed: inner.kept_out.clone(),
             shielded: inner.shielded.clone(),
             unwritable: inner.unwritable.clone(),
+            also_read: inner.also_read.clone(),
             left_open: inner.left_open.clone(),
             notices: inner.safeguard_notices.clone(),
         }
