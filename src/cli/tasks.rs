@@ -11,16 +11,19 @@ use std::time::Duration;
 use acton_reactive::prelude::*;
 
 use super::agents::AgentDesk;
+use super::chat_ui::AgentsDesk;
 use super::error::CliError;
 use super::projects::ProjectDesk;
 use super::runtime::CliRuntime;
 use super::trust::{Trust, TrustArgs};
+use super::typed::ChatTyped;
 use super::{first_run, own_files, ConfigSource};
 use crate::config::{ActonAIConfig, CliFileConfig};
 use crate::facade::ActonAIBuilder;
 use crate::memory::FactStoreConfig;
 use crate::projects::work::{
-    chats_of, default_place, LeaveProject, LookAtTasks, ProjectView, ProjectWork, WorkConfig,
+    chats_of, default_place, LeaveProject, LookAtTasks, ProjectView, ProjectWork, TaskRuns,
+    WorkConfig,
 };
 use crate::projects::FoundProject;
 use crate::safe_defaults::SafeStart;
@@ -32,9 +35,20 @@ const STEP_REPLY: Duration = Duration::from_secs(30 * 60);
 /// How long the agents get to let go as the command ends.
 const LEAVES_WITHIN: Duration = Duration::from_secs(60);
 
+/// Who can answer what a task asks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Answers {
+    /// Nobody, so a call that would have to be asked about is refused.
+    Nobody,
+    /// A person, in the task's chat.
+    ThePerson,
+}
+
 /// A project's tasks, for one run of a command.
 pub(crate) struct TaskDesk {
     runtime: CliRuntime,
+    /// What the configuration says of the command line.
+    pub(crate) defaults: CliFileConfig,
     work: ActorHandle,
     pub(crate) project: FoundProject,
 }
@@ -52,11 +66,12 @@ impl TaskDesk {
         provider: Option<&str>,
         trust: &TrustArgs,
         named: Option<&str>,
+        answers: Answers,
     ) -> Result<Self, CliError> {
         let explicit = source.explicit;
         let approval = trust.approval;
         let (mut config, _, _) = CliRuntime::load_config(source)?;
-        let mut trust = Trust::resolve(trust, config.cli.as_ref(), false)?;
+        let mut trust = Trust::resolve(trust, config.cli.as_ref(), answers == Answers::ThePerson)?;
         if config.providers.is_empty() {
             first_run::provider_from_environment(&mut config)?;
         }
@@ -73,6 +88,8 @@ impl TaskDesk {
             .date_in_prompt
             .get_or_insert(true);
         let uses_agents_md = std::mem::replace(&mut trust.agents_md, false);
+        let instructions = uses_agents_md.then_some(answers);
+        let defaults = config.cli.clone().unwrap_or_default();
         // The agents have runtimes of their own, with the tools. This one
         // has the project's actor and answers nothing, so it needs no
         // server, asks no provider how large its models' windows are, and
@@ -84,10 +101,12 @@ impl TaskDesk {
             builder.without_context_window()
         })
         .await?;
-        let opened = Self::over(&runtime, config, explicit, &trust, uses_agents_md, named).await;
+        let how = (answers, instructions);
+        let opened = Self::over(&runtime, config, explicit, &trust, how, named).await;
         match opened {
             Ok((work, project)) => Ok(Self {
                 runtime,
+                defaults,
                 work,
                 project,
             }),
@@ -103,7 +122,7 @@ impl TaskDesk {
         config: ActonAIConfig,
         explicit: Option<&PathBuf>,
         trust: &Trust,
-        uses_agents_md: bool,
+        (answers, instructions): (Answers, Option<Answers>),
         named: Option<&str>,
     ) -> Result<(ActorHandle, FoundProject), CliError> {
         let mut actors = runtime.ai.runtime().clone();
@@ -141,11 +160,19 @@ impl TaskDesk {
             let start = closed.iter().fold(start, SafeStart::own_files);
             settings.iter().fold(start, SafeStart::settings_file)
         })
-        .adding(adds)
-        .unattended();
-        let how = match uses_agents_md {
-            true => how.instructions_unasked(),
-            false => how,
+        .adding(adds);
+        let how = match answers {
+            Answers::Nobody => how.unattended(),
+            Answers::ThePerson => how,
+        };
+        // A person is asked about the files of the project. Without a place
+        // for the answers there is nobody to ask, and they are left out.
+        let how = match (instructions, crate::agreements::shared_file()) {
+            (Some(Answers::Nobody), _) => how.instructions_unasked(),
+            (Some(Answers::ThePerson), Some(kept)) => {
+                how.instructions(AgentsDesk::config(&mut actors, kept).await)
+            }
+            _ => how,
         };
         Ok((ProjectWork::start(&how, &project).await, project))
     }
@@ -157,6 +184,22 @@ impl TaskDesk {
     {
         let answer = self.work.ask_with_timeout(request, STEP_REPLY).await;
         answer.map_err(|error| CliError::request(format!("the tasks did not answer: {error}")))
+    }
+
+    /// Who has the tasks.
+    pub(crate) const fn work(&self) -> &ActorHandle {
+        &self.work
+    }
+
+    /// Who keeps what the person types in the chat that `runs`, and what they
+    /// typed there before.
+    pub(crate) async fn typed(
+        &self,
+        chat: &str,
+        runs: &TaskRuns,
+    ) -> Option<(ChatTyped, Vec<String>)> {
+        let rows = runs.session.view().rows;
+        ChatTyped::open(&self.runtime, runs.conversation.id(), chat, None, &rows).await
     }
 
     /// The project and its tasks as their files are now.

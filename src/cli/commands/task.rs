@@ -6,6 +6,7 @@
 //! answer is the only one that has the task open meanwhile, so whatever ends
 //! the command stops the agent.
 
+mod open;
 mod words;
 
 use std::path::PathBuf;
@@ -25,7 +26,7 @@ use crate::cli::output::{OutputMode, OutputWriter, ResponseMetadata};
 use crate::cli::program_name;
 use crate::cli::runtime::show_failed_requests;
 use crate::cli::stopping::{runs_end, unless, RunsEnded};
-use crate::cli::tasks::TaskDesk;
+use crate::cli::tasks::{Answers, TaskDesk};
 use crate::cli::trust::TrustArgs;
 use crate::cli::ConfigSource;
 use crate::error::ActonAIError;
@@ -35,6 +36,10 @@ use crate::projects::work::{
     TaskView, WatchTasks,
 };
 use crate::worktrees::{Change, ChangedFile, HowChanged, MergeAs};
+
+/// Said when a worktree's files had to be made again.
+const LOST_FILES: &str = "Somebody deleted the files of its worktree. They are back as they were \
+                          last seen, so the agent may speak of changes that are not there.";
 
 /// Options for the task command.
 #[derive(Debug, clap::Args)]
@@ -48,6 +53,11 @@ pub struct TaskArgs {
 }
 
 impl TaskArgs {
+    /// Whether the command shows a task's chat, for the person to stay in.
+    pub(crate) const fn opens_a_chat(&self) -> bool {
+        matches!(self.command, TaskCommand::Open { .. })
+    }
+
     /// Whether an agent works while the command runs, and has to be stopped
     /// when the command is.
     pub(crate) const fn runs(&self) -> bool {
@@ -126,6 +136,12 @@ pub enum TaskCommand {
         #[arg(long)]
         elsewhere: bool,
     },
+    /// Open a task's chat here, to watch the agent, answer what it asks and
+    /// tell it more. Leaving the chat stops the agent.
+    Open {
+        /// Its number, as `list` gives it.
+        task: u32,
+    },
     /// Show line by line what a task changed.
     Diff {
         /// Its number, as `list` gives it.
@@ -199,7 +215,18 @@ pub async fn execute<'a>(
     // Before anything begins, so that no agent is left without a word when
     // the command is stopped early.
     let ended = args.runs().then(runs_end);
-    let desk = TaskDesk::open(config_path.into(), provider, trust, args.project.as_deref());
+    let answers = match args.opens_a_chat() {
+        true if !OutputWriter::stdin_is_tty() => {
+            return Err(CliError::request(
+                "a task's chat needs a terminal. `task say` tells an agent something from a \
+                 script, and `task show` prints what it answered",
+            ));
+        }
+        true => Answers::ThePerson,
+        false => Answers::Nobody,
+    };
+    let named = args.project.as_deref();
+    let desk = TaskDesk::open(config_path.into(), provider, trust, named, answers);
     let command = Command {
         desk: desk.await?,
         output,
@@ -266,6 +293,7 @@ impl Command<'_> {
                 told.map_err(|why| self.refused(Some(number), &why))?;
                 self.wait_for(number, ended).await
             }
+            TaskCommand::Open { task } => self.open(*task).await,
             TaskCommand::Diff { task, files } => self.diff(*task, files).await,
             TaskCommand::Merge {
                 task,
@@ -609,10 +637,7 @@ impl Command<'_> {
         let answered = async {
             let runs = self.opened(number).await?;
             if runs.lost_files {
-                self.aside(
-                    "Somebody deleted the files of its worktree. They are back as they were last \
-                     seen, so the agent may speak of changes that are not there.",
-                )?;
+                self.aside(LOST_FILES)?;
             }
             until_answered(&runs.session, arriving.as_mut()).await
         };
@@ -671,19 +696,35 @@ impl Command<'_> {
             _ => self.output.write_answer(response)?,
         }
         if let Some(change) = change {
-            for line in changed(&change.files) {
-                self.aside(&line)?;
-            }
-            if let Some(next) = after(number, &change) {
-                self.aside(&next)?;
-            }
+            self.about_the_change(number, &change)?;
+        }
+        Ok(())
+    }
+
+    /// What the task changed so far, and what can be done with it.
+    fn about_the_change(&self, number: u32, change: &Change) -> Result<(), CliError> {
+        for line in changed(&change.files) {
+            self.aside(&line)?;
+        }
+        if let Some(next) = after(number, change) {
+            self.aside(&next)?;
         }
         Ok(())
     }
 
     /// The task's chat, once its agent has begun.
     async fn opened(&self, number: u32) -> Result<TaskRuns, CliError> {
-        let agreed = false;
+        let opened = self.open_chat(number, false).await?;
+        opened.map_err(|why| self.refused(Some(number), &why))
+    }
+
+    /// The same, with why it does not open. The person `agreed` to where the
+    /// chat goes.
+    async fn open_chat(
+        &self,
+        number: u32,
+        agreed: bool,
+    ) -> Result<Result<TaskRuns, TaskError>, CliError> {
         let opens = self.desk.ask(OpenTask { number, agreed });
         // Nothing else is at work in this program, so the one thing it could
         // wait for is that the person raises the project's limit.
@@ -694,8 +735,7 @@ impl Command<'_> {
         });
         tokio::select! {
             opened = opens => {
-                let opened = opened?.result;
-                opened.map_err(|why| self.refused(Some(number), &why))
+                Ok(opened?.result)
             }
             Ok(now) = used_up => {
                 let program = program_name();

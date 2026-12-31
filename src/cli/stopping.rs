@@ -98,7 +98,12 @@ const ENDING_A_CHAT: &[EndSignal] = &[EndSignal::HangUp, EndSignal::Terminate];
 
 #[cfg(unix)]
 fn is_interactive_chat(command: &Commands, stdin_is_tty: bool) -> bool {
-    matches!(command, Commands::Chat(args) if args.message.is_none() && stdin_is_tty)
+    let is_chat = match command {
+        Commands::Chat(args) => args.message.is_none(),
+        Commands::Task(args) => args.opens_a_chat(),
+        _ => false,
+    };
+    is_chat && stdin_is_tty
 }
 
 /// Comes back once the interactive chat is to end because of a signal. A

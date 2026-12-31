@@ -158,6 +158,9 @@ pub struct Facts {
     /// The directory the tools work in. A path under it is shown without
     /// it, as the person would type it.
     pub workspace: Option<std::path::PathBuf>,
+    /// The number of the task whose chat this is, when it is one. It goes
+    /// without what belongs to a chat of the person's own.
+    pub task: Option<u32>,
 }
 
 /// Something for the actor to do after a change.
@@ -2231,7 +2234,10 @@ impl Screen {
         };
         // Not remembered: a person who comes back gets with the first ↑ what
         // they had left waiting here.
-        if self.asks_for_another_chat(&text) || self.does_paste(&text, at) {
+        if self.is_not_for_a_task(&text)
+            || self.asks_for_another_chat(&text)
+            || self.does_paste(&text, at)
+        {
             return;
         }
         let text = match self.does_plan(&text, at) {
@@ -2289,7 +2295,7 @@ impl Screen {
             return;
         }
         let typed = self.composer.text();
-        let own = slash::completions(typed).into_iter();
+        let own = slash::completions(typed, self.facts.task).into_iter();
         let skills = self.skills.offered(typed).into_iter();
         let mut matches: Vec<String> = own
             .map(|(name, _)| name.to_string())
@@ -2693,7 +2699,7 @@ impl Screen {
             self.composer.text()
         };
         rows.extend(searches.map(|(row, _)| row));
-        for (name, what) in slash::completions(typed) {
+        for (name, what) in slash::completions(typed, self.facts.task) {
             rows.push(
                 Line::plain("  ")
                     .with(Tone::Accent, format!("{name:<10}"))
@@ -3384,6 +3390,7 @@ mod tests {
                 safety: "sandbox on".to_string(),
                 safety_short: "sandbox".to_string(),
                 workspace: Some("/work/app".into()),
+                task: None,
             },
             Vec::new(),
         )
@@ -4804,6 +4811,7 @@ mod tests {
                 safety: "sandbox on · asks before changes".to_string(),
                 safety_short: "sandbox · asks".to_string(),
                 workspace: None,
+                task: None,
             },
             Vec::new(),
         )
@@ -5661,6 +5669,7 @@ mod tests {
                 safety: "sandbox on".to_string(),
                 safety_short: "sandbox".to_string(),
                 workspace: None,
+                task: None,
             },
             Vec::new(),
         );

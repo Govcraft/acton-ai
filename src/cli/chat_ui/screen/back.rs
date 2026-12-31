@@ -95,6 +95,9 @@ impl Screen {
             self.interrupt();
             return;
         }
+        if self.facts.task.is_some() {
+            return;
+        }
         let armed = self.back.armed.take();
         if armed.is_some_and(|armed| at.saturating_duration_since(armed) <= ESC_WINDOW) {
             self.notice = None;

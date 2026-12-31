@@ -15,6 +15,15 @@ use crate::session::note::NewPlace;
 
 /// Asks whether the chat `name` may go to `place`. Only a yes counts.
 pub(super) async fn ask(name: &str, agent: Option<&str>, place: &NewPlace) -> bool {
+    let yes = may_go(name, place).await;
+    if !yes {
+        eprintln!("Nothing was sent. {}", another(name, agent));
+    }
+    yes
+}
+
+/// The question itself.
+pub(in crate::cli::commands) async fn may_go(name: &str, place: &NewPlace) -> bool {
     let [was, goes] = place_said(name, place);
     let question = format!("{was}\n{goes}\nOpen it? [y/N] ");
     // On a thread of its own, because reading a terminal blocks.
@@ -27,11 +36,7 @@ pub(super) async fn ask(name: &str, agent: Option<&str>, place: &NewPlace) -> bo
         line
     });
     let typed = typed.await.unwrap_or_default();
-    let yes = matches!(typed.trim().to_lowercase().as_str(), "y" | "yes");
-    if !yes {
-        eprintln!("Nothing was sent. {}", another(name, agent));
-    }
-    yes
+    matches!(typed.trim().to_lowercase().as_str(), "y" | "yes")
 }
 
 /// Refuses a single message that would take the chat `name` to `place`.

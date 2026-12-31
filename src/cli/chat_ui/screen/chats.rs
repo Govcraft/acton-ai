@@ -128,6 +128,16 @@ impl Chats {
 }
 
 impl Screen {
+    /// Says why `text` does nothing in the chat of a task, when that is so.
+    /// Returns whether it did.
+    pub(super) fn is_not_for_a_task(&mut self, text: &str) -> bool {
+        let why = slash::not_in_a_task(&slash::parse(text.trim()), self.facts.task);
+        if let Some(why) = &why {
+            self.stays(why);
+        }
+        why.is_some()
+    }
+
     /// Does `text` when it asks for another chat. Returns whether it did.
     pub(super) fn asks_for_another_chat(&mut self, text: &str) -> bool {
         let which = match slash::parse(text.trim()) {

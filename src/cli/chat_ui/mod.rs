@@ -80,7 +80,7 @@ use crate::session::chat::{Clear, CLOSE_LIMIT};
 use crate::session::note::NewPlace;
 use crate::session::open::OpenedChat;
 use crate::session::row::{LastExchange, Question, What};
-use crate::session::sessions::{OpenSession, Sessions};
+use crate::session::sessions::{OpenSession, Session, SessionError, Sessions};
 use crate::session::view::View;
 
 use self::chats::{Another, TakeAnother};
@@ -91,13 +91,14 @@ use self::screen::{NO_PLAN, NO_PLAN_YET};
 use self::skills::Skills;
 use self::style::Theme;
 use crate::input::{PlanWords, SavedUnsent, Unsent};
+use crate::projects::work::StopTask;
 use crate::tools::present_plan::GO_AHEAD;
 
 /// Options bag for [`run`]. Passing a struct keeps the signature stable as
 /// new toggles land in follow-up PRs.
 pub struct RunOptions {
-    /// The chat, to be opened.
-    pub(crate) open: OpenSession,
+    /// The chat.
+    pub(crate) chat: TheChat,
     /// Who keeps what is typed, and what was typed before.
     pub(crate) typed: Option<(ChatTyped, Vec<String>)>,
     /// When true, buffer each turn's response and render it as markdown
@@ -111,8 +112,9 @@ pub struct RunOptions {
     /// The project's `AGENTS.md` files, which the person is asked about.
     /// `None` in a chat that uses none.
     pub(crate) agents: Option<AgentsDesk>,
-    /// The agents the chat can run as.
-    pub(crate) runs_as: AgentDesk,
+    /// The agents the chat can run as. `None` in one that stays with the
+    /// agent it has.
+    pub(crate) runs_as: Option<AgentDesk>,
     /// What keeps a record of each turn. `None` records nothing.
     pub(in crate::cli) records: Option<crate::cli::chat_records::ChatRecords>,
     /// What `/case` needs to keep a turn as a test case.
@@ -130,10 +132,78 @@ pub struct RunOptions {
     pub last: Option<LastExchange>,
     /// What became of going back, in a chat that is opened again for it.
     pub(crate) went_back: Option<WentBack>,
-    /// How the other chats are found and opened.
-    pub(crate) others: chats::Finding,
+    /// How the other chats are found and opened. `None` in a chat that is
+    /// not among them.
+    pub(crate) others: Option<chats::Finding>,
     /// What went wrong as the chat was changed, in sentences.
     pub(crate) trouble: Vec<String>,
+}
+
+/// The chat that a screen shows.
+#[derive(Debug)]
+pub(crate) enum TheChat {
+    /// One that is opened for the screen, and closed with it.
+    Opens(Box<OpenSession>),
+    /// One that runs already. Whoever has it open closes it.
+    Runs {
+        session: Box<Session>,
+        /// Says so to them.
+        leave: Leave,
+    },
+}
+
+/// Has a chat closed that somebody else opened, without waiting for it.
+#[derive(Debug)]
+pub(crate) struct Leave {
+    pub(crate) work: ActorHandle,
+    pub(crate) task: u32,
+}
+
+/// The chat on the screen.
+struct OnScreen {
+    session: Session,
+    leave: Option<Leave>,
+}
+
+impl TheChat {
+    /// Has the chat run, if it does not yet.
+    async fn begin(self, ai: &ActonAI) -> Result<OnScreen, ActonAIError> {
+        match self {
+            Self::Opens(open) => {
+                let sessions = Sessions::start(ai).await;
+                let session = open.ask(&sessions).await;
+                let failed = |error: SessionError| ActonAIError::prompt_failed(error.to_string());
+                Ok(OnScreen {
+                    session: session.map_err(failed)?,
+                    leave: None,
+                })
+            }
+            Self::Runs { session, leave } => Ok(OnScreen {
+                session: *session,
+                leave: Some(leave),
+            }),
+        }
+    }
+}
+
+impl OnScreen {
+    /// Closes the chat, and gives it as it was left. What runs is stopped
+    /// and saved, in a hurry when the program `is_cut_off`.
+    async fn close(self, is_cut_off: bool) -> View {
+        match self.leave {
+            _ if is_cut_off => self.session.cut_off(CHAT_SAVES_WITHIN).await,
+            None => self.session.close(CLOSE_LIMIT).await,
+            Some(Leave { work, task }) => {
+                work.send(StopTask { number: task }).await;
+                let closed = self.session.closed();
+                match runtime::time::timeout(CLOSE_LIMIT * 2, closed).await {
+                    Ok(view) => view,
+                    // Nobody is there any more to do it.
+                    Err(_) => self.session.close(CLOSE_LIMIT).await,
+                }
+            }
+        }
+    }
 }
 
 /// How the person left the chat.
@@ -374,10 +444,12 @@ pub(crate) async fn run(
         return live::run(conv, ai, options).await;
     }
     let RunOptions {
-        open,
+        chat,
         typed,
         render_markdown,
-        facts: Facts { workspace, .. },
+        facts: Facts {
+            workspace, task, ..
+        },
         settings,
         agents,
         runs_as,
@@ -395,9 +467,8 @@ pub(crate) async fn run(
         mut trouble,
     } = options;
 
-    let sessions = Sessions::start(ai).await;
-    let session = open.ask(&sessions).await;
-    let session = session.map_err(|error| ActonAIError::prompt_failed(error.to_string()))?;
+    let on_screen = chat.begin(ai).await?;
+    let session = on_screen.session.clone();
     // The questions of the chat's calls come here, for as long as this is
     // held.
     let presence = session.attend().await;
@@ -425,7 +496,7 @@ pub(crate) async fn run(
     let earlier = earlier.unwrap_or_default();
     let unsent = not_sent(typed.as_ref(), &mut trouble).await;
     let skills = Skills::of(ai);
-    let mut editor = editor::build(earlier, skills.clone());
+    let mut editor = editor::build(earlier, skills.clone(), task);
     let _pastes = editor::WholePastes::ask_for();
     let left_prompt = DefaultPrompt::new(
         DefaultPromptSegment::Basic(theme.user_prompt_label.clone()),
@@ -580,6 +651,10 @@ pub(crate) async fn run(
         }
         let waits = skills.waits(trimmed);
         let action = slash::parse(trimmed);
+        if let Some(why) = slash::not_in_a_task(&action, task) {
+            println!("{why}");
+            continue;
+        }
         let asks = waits.is_some()
             || skills.started(trimmed).is_some()
             || matches!(
@@ -620,7 +695,15 @@ pub(crate) async fn run(
                 }
             }
             slash::SlashAction::Help => {
-                println!("{}", slash::HELP_TEXT);
+                match task {
+                    None => println!("{}", slash::HELP_TEXT),
+                    Some(_) => {
+                        println!("Commands:");
+                        for (name, what) in slash::commands(task) {
+                            println!("  {name:<18}{what}");
+                        }
+                    }
+                }
                 for line in skills.help() {
                     println!("{}", line.text().strip_prefix("  ").unwrap_or_default());
                 }
@@ -756,6 +839,7 @@ pub(crate) async fn run(
             ),
             slash::SlashAction::Agent(rest) => {
                 let room = room_on(&std::io::stdout());
+                let Some(runs_as) = &runs_as else { continue };
                 for line in runs_as.told(rest, &session, ai, ask_about_file).await {
                     println!("{}", fitted(&line, room, 0));
                 }
@@ -798,11 +882,7 @@ pub(crate) async fn run(
     if let Some(typed) = typed {
         typed.stop().await;
     }
-    let last = if is_cut_off {
-        session.cut_off(CHAT_SAVES_WITHIN).await
-    } else {
-        session.close(CLOSE_LIMIT).await
-    };
+    let last = on_screen.close(is_cut_off).await;
     drop(presence);
     if is_cut_off {
         return Ok(was_cut_off(others.handle(), &last).await);

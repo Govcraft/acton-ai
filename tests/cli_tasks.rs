@@ -2,6 +2,7 @@
 //! merged with the `task` command.
 #![cfg(target_os = "linux")]
 mod mock_llm;
+mod terminal;
 
 use mock_llm::{MockServer, Round};
 use serde_json::{json, Value};
@@ -9,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
 use std::time::Duration;
 use tempfile::TempDir;
+use terminal::{on_a_terminal, words, Then};
 
 /// A home, and a repository in it with one commit.
 struct Place {
@@ -354,4 +356,58 @@ async fn a_limit_that_is_not_named_stays() {
     assert_eq!(limits("2").await, (json!(1.0), json!(90000)));
     place.run(&["task", "limit", "2", "--as-project"]).await;
     assert_eq!(limits("2").await, (Value::Null, json!(90000)));
+}
+
+/// A person watches a task on its own screen, says yes to a command, and
+/// leaves while the agent works.
+#[tokio::test]
+async fn a_task_is_opened_on_the_terminal_and_left() {
+    let bash = json!({ "command": "ls milk.txt && echo it-is-there" });
+    let slow = Round::text_by_word("one two three four five six seven eight nine ten");
+    let server = MockServer::start(vec![
+        writes("milk.txt"),
+        Round::text("There is milk now."),
+        Round::tool_call("runs", "bash", bash),
+        Round::text("The file is fine."),
+        slow.paced(Duration::from_secs(2)),
+    ])
+    .await;
+    let place = place(&server);
+    place.run(&["project", "new", "Shop"]).await;
+    place.run(&["task", "new", "Add milk"]).await;
+    let nowhere = place.refused(&["task", "open", "1"]).await;
+    assert!(nowhere.contains("needs a terminal"), "{nowhere}");
+
+    let mut open = place.command(&["task", "open", "1"]);
+    open.env("ACTON_AI_CHAT_UI", "pinned");
+    let drawn = on_a_terminal(
+        open,
+        &[
+            // The project's AGENTS.md is shown before it is used.
+            (&["Count in dozens."], Then::Answer(b"y")),
+            (&["used in chats here"], Then::Enter("/sessions")),
+            (&["This is the chat of task 1."], Then::Enter("Test it.")),
+            (&["it-is-there"], Then::Answer(b"y")),
+            (&["The file is fine."], Then::Enter("!cat milk.txt")),
+            (&["fresh"], Then::Enter("Count.")),
+            (&["three"], Then::Press(b"\x04")),
+        ],
+    )
+    .await;
+    let shown = words(&drawn);
+    for said in [
+        "Task 1  Add milk",
+        "There is milk now.",
+        "edits its worktree, asks for the rest",
+        "Task 1 is kept as you left it.",
+        "milk.txt  +1 -0, new",
+    ] {
+        assert!(shown.contains(said), "{said}: {shown}");
+    }
+    let requests = server.requests();
+    let told = mock_llm::tool_results(&requests[3]);
+    let told = told.last().expect("the command ran");
+    assert!(told.contains("it-is-there"), "{told}");
+    assert_eq!(place.state("1").await, "stopped");
+    place.run(&["task", "merge", "1"]).await;
 }

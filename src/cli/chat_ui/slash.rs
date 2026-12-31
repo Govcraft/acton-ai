@@ -281,15 +281,54 @@ pub const COMMANDS: &[(&str, &str)] = &[
 /// typed. A message that mentions a path, such as `open /tmp/x`, and a
 /// command already followed by a space get no suggestions. Letters fit in
 /// either case, as in the names of skills.
-pub fn completions(typed: &str) -> Vec<(&'static str, &'static str)> {
+///
+/// `task` is the number of the task whose chat it is typed in, if it is one.
+pub fn completions(typed: &str, task: Option<u32>) -> Vec<(&'static str, &'static str)> {
     if !typed.starts_with('/') || typed.contains(char::is_whitespace) {
         return Vec::new();
     }
-    COMMANDS
-        .iter()
+    commands(task)
         .filter(|(name, _)| name.starts_with(&typed.to_lowercase()))
-        .copied()
         .collect()
+}
+
+/// The commands that do something in this chat.
+pub fn commands(task: Option<u32>) -> impl Iterator<Item = (&'static str, &'static str)> {
+    let all = COMMANDS.iter().copied();
+    all.filter(move |(name, _)| not_in_a_task(&parse(name), task).is_none())
+}
+
+/// Why `action` does nothing in the chat of `task`, as a sentence. `None`
+/// when it does, and in any other chat.
+///
+/// What a task's agent, folder and model are was said when the task was
+/// handed out, and its change is decided about as a whole.
+pub fn not_in_a_task(action: &SlashAction<'_>, task: Option<u32>) -> Option<String> {
+    let task = task?;
+    let program = crate::cli::program_name();
+    Some(match action {
+        SlashAction::Sessions(_) | SlashAction::New => format!(
+            "This is the chat of task {task}. /exit leaves it, and `{program} chat` opens your \
+             other chats."
+        ),
+        SlashAction::Back => format!(
+            "The chat of a task does not go back. Tell the agent what to undo, or throw away all \
+             it changed with `{program} task throw-away {task}`."
+        ),
+        SlashAction::Settings(_) | SlashAction::Model(_) => format!(
+            "A task runs with your configuration and as its agent says. `{program} task limit \
+             {task}` changes what it may use."
+        ),
+        SlashAction::Agent(_) => "A task stays with the agent that it was handed to.".to_string(),
+        SlashAction::Receipt => {
+            format!("`{program} task show {task}` says what the task has used so far.")
+        }
+        SlashAction::Case(_) | SlashAction::Context(_) | SlashAction::Again(_) => {
+            "This needs the record of a turn, and the turns of a task are not recorded here."
+                .to_string()
+        }
+        _ => return None,
+    })
 }
 
 #[cfg(test)]
@@ -393,7 +432,7 @@ mod tests {
     #[test]
     fn a_partly_typed_command_completes_to_the_commands_it_starts() {
         let names = |typed| -> Vec<&str> {
-            completions(typed)
+            completions(typed, None)
                 .into_iter()
                 .map(|(name, _)| name)
                 .collect()
@@ -406,10 +445,10 @@ mod tests {
 
     #[test]
     fn only_a_command_being_typed_gets_suggestions() {
-        assert!(completions("hello").is_empty());
-        assert!(completions("open /tmp/x").is_empty());
-        assert!(completions("/clear now").is_empty());
-        assert!(completions("").is_empty());
+        assert!(completions("hello", None).is_empty());
+        assert!(completions("open /tmp/x", None).is_empty());
+        assert!(completions("/clear now", None).is_empty());
+        assert!(completions("", None).is_empty());
     }
 
     #[test]
@@ -428,5 +467,21 @@ mod tests {
             SlashAction::Unknown(name) => assert_eq!(name, "/foo"),
             other => panic!("expected Unknown, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_task_is_offered_only_what_works_in_its_chat() {
+        assert_eq!(commands(None).count(), COMMANDS.len());
+        let names: Vec<_> = commands(Some(3)).map(|(name, _)| name).collect();
+        for own in ["/sessions", "/new", "/back", "/settings", "/agent", "/case"] {
+            assert!(!names.contains(&own), "{own}");
+            assert!(not_in_a_task(&parse(own), None).is_none(), "{own}");
+        }
+        for works in ["/clear", "/history", "/plan", "/agents", "/exit"] {
+            assert!(names.contains(&works), "{works}");
+        }
+        assert!(completions("/se", Some(3)).is_empty());
+        let why = not_in_a_task(&parse("/back"), Some(3)).expect("it goes nowhere");
+        assert!(why.contains("task throw-away 3"), "{why}");
     }
 }

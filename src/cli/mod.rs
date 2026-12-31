@@ -435,6 +435,7 @@ pub async fn run(mut cli: Cli) -> i32 {
     let failed_requests = match cli.command {
         Commands::Eval(_) => FailedRequests::Nowhere,
         Commands::Chat(_) => FailedRequests::NotOnScreen,
+        Commands::Task(ref args) if args.opens_a_chat() => FailedRequests::NotOnScreen,
         _ => FailedRequests::WithTheRest,
     };
     runtime::init_tracing(cli.verbose, cli.quiet, failed_requests);
