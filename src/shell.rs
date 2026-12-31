@@ -80,7 +80,7 @@
 //! It starts with this process's environment. An application started from a
 //! desktop, such as from the Dock on macOS, can have a shorter `PATH` than
 //! the person's terminal does, and a command they can run there may then
-//! not be found. Nothing here makes up for that.
+//! not be found. [`login_shell`](crate::login_shell) makes up for that.
 
 use std::path::PathBuf;
 

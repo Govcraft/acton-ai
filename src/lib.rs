@@ -108,6 +108,7 @@ pub mod kept_files;
 pub mod launch;
 pub mod llm;
 pub mod logging;
+pub mod login_shell;
 pub mod mcp;
 pub mod memory;
 pub mod mention;
