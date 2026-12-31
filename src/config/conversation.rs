@@ -56,7 +56,11 @@ struct Kept {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     agent: Option<AgentFile>,
     /// Where it was taken from.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "crate::agents::if_known",
+        skip_serializing_if = "Option::is_none"
+    )]
     agent_from: Option<AgentFrom>,
     /// The provider, by its name in the configuration.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1363,6 +1367,17 @@ mod tests {
         let chosen = ConversationSettings::default().moved_to(&agents.into(), &providers);
         assert!(chosen.expect("it is there").agreed_to(&providers[1]));
         assert_eq!(ConversationSettings::read(own.written().as_deref()), own);
+
+        // A later version may keep agents in places this one doesn't know.
+        let later = serde_json::json!({
+            "agent": { "name": "reviewer", "description": "Looks." },
+            "agent_from": { "source": "team", "path": "/srv/reviewer.md" },
+            "provider": "away",
+        });
+        let read = ConversationSettings::read(Some(&later.to_string()));
+        assert_eq!(read.provider(), Some("away"));
+        let ran_as = read.runs_as().expect("it still runs as the agent");
+        assert_eq!((&*ran_as.name, ran_as.from), ("reviewer", None));
 
         let mut back = own.clone();
         assert!(back.keep(ConversationChoice::Agent(None)));

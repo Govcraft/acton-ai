@@ -60,6 +60,11 @@ pub struct ChatSettings {
     /// [sends](super::chat::SendNext) them or takes them back. `None` while
     /// nothing is held for that.
     pub not_made: Option<Arc<NotChosen>>,
+    /// Every tool this chat has for its model, by name: the built-in ones,
+    /// those of MCP servers and the chat's own, such as the ones for the
+    /// project's memory. An [agent](ConversationSettings::agent) is held to
+    /// those of them that it names, so a front end offers these for one.
+    pub tools: Arc<[String]>,
     /// The tools that the chat's [agent](ConversationSettings::agent) names
     /// and nobody here has, such as those of an MCP server that isn't
     /// connected. The agent does without them, so a front end says so.
@@ -387,6 +392,7 @@ impl Choices {
         let tools = tools.into_iter().flatten();
         let missing = tools.filter(|tool| !setup.conversation.knows_tool(tool));
         self.shown.tools_not_there = missing.cloned().collect();
+        self.shown.tools = setup.conversation.tools_there().into();
         self.shown.own = Arc::new(own);
         self.lists();
     }

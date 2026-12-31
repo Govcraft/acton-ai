@@ -6,6 +6,7 @@
 //! total is counted by the provider. The parts are estimates, and the
 //! screen says so.
 
+use crate::approval::make_safe;
 use crate::record::{ContextAt, ContextFigures, ContextLost, ContextSent};
 
 use super::text::{count, Line, Tone};
@@ -165,7 +166,10 @@ pub(crate) fn lines(at: &ContextAt) -> Vec<Line> {
     });
     lines.push(Line::new());
 
-    let which = format!("  request {} of turn …{}", context.request, short(at));
+    let mut which = format!("  request {} of turn …{}", context.request, short(at));
+    if let Some(agent) = &context.agent {
+        which.push_str(&format!(", as agent {}", make_safe(&agent.name)));
+    }
     lines.push(Line::dim(match context.room {
         Some(room) => match room.percent() {
             Some(percent) => format!(
@@ -313,6 +317,7 @@ fn table_row(label: &str, figure: &str, tone: Tone) -> Line {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agents::{AgentFile, RanAs};
     use crate::memory::{
         COMPACTION_NOTICE, EARLIER_REQUESTS_NOTICE, OVERSIZED_TOOL_RESULT_PLACEHOLDER,
     };
@@ -423,6 +428,12 @@ mod tests {
             .iter()
             .any(|l| l.contains("the conversation takes 41% of the 1.0k tokens it has room for")));
         assert!(!shown.iter().any(|l| l.contains("/context summary")));
+        assert!(!shown.iter().any(|l| l.contains("as agent")));
+        let mut by_an_agent = context.clone();
+        let agent = AgentFile::new("pirate", "Talks like one.");
+        by_an_agent.agent = Some(RanAs::new(&agent, None));
+        let said = text(&lines(&at(&by_an_agent)));
+        assert!(said.iter().any(|l| l.ends_with(", as agent pirate")));
         assert!(
             shown.iter().all(|l| super::super::text::width(l) <= 80),
             "{shown:#?}"
