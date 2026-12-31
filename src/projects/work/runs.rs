@@ -208,6 +208,11 @@ impl WorkConfig {
         self
     }
 
+    /// Whether somebody can answer what is asked.
+    pub(super) const fn is_attended(&self) -> bool {
+        self.is_attended
+    }
+
     /// The worktrees of the checkout that `folder` is in.
     pub(super) fn worktrees_of(&self, folder: &Path) -> WorktreesConfig {
         let config = WorktreesConfig::new(folder, &self.worktrees);

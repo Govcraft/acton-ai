@@ -26,7 +26,8 @@
 //!
 //! Everything here is the person's to say. No tool of a model sends any of
 //! these messages, and a task's agent has none that merges or starts
-//! another task.
+//! another task. A project's [coordinator] is a model that hands
+//! out tasks, through a door of its own that is narrower than this one.
 //!
 //! # What an agent may do
 //!
@@ -73,6 +74,7 @@
 //! [`Session`]: crate::session::sessions::Session
 
 mod actor;
+pub mod coordinator;
 mod files;
 mod messages;
 mod runs;
@@ -92,7 +94,7 @@ pub use messages::{
     TaskChangeLooked, TaskDiffRead, TaskOpened, TaskSaid, TasksLooked, WatchTasks, WatchingTasks,
 };
 pub use runs::{RuntimeHeld, TaskInstructions, TaskRuns, WorkConfig};
-pub use task::{Task, TaskStage};
+pub use task::{HandedOutBy, Task, TaskStage};
 
 use super::folder::FoundProject;
 use crate::accounting::allowances::Used;
@@ -117,6 +119,13 @@ pub struct ProjectView {
     pub no_worktrees: Option<NotMade>,
     /// What all tasks used together, and what they may.
     pub spending: Spending,
+    /// What the [coordinator] wants to start and the person has
+    /// not answered, oldest first. [`AnswerStart`](coordinator::AnswerStart)
+    /// answers one.
+    pub asks: Arc<[coordinator::AskedStart]>,
+    /// Whether the person [stopped everything](coordinator::StopAll), so
+    /// that the coordinator starts nothing.
+    pub is_stopped: bool,
 }
 
 /// What a task or a project used so far, and what it may use.
@@ -349,6 +358,28 @@ pub enum TaskError {
         /// Why.
         why: String,
     },
+    /// To the coordinator: the person [stopped
+    /// everything](coordinator::StopAll) and has not written since.
+    AllStopped,
+    /// To the coordinator: the budget of the task or of the project is used
+    /// up.
+    UsedUp,
+    /// To the coordinator: the person stopped this task and has not written
+    /// since.
+    PersonStoppedIt,
+    /// To the coordinator: the agent is at it, or is about to begin.
+    AtWork,
+    /// To the coordinator: the person was asked and said no.
+    SaidNo {
+        /// What they wrote with it.
+        words: Option<String>,
+    },
+    /// To the coordinator: the person would have to be asked, and nobody is
+    /// there to answer.
+    NobodyToAsk {
+        /// Why they would.
+        why: coordinator::WhyAsked,
+    },
 }
 
 impl fmt::Display for TaskError {
@@ -397,6 +428,25 @@ impl fmt::Display for TaskError {
                 "the task's file can't be read, and stays as it is: {why}"
             ),
             Self::NotKept { why } => write!(f, "the task's file was not written: {why}"),
+            Self::AllStopped => f.write_str(
+                "the user stopped everything in this project, and nothing starts until they \
+                 write again",
+            ),
+            Self::UsedUp => f.write_str("the budget is used up, and only the user can raise it"),
+            Self::PersonStoppedIt => f.write_str(
+                "the user stopped this task, and it stays stopped until they write again",
+            ),
+            Self::AtWork => f.write_str("the task's agent is still at work"),
+            Self::SaidNo { words: None } => f.write_str("the user said no to it"),
+            Self::SaidNo { words: Some(words) } => {
+                write!(f, "the user said no to it, and wrote: {words}")
+            }
+            Self::NobodyToAsk { why } => {
+                write!(
+                    f,
+                    "the user would have to be asked, and nobody is there: {why}"
+                )
+            }
         }
     }
 }

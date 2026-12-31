@@ -353,6 +353,7 @@ fn make_change(folder: &Path, number: u32, change: Changed) -> Result<Task, Task
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
+    use crate::projects::work::HandedOutBy;
     use crate::types::ProjectTaskId;
 
     pub(in super::super) fn a_task(words: &str) -> Task {
@@ -362,6 +363,7 @@ pub(super) mod tests {
             title: super::super::task::title_of(words),
             words: words.to_string(),
             agent: None,
+            by: HandedOutBy::default(),
             provider: "local".to_string(),
             writes: true,
             folder: PathBuf::from("/work/shop"),
