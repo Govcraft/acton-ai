@@ -26,7 +26,7 @@
 //!
 //! - [`ReserveBudget`] is answered at once. A `ReserveInTurn` waits in the
 //!   model, with its reply envelope, until there is room, first come first
-//!   served. It is asked about again whenever a request ends or a cap
+//!   served. It is decided about again whenever a request ends or a cap
 //!   changes.
 //! - A request is over when its provider says so with [`RoundSettled`], which
 //!   comes after its [`UsageReport`], when whoever sent it leaves, or when it
@@ -46,7 +46,12 @@
 //! - [`ReserveBudget`] sets an estimate of a request's worst case aside. It
 //!   is a mutation, so two requests cannot both be allowed against the same
 //!   room. The reply envelope is kept in the model and answered when the
-//!   journal reports the hold stored.
+//!   journal reports the hold stored. Unlike without a ledger, a request that
+//!   is alone is refused as well when its worst case does not fit.
+//! - A `ReserveInTurn` waits only for others. One that does not fit on its
+//!   own is refused, also when it comes to that while it waits. The file
+//!   hears of it when there is room, so a process that ends meanwhile leaves
+//!   no hold for it.
 //! - A [`UsageReport`] for a request with a hold is kept, not posted.
 //! - [`RoundSettled`], from the provider, settles the hold: the reported
 //!   cost for a clean answer, the whole hold for a request whose outcome is
@@ -442,6 +447,24 @@ impl DurableLedger {
         Some((self.journal.reply_address(), WriteBatch { writes }))
     }
 
+    /// What is left to write when the accountant has stopped.
+    ///
+    /// A request whose hold was being written then never got its answer, and
+    /// so is never sent. Its hold is taken out of the file again, or it would
+    /// be charged when the file is next opened.
+    fn last_writes(&self) -> Vec<JournalWrite> {
+        let never_sent = self.waiting.keys().cloned().map(JournalWrite::Drop);
+        self.outbox
+            .iter()
+            .filter(|write| match write {
+                JournalWrite::Hold(hold) => !self.waiting.contains_key(&hold.key),
+                JournalWrite::Append(_) | JournalWrite::Drop(_) => true,
+            })
+            .cloned()
+            .chain(never_sent)
+            .collect()
+    }
+
     /// Rebuilds the ledger from the records a journal held when it was
     /// opened.
     ///
@@ -530,7 +553,8 @@ pub struct CostAccountant {
     /// it is over, so nothing is counted twice and nothing is left behind.
     on_their_way: BTreeMap<String, SpendHold>,
     /// Requests that wait until there is room for them beside those on their
-    /// way, first come first served. Always empty with a ledger.
+    /// way, first come first served. Only here, also with a ledger: its file
+    /// hears of a request once there is room for it.
     waiting: Vec<Waiting>,
     /// The most output each provider may be asked for, in tokens. Part of
     /// the most a request can cost.
@@ -569,13 +593,37 @@ pub(crate) struct Follows {
 /// A request that waits for room, and who to tell once there is some.
 #[derive(Debug, Clone)]
 struct Waiting {
-    /// The most it can cost.
+    request: ReserveBudget,
+    /// The most it can cost, by the prices and caps there were when it was
+    /// last decided about.
     hold: SpendHold,
     asker: OutboundEnvelope,
 }
 
 /// An answer that is due, and who gets it.
 type Answer = (OutboundEnvelope, BudgetDecision);
+
+/// What a change of the books leads to: the next writes for the journal, and
+/// the answers that are due now.
+struct Due {
+    batch: Option<(MessageAddress, WriteBatch)>,
+    answers: Vec<Answer>,
+}
+
+impl Due {
+    /// The batch in an envelope that `to` makes for the journal, and the
+    /// answers.
+    ///
+    /// `to` is a handler's `new_envelope`, so that the journal's answer comes
+    /// back to the accountant as a message.
+    fn addressed(
+        self,
+        to: impl FnOnce(&MessageAddress) -> OutboundEnvelope,
+    ) -> (Option<(OutboundEnvelope, WriteBatch)>, Vec<Answer>) {
+        let batch = self.batch.map(|(journal, batch)| (to(&journal), batch));
+        (batch, self.answers)
+    }
+}
 
 /// What a provider that comes to be counted costs, and who says so.
 #[derive(Debug, Clone, Copy)]
@@ -632,8 +680,10 @@ impl Request for ReserveIfRoom {
 /// answer only when there is room for it beside the requests on their way.
 ///
 /// It is refused when a cap is reached, and never because of what others
-/// could still cost: then it waits its turn. Books with a ledger answer at
-/// once, as they do a [`ReserveBudget`].
+/// could still cost: then it waits its turn. Books with a ledger also refuse
+/// it when it does not fit under a cap on its own, at once or as soon as that
+/// is so. They answer once its hold is on disk, and the file knows nothing of
+/// it before there is room.
 ///
 /// A caller that leaves takes its place in the queue back with
 /// [`ReleaseBudget`]. One whose accountant stops gets no reply.
@@ -1114,102 +1164,28 @@ impl CostAccountant {
         if decision != BudgetDecision::Allowed {
             return (decision, None);
         }
-        if self.ledger.is_none() {
+        let Some(ledger) = &self.ledger else {
             return (self.reserve_beside_others(request, now_ms), None);
-        }
-        let Some(budget) = self.budget.clone() else {
-            return (decision, None);
         };
-
-        let bound = self.upper_bound(&request.provider, request.input_tokens);
-        let output_limit = self.output_limit(&request.provider);
-        let spend = self.spend();
-        let Some(ledger) = self.ledger.as_mut() else {
-            return (decision, None);
-        };
-
-        let total_exposure = spend
-            .total_microusd()
-            .saturating_add(ledger.book.held_microusd());
-        let caps = budget
-            .dollar_caps_on(&request.provider)
-            .map(|(name, limit)| {
-                let exposure = spend
-                    .microusd_against(&budget, name)
-                    .saturating_add(ledger.book.held_microusd_against(&budget, name));
-                (BudgetScope::Provider(name.to_string()), limit, exposure)
-            })
-            .chain(
-                budget
-                    .total_microusd()
-                    .map(|limit| (BudgetScope::Total, limit, total_exposure)),
-            );
-        for (scope, limit, exposure) in caps {
-            if exposure.saturating_add(bound) > limit {
-                return (
-                    BudgetDecision::WouldExceed {
-                        scope,
-                        limit_microusd: limit,
-                        committed_microusd: exposure,
-                        request_microusd: bound,
-                    },
-                    None,
-                );
-            }
+        let hold = self.most_of(request, now_ms);
+        let refused = self
+            .budget
+            .as_ref()
+            .and_then(|budget| over_a_cap(budget, &self.spend(), Some(&ledger.book), &hold));
+        match refused {
+            Some(decision) => (decision, None),
+            None => self.set_aside(hold),
         }
+    }
 
-        // The same for a token cap: what is counted, what is set aside for
-        // requests in flight, and the most this request can use.
-        let bound_tokens = if budget.is_token_capped(&request.provider) {
-            request.input_tokens.saturating_add(output_limit)
-        } else {
-            0
-        };
-        for (name, limit) in budget.token_caps_on(&request.provider) {
-            let committed = spend
-                .tokens_against(&budget, name)
-                .saturating_add(ledger.book.held_tokens_against(&budget, name));
-            if committed.saturating_add(bound_tokens) > limit {
-                return (
-                    BudgetDecision::TokensWouldExceed {
-                        provider: name.to_string(),
-                        limit_tokens: limit,
-                        committed_tokens: committed,
-                        request_tokens: bound_tokens,
-                    },
-                    None,
-                );
-            }
-        }
-
-        // And for a cap the provider shares, over all who share it.
-        for (name, cap) in budget.shared_token_caps() {
-            if !budget.shares(cap, &request.provider) {
-                continue;
-            }
-            let committed = spend
-                .tokens_under(&budget, cap)
-                .saturating_add(ledger.book.held_tokens_under(&budget, cap));
-            if committed.saturating_add(bound_tokens) > cap.limit_tokens() {
-                return (
-                    BudgetDecision::SharedTokensWouldExceed {
-                        cap: name.to_string(),
-                        limit_tokens: cap.limit_tokens(),
-                        committed_tokens: committed,
-                        request_tokens: bound_tokens,
-                    },
-                    None,
-                );
-            }
-        }
-
-        let hold = SpendHold {
-            key: request.key.clone(),
-            provider: request.provider.clone(),
-            model: request.model.clone(),
-            bound_microusd: bound,
-            bound_tokens,
-            placed_at_ms: now_ms,
+    /// Places `hold` in the ledger, for a request that may go.
+    ///
+    /// Returns it when it has to be stored. Without caps nothing is set
+    /// aside.
+    fn set_aside(&mut self, hold: SpendHold) -> (BudgetDecision, Option<SpendHold>) {
+        let ledger = self.ledger.as_mut().filter(|_| self.budget.is_some());
+        let Some(ledger) = ledger else {
+            return (BudgetDecision::Allowed, None);
         };
         match ledger.book.reserve(&hold) {
             Ok(true) => (BudgetDecision::Allowed, Some(hold)),
@@ -1217,13 +1193,11 @@ impl CostAccountant {
             Ok(false) => (BudgetDecision::Allowed, None),
             Err(error) => {
                 ledger.failure = Some(error.to_string());
-                (
-                    BudgetDecision::LedgerUnavailable {
-                        ledger: ledger.path.display().to_string(),
-                        reason: error.to_string(),
-                    },
-                    None,
-                )
+                let refusal = BudgetDecision::LedgerUnavailable {
+                    ledger: ledger.path.display().to_string(),
+                    reason: error.to_string(),
+                };
+                (refusal, None)
             }
         }
     }
@@ -1239,58 +1213,103 @@ impl CostAccountant {
     fn reserve_beside_others(&mut self, request: &ReserveBudget, now_ms: i64) -> BudgetDecision {
         let hold = self.most_of(request, now_ms);
         let decision = self.decide_beside(&hold, &[]);
-        self.goes_if_allowed(hold, &decision);
+        if decision == BudgetDecision::Allowed {
+            self.on_their_way.insert(hold.key.clone(), hold);
+        }
         decision
+    }
+
+    /// Decides about a request that is asked about once, and returns what is
+    /// due.
+    fn answer(&mut self, request: &ReserveBudget, asker: OutboundEnvelope, now_ms: i64) -> Due {
+        let (decision, hold) = self.reserve(request, now_ms);
+        let answer = self.answer_once_stored(asker, decision, hold);
+        self.due_with(answer.into_iter().collect())
     }
 
     /// The same for a request that lets those that wait go first.
-    fn reserve_behind_the_queue(&mut self, request: &ReserveBudget, now_ms: i64) -> BudgetDecision {
+    fn answer_behind_the_queue(
+        &mut self,
+        request: &ReserveBudget,
+        asker: OutboundEnvelope,
+        now_ms: i64,
+    ) -> Due {
         let hold = self.most_of(request, now_ms);
         let decision = self.decide_beside(&hold, &self.waiting);
-        self.goes_if_allowed(hold, &decision);
-        decision
+        let answer = self.goes_if_allowed(hold, asker, decision);
+        self.due_with(answer.into_iter().collect())
     }
 
-    /// Notes a request as on its way, if `decision` lets it go.
-    fn goes_if_allowed(&mut self, hold: SpendHold, decision: &BudgetDecision) {
-        if *decision == BudgetDecision::Allowed {
-            self.on_their_way.insert(hold.key.clone(), hold);
-        }
-    }
-
-    /// Decides about a request, and returns the answer that is due now and
-    /// what the journal is to write.
-    ///
-    /// A request whose hold has to be stored is answered once the journal has
-    /// written it, so its asker is kept.
-    fn answer(
+    /// Puts a request at the end of the queue, and returns what is due. Its
+    /// own answer is on its way when it need not wait.
+    fn answer_in_turn(
         &mut self,
         request: &ReserveBudget,
         asker: OutboundEnvelope,
         now_ms: i64,
-    ) -> (Option<Answer>, Option<(MessageAddress, WriteBatch)>) {
-        let (decision, hold) = self.reserve(request, now_ms);
-        let Some(ledger) = self.ledger.as_mut() else {
-            return (Some((asker, decision)), None);
-        };
-        let Some(hold) = hold else {
-            return (Some((asker, decision)), ledger.dispatch(None));
+    ) -> Due {
+        self.waiting.push(Waiting {
+            request: request.clone(),
+            hold: self.most_of(request, now_ms),
+            asker,
+        });
+        self.due(None, now_ms)
+    }
+
+    /// Returns what is due after a change of the books: `write`, when there
+    /// is one, and whatever that change leaves room for.
+    ///
+    /// `write` comes first, so that the file never holds more than the caps
+    /// allow: what made the room, and then what takes it.
+    fn due(&mut self, write: Option<JournalWrite>, now_ms: i64) -> Due {
+        if let Some(ledger) = &mut self.ledger {
+            ledger.outbox.extend(write);
+        }
+        let answers = self.let_in(now_ms);
+        self.due_with(answers)
+    }
+
+    /// `answers`, and what the journal is to write next.
+    fn due_with(&mut self, answers: Vec<Answer>) -> Due {
+        let ledger = self.ledger.as_mut();
+        let batch = ledger.and_then(|ledger| ledger.dispatch(None));
+        Due { batch, answers }
+    }
+
+    /// Sets aside what a request can cost if `decision` lets it go, and
+    /// returns its answer unless that has to wait for the journal.
+    fn goes_if_allowed(
+        &mut self,
+        hold: SpendHold,
+        asker: OutboundEnvelope,
+        decision: BudgetDecision,
+    ) -> Option<Answer> {
+        if decision != BudgetDecision::Allowed {
+            return Some((asker, decision));
+        }
+        if self.ledger.is_none() {
+            self.on_their_way.insert(hold.key.clone(), hold);
+            return Some((asker, decision));
+        }
+        let (decision, hold) = self.set_aside(hold);
+        self.answer_once_stored(asker, decision, hold)
+    }
+
+    /// The answer to a request, or `None` when its `hold` has to be stored
+    /// first. The hold is then queued for the journal, and the asker kept
+    /// until it is on disk.
+    fn answer_once_stored(
+        &mut self,
+        asker: OutboundEnvelope,
+        decision: BudgetDecision,
+        hold: Option<SpendHold>,
+    ) -> Option<Answer> {
+        let (Some(ledger), Some(hold)) = (self.ledger.as_mut(), hold) else {
+            return Some((asker, decision));
         };
         ledger.waiting.insert(hold.key.clone(), asker);
-        (None, ledger.dispatch(Some(JournalWrite::Hold(hold))))
-    }
-
-    /// Puts a request at the end of the queue, and returns the answers that
-    /// are due. Its own is among them when it need not wait.
-    fn reserve_in_turn(
-        &mut self,
-        request: &ReserveBudget,
-        asker: OutboundEnvelope,
-        now_ms: i64,
-    ) -> Vec<Answer> {
-        let hold = self.most_of(request, now_ms);
-        self.waiting.push(Waiting { hold, asker });
-        self.let_in()
+        ledger.outbox.push_back(JournalWrite::Hold(hold));
+        None
     }
 
     /// Decides again about the requests that wait, now that there may be room
@@ -1298,50 +1317,72 @@ impl CostAccountant {
     ///
     /// One that still has to wait is counted as if it were on its way for
     /// those behind it, so that a large one is not passed by small ones for
-    /// ever. The first in the queue always goes once nothing is on its way.
-    fn let_in(&mut self) -> Vec<Answer> {
+    /// ever. The first in the queue always has its answer once nothing is on
+    /// its way.
+    fn let_in(&mut self, now_ms: i64) -> Vec<Answer> {
         let (mut answers, mut ahead) = (Vec::new(), Vec::new());
-        for one in std::mem::take(&mut self.waiting) {
+        for mut one in std::mem::take(&mut self.waiting) {
+            // Prices and caps can have changed while it waited.
+            one.hold = self.most_of(&one.request, now_ms);
             match self.decide_beside(&one.hold, &ahead) {
                 BudgetDecision::OthersOnTheirWay(_) => ahead.push(one),
-                decision => {
-                    self.goes_if_allowed(one.hold, &decision);
-                    answers.push((one.asker, decision));
-                }
+                decision => answers.extend(self.goes_if_allowed(one.hold, one.asker, decision)),
             }
         }
         self.waiting = ahead;
+        let failed = self.ledger.as_ref().is_some_and(|it| it.failure.is_some());
+        if failed && !self.waiting.is_empty() {
+            // It failed on one of them, and the check now refuses the rest.
+            answers.extend(self.let_in(now_ms));
+        }
         answers
     }
 
-    /// Forgets a request that is over, or that nobody wants any more, and
-    /// returns the answers that are due now.
-    fn over(&mut self, key: &str) -> Vec<Answer> {
+    /// Forgets a request that is over, or that nobody wants any more.
+    fn over(&mut self, key: &str) {
         self.on_their_way.remove(key);
         self.waiting.retain(|one| one.hold.key != key);
-        self.let_in()
     }
 
     /// Whether the request that `hold` is for may go out beside those on
     /// their way and those `ahead` of it in the queue.
+    ///
+    /// With a ledger it is also refused when it does not fit on its own. What
+    /// is spent only grows, so waiting would not help it.
     fn decide_beside(&self, hold: &SpendHold, ahead: &[Waiting]) -> BudgetDecision {
         let decision = self.check(&hold.provider);
         if decision != BudgetDecision::Allowed {
             return decision;
         }
-        let ahead = ahead.iter().map(|one| &one.hold);
-        let others = self.on_their_way.values().chain(ahead);
-        self.budget
-            .as_ref()
-            .and_then(|budget| room_taken(budget, &self.spend(), others, hold))
+        let Some(budget) = &self.budget else {
+            return decision;
+        };
+        let spend = self.spend();
+        let mut others: Vec<&SpendHold> = self.on_their_way.values().collect();
+        if let Some(ledger) = &self.ledger {
+            if let Some(refusal) = over_a_cap(budget, &spend, None, hold) {
+                return refusal;
+            }
+            others.extend(ledger.book.holds());
+        }
+        others.extend(ahead.iter().map(|one| &one.hold));
+        room_taken(budget, &spend, others, hold)
             .map_or(BudgetDecision::Allowed, BudgetDecision::OthersOnTheirWay)
     }
 
     /// The most that `request` can cost and use.
+    ///
+    /// A ledger keeps tokens only where a cap counts them. A request that is
+    /// cut short is charged what is set aside for it.
     fn most_of(&self, request: &ReserveBudget, now_ms: i64) -> SpendHold {
-        let bound_tokens = request
-            .input_tokens
-            .saturating_add(self.output_limit(&request.provider));
+        let capped = |budget: &BudgetConfig| budget.is_token_capped(&request.provider);
+        let bound_tokens = if self.ledger.is_none() || self.budget.as_ref().is_some_and(capped) {
+            request
+                .input_tokens
+                .saturating_add(self.output_limit(&request.provider))
+        } else {
+            0
+        };
         SpendHold {
             key: request.key.clone(),
             provider: request.provider.clone(),
@@ -1412,7 +1453,78 @@ impl CostAccountant {
     }
 }
 
-/// Wires the accountant's three handlers.
+/// The first cap that a request does not fit under with its worst case,
+/// `hold`, beside what is spent and what `book` holds for others. Without a
+/// `book`, the request is looked at as if it were alone.
+fn over_a_cap(
+    budget: &BudgetConfig,
+    spend: &Spend,
+    book: Option<&SpendLedger>,
+    hold: &SpendHold,
+) -> Option<BudgetDecision> {
+    let held = |by: &dyn Fn(&SpendLedger) -> u64| book.map_or(0, by);
+    let bound = hold.bound_microusd;
+    let dollars = budget
+        .dollar_caps_on(&hold.provider)
+        .map(|(name, limit)| {
+            let exposure = spend
+                .microusd_against(budget, name)
+                .saturating_add(held(&|book| book.held_microusd_against(budget, name)));
+            (BudgetScope::Provider(name.to_string()), limit, exposure)
+        })
+        .chain(budget.total_microusd().map(|limit| {
+            let exposure = spend
+                .total_microusd()
+                .saturating_add(held(&SpendLedger::held_microusd));
+            (BudgetScope::Total, limit, exposure)
+        }))
+        .find(|(_, limit, exposure)| exposure.saturating_add(bound) > *limit);
+    if let Some((scope, limit_microusd, committed_microusd)) = dollars {
+        return Some(BudgetDecision::WouldExceed {
+            scope,
+            limit_microusd,
+            committed_microusd,
+            request_microusd: bound,
+        });
+    }
+
+    // The same for a token cap: what is counted, what is set aside for
+    // requests in flight, and the most this request can use.
+    let request_tokens = hold.bound_tokens;
+    for (name, limit_tokens) in budget.token_caps_on(&hold.provider) {
+        let committed_tokens = spend
+            .tokens_against(budget, name)
+            .saturating_add(held(&|book| book.held_tokens_against(budget, name)));
+        if committed_tokens.saturating_add(request_tokens) > limit_tokens {
+            return Some(BudgetDecision::TokensWouldExceed {
+                provider: name.to_string(),
+                limit_tokens,
+                committed_tokens,
+                request_tokens,
+            });
+        }
+    }
+
+    // And for a cap the provider shares, over all who share it.
+    for (name, cap) in budget.shared_token_caps() {
+        if !budget.shares(cap, &hold.provider) {
+            continue;
+        }
+        let committed_tokens = spend
+            .tokens_under(budget, cap)
+            .saturating_add(held(&|book| book.held_tokens_under(budget, cap)));
+        if committed_tokens.saturating_add(request_tokens) > cap.limit_tokens() {
+            return Some(BudgetDecision::SharedTokensWouldExceed {
+                cap: name.to_string(),
+                limit_tokens: cap.limit_tokens(),
+                committed_tokens,
+                request_tokens,
+            });
+        }
+    }
+    None
+}
+
 /// Stops the accountant and then the journal behind it, in that order.
 ///
 /// Stopping the two side by side loses spending: the accountant handles what
@@ -1440,6 +1552,19 @@ pub(crate) async fn stop_in_order(
     }
 }
 
+/// Stops the relay to another runtime's books, once it has passed on every
+/// report and settlement that was broadcast before.
+///
+/// The providers stop first: a request that is cut short is settled as its
+/// provider stops, and the books hear of it only through the relay.
+pub(crate) async fn stop_relay(broker: &ActorHandle, relay: &ActorHandle) {
+    // A broker that cannot answer is already gone, and has nothing to flush.
+    let _ = broker.ask(FlushBroadcasts).await;
+    if let Err(error) = relay.stop().await {
+        tracing::warn!(%error, "the relay to the shared books did not stop cleanly");
+    }
+}
+
 /// Sends each answer to whoever waits for it.
 async fn tell_all(answers: Vec<Answer>) {
     for (asker, decision) in answers {
@@ -1462,15 +1587,8 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, CostAccountant>) {
     builder.mutate_on::<UsageReport>(|actor, envelope| {
         let now_ms = chrono::Utc::now().timestamp_millis();
         let (events, record) = actor.model.record_and_detect(envelope.message(), now_ms);
-        let answers = actor.model.let_in();
-        let batch = actor
-            .model
-            .ledger
-            .as_mut()
-            .and_then(|ledger| ledger.dispatch(record.map(JournalWrite::Append)))
-            // Addressed so that the journal's answer comes back here as a
-            // message.
-            .map(|(journal, batch)| (envelope.new_envelope(&journal), batch));
+        let due = actor.model.due(record.map(JournalWrite::Append), now_ms);
+        let (batch, answers) = due.addressed(|journal| envelope.new_envelope(journal));
         if events.is_empty() && batch.is_none() && answers.is_empty() {
             return Reply::ready();
         }
@@ -1495,15 +1613,8 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, CostAccountant>) {
     builder.mutate_on::<RoundSettled>(|actor, envelope| {
         let now_ms = chrono::Utc::now().timestamp_millis();
         let (events, write) = actor.model.settle(envelope.message(), now_ms);
-        let answers = actor.model.let_in();
-        let batch = actor
-            .model
-            .ledger
-            .as_mut()
-            .and_then(|ledger| ledger.dispatch(write))
-            // Addressed so that the journal's answer comes back here as a
-            // message.
-            .map(|(journal, batch)| (envelope.new_envelope(&journal), batch));
+        let due = actor.model.due(write, now_ms);
+        let (batch, answers) = due.addressed(|journal| envelope.new_envelope(journal));
         if events.is_empty() && batch.is_none() && answers.is_empty() {
             return Reply::ready();
         }
@@ -1527,11 +1638,9 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, CostAccountant>) {
     builder.mutate_on::<ReserveBudget>(|actor, envelope| {
         let now_ms = chrono::Utc::now().timestamp_millis();
         let asker = envelope.reply_envelope();
-        let (answer, batch) = actor.model.answer(envelope.message(), asker, now_ms);
-        // Addressed so that the journal's answer comes back here as a
-        // message.
-        let batch = batch.map(|(journal, batch)| (envelope.new_envelope(&journal), batch));
-        Reply::pending(write_and_tell(batch, answer.into_iter().collect()))
+        let due = actor.model.answer(envelope.message(), asker, now_ms);
+        let (batch, answers) = due.addressed(|journal| envelope.new_envelope(journal));
+        Reply::pending(write_and_tell(batch, answers))
     });
 
     // The same for a request that waits next, should there be no room for it.
@@ -1539,36 +1648,29 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, CostAccountant>) {
         let now_ms = chrono::Utc::now().timestamp_millis();
         let asker = envelope.reply_envelope();
         let ReserveIfRoom(request) = envelope.message();
-        if actor.model.ledger.is_none() {
-            let decision = actor.model.reserve_behind_the_queue(request, now_ms);
-            return Reply::pending(tell_all(vec![(asker, decision)]));
-        }
-        let (answer, batch) = actor.model.answer(request, asker, now_ms);
-        let batch = batch.map(|(journal, batch)| (envelope.new_envelope(&journal), batch));
-        Reply::pending(write_and_tell(batch, answer.into_iter().collect()))
+        let due = actor.model.answer_behind_the_queue(request, asker, now_ms);
+        let (batch, answers) = due.addressed(|journal| envelope.new_envelope(journal));
+        Reply::pending(write_and_tell(batch, answers))
     });
 
-    // The same for a request that can wait. Without a ledger it is answered
-    // when there is room for it, which may be now.
+    // The same for a request that can wait. It is answered when there is
+    // room for it, which may be now.
     builder.mutate_on::<ReserveInTurn>(|actor, envelope| {
         let now_ms = chrono::Utc::now().timestamp_millis();
         let asker = envelope.reply_envelope();
         let ReserveInTurn(request) = envelope.message();
-        if actor.model.ledger.is_none() {
-            let answers = actor.model.reserve_in_turn(request, asker, now_ms);
-            return Reply::pending(tell_all(answers));
-        }
-        let (answer, batch) = actor.model.answer(request, asker, now_ms);
-        let batch = batch.map(|(journal, batch)| (envelope.new_envelope(&journal), batch));
-        Reply::pending(write_and_tell(batch, answer.into_iter().collect()))
+        let due = actor.model.answer_in_turn(request, asker, now_ms);
+        let (batch, answers) = due.addressed(|journal| envelope.new_envelope(journal));
+        Reply::pending(write_and_tell(batch, answers))
     });
 
     // The journal has finished a batch. Requests whose hold is on disk may
     // go; a request whose hold could not be written is refused, and from
     // then on the file is behind what was really spent, so the accountant
-    // stops allowing requests. Whatever was decided in the meantime goes
-    // out as the next batch.
+    // stops allowing requests, those that wait for room among them. Whatever
+    // was decided in the meantime goes out as the next batch.
     builder.mutate_on::<BatchWritten>(|actor, envelope| {
+        let now_ms = chrono::Utc::now().timestamp_millis();
         let written = envelope.message();
         let Some(ledger) = actor.model.ledger.as_mut() else {
             return Reply::ready();
@@ -1595,23 +1697,11 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, CostAccountant>) {
             }
         }
 
-        let batch = actor
-            .model
-            .ledger
-            .as_mut()
-            .and_then(|ledger| ledger.dispatch(None))
-            // Addressed so that the journal's answer comes back here as a
-            // message.
-            .map(|(journal, batch)| (envelope.new_envelope(&journal), batch));
-        Reply::pending(async move {
-            // The journal goes back to work before the callers are answered.
-            if let Some((journal, batch)) = batch {
-                journal.send(batch).await;
-            }
-            for (waiting, decision) in answers {
-                waiting.send(decision).await;
-            }
-        })
+        let due = actor.model.due(None, now_ms);
+        let (batch, more) = due.addressed(|journal| envelope.new_envelope(journal));
+        answers.extend(more);
+        // The journal goes back to work before the callers are answered.
+        Reply::pending(write_and_tell(batch, answers))
     });
 
     // The caller left before the request reached a provider, so nothing was
@@ -1620,26 +1710,17 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, CostAccountant>) {
     builder.mutate_on::<ReleaseBudget>(|actor, envelope| {
         let now_ms = chrono::Utc::now().timestamp_millis();
         let key = envelope.message().key.clone();
-        let answers = actor.model.over(&key);
+        actor.model.over(&key);
         let released = actor.model.ledger.as_mut().and_then(|ledger| {
             ledger.waiting.remove(&key);
             ledger.reported.remove(&key);
             ledger.book.release(&key, now_ms)
         });
-        let batch = actor
+        let due = actor
             .model
-            .ledger
-            .as_mut()
-            .and_then(|ledger| ledger.dispatch(released.map(|_| JournalWrite::Drop(key))))
-            // Addressed so that the journal's answer comes back here as a
-            // message.
-            .map(|(journal, batch)| (envelope.new_envelope(&journal), batch));
-        Reply::pending(async move {
-            if let Some((journal, batch)) = batch {
-                journal.send(batch).await;
-            }
-            tell_all(answers).await;
-        })
+            .due(released.map(|_| JournalWrite::Drop(key)), now_ms);
+        let (batch, answers) = due.addressed(|journal| envelope.new_envelope(journal));
+        Reply::pending(write_and_tell(batch, answers))
     });
 
     #[cfg(test)]
@@ -1653,8 +1734,11 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, CostAccountant>) {
     // Nobody waits for the answer any more. A ledger goes by what the
     // provider says instead, which may still be charged for it.
     builder.mutate_on::<RequestOver>(|actor, envelope| {
-        let answers = actor.model.over(&envelope.message().key);
-        Reply::pending(tell_all(answers))
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        actor.model.over(&envelope.message().key);
+        let due = actor.model.due(None, now_ms);
+        let (batch, answers) = due.addressed(|journal| envelope.new_envelope(journal));
+        Reply::pending(write_and_tell(batch, answers))
     });
 
     // A graceful stop sends the journal whatever is still queued. This is
@@ -1665,10 +1749,8 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, CostAccountant>) {
     // the journal is still there to take the batch.
     builder.after_stop(|actor| {
         let last = actor.model.ledger.as_ref().and_then(|ledger| {
-            (!ledger.outbox.is_empty()).then(|| {
-                let writes = ledger.outbox.iter().cloned().collect();
-                (ledger.journal.clone(), WriteBatch { writes })
-            })
+            let writes = ledger.last_writes();
+            (!writes.is_empty()).then(|| (ledger.journal.clone(), WriteBatch { writes }))
         });
         Reply::pending(async move {
             if let Some((journal, batch)) = last {
@@ -1695,8 +1777,11 @@ fn configure_handlers(builder: &mut ManagedActor<Idle, CostAccountant>) {
     // the usual words. The ledger's file is the one opened at the start.
     // A request that waits may have room under the new caps.
     builder.mutate_on::<ConfigHeld>(|actor, envelope| {
+        let now_ms = chrono::Utc::now().timestamp_millis();
         actor.model.follow(envelope.message());
-        Reply::pending(tell_all(actor.model.let_in()))
+        let due = actor.model.due(None, now_ms);
+        let (batch, answers) = due.addressed(|journal| envelope.new_envelope(journal));
+        Reply::pending(write_and_tell(batch, answers))
     });
 
     // A mutation, and answered: whoever adds the model lets nobody use it
@@ -3424,6 +3509,243 @@ mod tests {
         app.shutdown_all().await.unwrap();
 
         assert_eq!(waiting.await.unwrap(), Err(AskError::NoReply));
+    }
+
+    // -------------------------------------------------------------------
+    // Waiting for room, with a ledger
+    // -------------------------------------------------------------------
+
+    /// An accountant whose ledger is at `path`, held to `budget`, and the
+    /// journal that writes for it.
+    async fn on_file(
+        runtime: &mut ActorRuntime,
+        path: &Path,
+        budget: crate::accounting::Budget,
+    ) -> (ActorHandle, ActorHandle) {
+        let mut pricing = claude_pricing();
+        pricing.insert("other", ModelPricing::from_dollars_per_mtok(3.0, 15.0));
+        let ledger = ledger_at(runtime, path, &pricing, false).await;
+        let journal = ledger.journal.clone();
+        let budget = budget.to_config().expect("a valid budget");
+        let (budget, ledger) = (Some(budget), Some(ledger));
+        let carried = SpendCarried::default();
+        let accountant = spawn_with_ledger(runtime, pricing, budget, ledger, carried).await;
+        (accountant, journal)
+    }
+
+    /// The keys of the holds in the file, read through a connection of its
+    /// own, as a process that starts after a kill would.
+    async fn held_on_disk(path: &Path) -> Vec<String> {
+        let database = libsql::Builder::new_local(path).build().await.unwrap();
+        let connection = database.connect().unwrap();
+        let mut rows = connection
+            .query("SELECT key FROM holds ORDER BY key", ())
+            .await
+            .unwrap();
+        let mut keys = Vec::new();
+        while let Some(row) = rows.next().await.unwrap() {
+            keys.push(row.get::<String>(0).unwrap());
+        }
+        keys
+    }
+
+    async fn ends(accountant: &ActorHandle, id: &CorrelationId, outcome: RoundOutcome) {
+        let correlation_id = id.clone();
+        accountant
+            .send(RoundSettled {
+                correlation_id,
+                outcome,
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn requests_on_a_ledger_wait_in_turn_and_are_on_disk_before_they_go() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("spend.db");
+        let mut app = ActonApp::launch_async().await;
+        let budget = crate::accounting::Budget::usd(0.65);
+        let (accountant, journal) = on_file(&mut app, &path, budget).await;
+        let first = CorrelationId::new();
+        let asked = accountant.ask(ReserveInTurn(request(&first.to_string())));
+        assert_eq!(asked.await, Ok(BudgetDecision::Allowed));
+
+        let large = waits(&accountant, request("b")).await;
+        // It would fit beside the first, and doesn't pass the large one.
+        let small = waits(&accountant, request_named("c")).await;
+        let asks = accountant.ask(ReserveIfRoom(request_named("d"))).await;
+        assert!(matches!(asks, Ok(BudgetDecision::OthersOnTheirWay(_))));
+        assert_eq!(queued(&accountant).await, ["b", "c"]);
+        // The file knows only what may have been sent.
+        assert_eq!(held_on_disk(&path).await, [first.to_string()]);
+
+        ends(&accountant, &first, RoundOutcome::NotServed).await;
+        assert_eq!(large.await.unwrap(), Ok(BudgetDecision::Allowed));
+        assert!(held_on_disk(&path).await.contains(&"b".to_owned()));
+        assert_eq!(small.await.unwrap(), Ok(BudgetDecision::Allowed));
+        assert_eq!(held_on_disk(&path).await, ["b", "c"]);
+        stop_in_order(&app.broker(), &accountant, &journal).await;
+        app.shutdown_all().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_request_on_a_ledger_that_does_not_fit_alone_is_refused_and_not_left_waiting() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = ActonApp::launch_async().await;
+        let budget = crate::accounting::Budget::usd(0.65).provider("other", 0.1);
+        let (accountant, _) = on_file(&mut app, &dir.path().join("spend.db"), budget).await;
+        let elsewhere = ReserveBudget {
+            provider: "other".to_owned(),
+            ..request("large")
+        };
+        for refused in [
+            accountant.ask(ReserveIfRoom(elsewhere.clone())).await,
+            accountant.ask(ReserveInTurn(elsewhere)).await,
+        ] {
+            assert!(
+                matches!(
+                    refused,
+                    Ok(BudgetDecision::WouldExceed {
+                        limit_microusd: 100_000,
+                        committed_microusd: 0,
+                        ..
+                    })
+                ),
+                "{refused:?}"
+            );
+        }
+
+        // One that fits alone waits until so much is spent that it doesn't.
+        // The cap itself is not reached.
+        let used = report("claude", "sonnet", 200_000, 0);
+        let first = request(&used.correlation_id.to_string());
+        assert_eq!(accountant.ask(first).await, Ok(BudgetDecision::Allowed));
+        let waiting = waits(&accountant, request("b")).await;
+        accountant.send(used.clone()).await;
+        ends(&accountant, &used.correlation_id, RoundOutcome::Served).await;
+        assert_eq!(
+            waiting.await.unwrap(),
+            Ok(BudgetDecision::WouldExceed {
+                scope: BudgetScope::Total,
+                limit_microusd: 650_000,
+                committed_microusd: 600_000,
+                request_microusd: WORST_CASE,
+            })
+        );
+        app.shutdown_all().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn requests_on_a_ledger_wait_for_room_under_a_token_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = ActonApp::launch_async().await;
+        let budget = crate::accounting::Budget::for_provider_tokens("claude", 200_000);
+        let (accountant, _) = on_file(&mut app, &dir.path().join("spend.db"), budget).await;
+        let first = CorrelationId::new();
+        let asked = accountant.ask(request(&first.to_string())).await;
+        assert_eq!(asked, Ok(BudgetDecision::Allowed));
+
+        let asks = accountant.ask(ReserveIfRoom(request("b"))).await;
+        let Ok(BudgetDecision::OthersOnTheirWay(taken)) = asks else {
+            panic!("the first is in its way: {asks:?}");
+        };
+        assert_eq!((taken.on_their_way, taken.request), (110_000, 110_000));
+
+        // The whole hold is charged for a request that was cut short, so
+        // there is no room any more.
+        let waiting = waits(&accountant, request("b")).await;
+        ends(&accountant, &first, RoundOutcome::Unknown).await;
+        assert!(matches!(
+            waiting.await.unwrap(),
+            Ok(BudgetDecision::TokensWouldExceed {
+                committed_tokens: 110_000,
+                ..
+            })
+        ));
+        app.shutdown_all().await.unwrap();
+    }
+
+    /// A request that waits when everything stops was never sent, and what is
+    /// next charged from the file doesn't include it.
+    #[tokio::test]
+    async fn a_request_that_waits_when_a_ledger_closes_leaves_nothing_in_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("spend.db");
+        let mut app = ActonApp::launch_async().await;
+        let budget = crate::accounting::Budget::usd(0.65);
+        let (accountant, journal) = on_file(&mut app, &path, budget).await;
+        let first = CorrelationId::new();
+        let asked = accountant.ask(request(&first.to_string())).await;
+        assert_eq!(asked, Ok(BudgetDecision::Allowed));
+        let given_up = waits(&accountant, request("b")).await;
+        let waiting = waits(&accountant, request("c")).await;
+        let key = "b".to_owned();
+        accountant.send(ReleaseBudget { key }).await;
+        assert_eq!(given_up.await.unwrap(), Err(AskError::NoReply));
+
+        // The first ends just before, so there would be room for the other.
+        ends(&accountant, &first, RoundOutcome::NotServed).await;
+        stop_in_order(&app.broker(), &accountant, &journal).await;
+        let answer = waiting.await.unwrap();
+        app.shutdown_all().await.unwrap();
+
+        let reopened = SpendJournal::open(&path).await.unwrap();
+        let charged: Vec<_> = reopened.records.iter().map(|record| &*record.key).collect();
+        match answer {
+            Err(AskError::NoReply) => assert!(charged.is_empty(), "{charged:?}"),
+            // The hold was on disk in time, and so it could have been sent.
+            Ok(BudgetDecision::Allowed) => assert_eq!(charged, ["c"]),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn holds_that_nobody_was_told_of_are_taken_back_at_the_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = ActonApp::launch_async().await;
+        let mut books = reserving(&mut app, &dir.path().join("spend.db"), 1.0).await;
+        let asker = || book_keeper(&books).create_envelope(None);
+        let (one, other) = (asker(), asker());
+
+        // The first hold is with the journal, the second still queued.
+        let due = books.answer_in_turn(&request("a"), one, 0);
+        assert!(due.batch.is_some() && due.answers.is_empty());
+        let due = books.answer_in_turn(&request("b"), other, 0);
+        assert!(due.batch.is_none() && due.answers.is_empty());
+
+        let mut writes = books.ledger.as_ref().unwrap().last_writes();
+        writes.sort_by(|one, other| one.key().cmp(other.key()));
+        let taken_back = ["a", "b"].map(|key| JournalWrite::Drop(key.to_owned()));
+        assert_eq!(writes, taken_back);
+        app.shutdown_all().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn requests_that_wait_are_refused_once_the_ledger_cannot_be_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = ActonApp::launch_async().await;
+        let mut books = reserving(&mut app, &dir.path().join("spend.db"), 0.5).await;
+        let asker = || book_keeper(&books).create_envelope(None);
+        let askers = [asker(), asker(), asker()];
+        for (key, asker) in ["a", "b", "c"].into_iter().zip(askers) {
+            let due = books.answer_in_turn(&request(key), asker, 0);
+            assert!(due.answers.is_empty(), "{key} has no answer yet");
+        }
+        assert_eq!(books.waiting.len(), 2);
+
+        books.ledger.as_mut().unwrap().failure = Some("the disk is full".to_owned());
+        let due = books.due(None, 0);
+
+        assert_eq!(due.answers.len(), 2);
+        for (_, decision) in due.answers {
+            assert!(matches!(decision, BudgetDecision::LedgerUnavailable { .. }));
+        }
+        assert!(books.waiting.is_empty());
+        app.shutdown_all().await.unwrap();
+    }
+
+    fn book_keeper(accountant: &CostAccountant) -> &ActorHandle {
+        &accountant.ledger.as_ref().unwrap().journal
     }
 
     #[tokio::test]

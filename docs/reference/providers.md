@@ -466,7 +466,7 @@ What a request costs is known when it has ended, so several at once could each f
 - `prompt(..).wait_for_room()` lets a request wait for the others instead, first come first served. It is then refused only when the cap is reached. `conversation().wait_for_room()` does so for every turn of a conversation. The agents a waiting turn delegates to wait as well, and the wait doesn't count toward the time their task has. The chats of `acton-ai chat`, the trials of an evaluation and the runs of `/again` always wait.
 - A request that waits is announced with `TurnLifecycle::WaitingForRoom`, and the end of its wait with `TurnLifecycle::WaitForRoomOver`. A chat session shows it as `Step::WaitingForRoom`, and counts the agents that wait in `agents_waiting_for_room`. Stopping the turn or closing the chat ends the wait and gives up the place.
 
-With a ledger file, which the next section describes, the rules are stricter: a request that is alone is refused too when it does not fit, and nothing waits.
+With a ledger file, which the next section describes, the rules are stricter: a request that is alone is refused too when it does not fit.
 
 ### Keeping a budget across restarts
 
@@ -485,7 +485,9 @@ ActonAI::builder().budget(Budget::usd(5.00).ledger("spend.db"))
 - The cap covers everything in the file and never resets. To start a new period, name a new file.
 - One process uses a file at a time. A second runtime that names a file in use fails to launch.
 - Before each request, an estimate of the most it can cost is set aside: one token for every three bytes of the request, plus the provider's whole `max_tokens` of output. A request whose estimate does not fit under the cap is refused with an error for which `is_budget_exceeded()` is true. Set `max_tokens` to what you expect to need, because a large limit makes every estimate large.
-- Requests are refused, not queued. With several in flight, one that does not fit is refused even if it would fit once the others finish.
+- With several in flight, a request that does not fit beside them is refused even if it would fit once they finish. With `wait_for_room()` it waits for them instead, as described above. One that does not fit on its own is refused at once, or as soon as so much is spent that it no longer does.
+- A request that waits is not in the file. What it can cost is set aside, and is on disk, before it is sent. A process that ends while something waits therefore leaves nothing to pay for it.
+- What waits sees every request on the same books: all runtimes of the process that share them with `spend_on`. As a file has one process at a time, no other process has requests on their way that it could miss. What an earlier process left in flight is charged in full when the file is opened, and nothing waits for it.
 - The estimate is not a guarantee. Unusual text can run to more tokens, and `extra_body` settings that raise the output limit or ask for several answers are not seen. A request that costs more than was set aside is charged what it cost.
 - A request that was sent and then cancelled, cut off, or answered without usage is charged the whole amount set aside, because what the provider billed is not known. A request the provider refused costs nothing. A request in flight when the process dies is charged in full when the file is next opened.
 - If the file cannot be opened the launch fails. If a write to it fails later, no further requests are sent.

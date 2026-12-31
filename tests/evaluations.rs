@@ -613,10 +613,15 @@ async fn a_spending_cap_ends_an_evaluation_undecided_and_without_a_file() {
 /// Four trials at once under a cap with room for only one request's most.
 /// Each answer takes `tokens`.
 async fn four_at_once(tokens: u64) -> (EvaluationOver, usize) {
+    four_under("[budget.provider_tokens]\nlocal = 1000\n", tokens).await
+}
+
+/// The same under the caps in `budget`.
+async fn four_under(budget: &str, tokens: u64) -> (EvaluationOver, usize) {
     // Slow enough that they would be on their way together.
     let round = Round::text_by_word("yes it is").paced(Duration::from_millis(20));
     let server = MockServer::start_looping(vec![round.with_usage(tokens, 0)]).await;
-    let place = Place::new(&server, "[budget.provider_tokens]\nlocal = 1000\n");
+    let place = Place::new(&server, budget);
     let cases = [case("a"), case("b"), case("c"), case("d")];
     let setup = EvalSetup::new(place.dataset(&cases)).at_once(4);
     let evaluation = place.prepare(setup).await;
@@ -633,6 +638,37 @@ async fn trials_at_once_wait_for_each_other_near_a_cap() {
     let summary = &over.results.summary;
     assert_eq!((summary.trials, summary.passed, summary.errors), (4, 4, 0));
     assert_eq!(asked, 4);
+}
+
+/// On a ledger the most one can use has to fit under the cap. That is 4096
+/// tokens of output and what is asked, about 2500, so one fits and two do not.
+#[tokio::test]
+async fn trials_at_once_wait_for_each_other_on_a_ledger() {
+    let dir = tempfile::tempdir().expect("a folder");
+    let ledger = dir.path().join("spend.db");
+    let budget = format!(
+        "[budget]\nledger = {:?}\n[budget.provider_tokens]\nlocal = 10000\n",
+        ledger.display().to_string()
+    );
+
+    let (over, asked) = four_under(&budget, 100).await;
+
+    assert_eq!(over.ending, EvaluationEnding::Finished);
+    let summary = &over.results.summary;
+    assert_eq!((summary.trials, summary.passed, asked), (4, 4, 4));
+
+    // The file has the 400 they used, so what is left is for one trial, and
+    // the next no longer fits. Its wait ends with the evaluation.
+    let (over, asked) = four_under(&budget, 4_000).await;
+
+    let EvaluationEnding::Capped(cap) = &over.ending else {
+        panic!("it ended as {:?}", over.ending);
+    };
+    assert!(
+        matches!(cap.kind, ActonAIErrorKind::TokenCapWouldBeExceeded { .. }),
+        "{cap}"
+    );
+    assert_eq!((over.results.summary.trials, asked), (1, 1));
 }
 
 #[tokio::test]

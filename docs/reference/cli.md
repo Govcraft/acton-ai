@@ -749,7 +749,7 @@ Choose one, or type `/model PROVIDER/MODEL`, for example `/model claude/claude-h
 
 **A cap on one provider.** `cap` holds the whole run. `/settings provider-cap 5` sets the most a run may spend on the chat's provider, in dollars, and `none` takes it away. It is kept as `[budget.providers]` under the provider's name and covers all of the provider's models together, both caps can hold at once, and like `cap` it needs prices and asks for its word when it goes up. On a further model, its row and the one of `token-cap` name the cap on the provider as well, as in `none ($5.00 on all of claude)`.
 
-**Near a cap.** What a request costs is known when it has ended. So while others are on their way, of this chat's agents or of `/again`, a request that could cross a cap together with them waits until they have ended. The status row then says `Waits for other requests to finish`, or how many agents wait, and Esc or Ctrl+C stops the turn as always. Only a cap that is reached stops the turn with an error. With a [ledger file](providers.md#keeping-a-budget-across-restarts) nothing waits, and such a request is refused.
+**Near a cap.** What a request costs is known when it has ended. So while others are on their way, such as the other runs of `/again`, a request that could cross a cap together with them waits until they have ended. When that holds up a turn you are watching, the status row says `Waits for other requests to finish`, and Esc or Ctrl+C stops the turn as always. Only a cap that is reached stops the turn with an error. With a [ledger file](providers.md#keeping-a-budget-across-restarts) a request that does not fit under the cap on its own does so too.
 
 **A cap in tokens.** `token-cap` is the most tokens a run may use on the chat's provider, kept as `[budget.provider_tokens]` under the provider's name. It is the cap for a provider paid for by plan, which has no prices for a spend cap to count. `/settings token-cap 2,000,000` sets it and `/settings token-cap none` takes it away. Raising it or taking it away asks for the word, like the spend cap. It cannot be taken away while the configuration has a spend cap in dollars and the provider has no prices, because the next chat would refuse to start.
 
@@ -1328,8 +1328,8 @@ then in `DIR/unfinished/`, with a `results.json` of its own.
 **A spending cap** from `[budget]` ends the evaluation when it is reached. With
 `--concurrency`, a trial whose request could cross the cap together with those of
 other trials waits until one of them has ended. With a
-[ledger file](providers.md#keeping-a-budget-across-restarts) nothing waits, and
-such a request ends the evaluation. After the cap no
+[ledger file](providers.md#keeping-a-budget-across-restarts) a request that does
+not fit under the cap on its own ends the evaluation too. After the cap no
 other trial starts, those that are out may finish, and the ones that never ran
 are not counted as failures. The command exits with code 5, because there is no
 saying how the rest would have gone. It exits with code 8 when the bar would be
