@@ -411,6 +411,16 @@ impl PathValidator {
         Ok(canonical)
     }
 
+    /// How to open `checked`, a path that this validator gave back, without
+    /// following a link that came after the check. `None` when it lies under
+    /// no root.
+    pub(crate) fn spot(&self, checked: &Path) -> Option<super::Spot> {
+        let roots = self.roots().canonical;
+        roots
+            .iter()
+            .find_map(|root| super::Spot::new(root, checked.strip_prefix(root).ok()?))
+    }
+
     /// Fails when only looking whether `path` is there would contact another
     /// computer or a device, and no allowed root is there. Goes by how the
     /// path is written, so it comes before anything that looks.
@@ -606,8 +616,9 @@ impl PathValidator {
                     // The ancestor may be a link into a denied directory.
                     self.refuse_denied(&roots, &canonical_ancestor, path)?;
 
-                    // Parent would be created under an allowed ancestor
-                    return Ok(path.to_path_buf());
+                    // Parent would be created under an allowed ancestor. The
+                    // way there has no link in it: nothing is there yet.
+                    return Ok(canonical_ancestor.join(below));
                 }
                 ancestor = next_parent;
             }

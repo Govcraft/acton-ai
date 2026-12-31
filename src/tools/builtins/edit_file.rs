@@ -6,7 +6,7 @@
 
 use super::edit_feedback;
 use crate::messages::Message;
-use crate::tools::security::PathValidator;
+use crate::tools::security::{PathValidator, Spot};
 use crate::tools::{MayChange, ToolConfig, ToolError, ToolExecutionFuture, ToolExecutorTrait};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -293,7 +293,7 @@ impl ToolExecutorTrait for EditFileTool {
                 .map_err(|e| ToolError::validation_failed("edit_file", e.to_string()))?;
 
             // Read the file
-            let content = tokio::fs::read_to_string(&canonical_path)
+            let content = super::at_spot(&validator, &canonical_path, Spot::read_text)
                 .await
                 .map_err(|e| {
                     ToolError::execution_failed("edit_file", format!("failed to read file: {e}"))
@@ -341,19 +341,17 @@ impl ToolExecutorTrait for EditFileTool {
             let diff = Self::generate_diff(&content, &new_content, &args.path);
 
             // Write the file
-            tokio::fs::write(&canonical_path, &new_content)
-                .await
-                .map_err(|e| {
-                    ToolError::execution_failed(
-                        "edit_file",
-                        super::write_refused(
-                            &kept_out,
-                            &canonical_path,
-                            "failed to write file",
-                            &e,
-                        ),
-                    )
-                })?;
+            let written = new_content.clone().into_bytes();
+            super::at_spot(&validator, &canonical_path, move |spot| {
+                spot.write(&written)
+            })
+            .await
+            .map_err(|e| {
+                ToolError::execution_failed(
+                    "edit_file",
+                    super::write_refused(&kept_out, &canonical_path, "failed to write file", &e),
+                )
+            })?;
 
             let mut result = json!({
                 "success": true,

@@ -153,16 +153,13 @@ impl GrepTool {
         })
     }
 
-    /// Searches a single file for matches.
+    /// Searches the `content` of one file for matches.
     fn search_file(
         path: &Path,
+        content: &str,
         regex: &Regex,
         context_lines: usize,
-    ) -> Result<Vec<GrepMatch>, ToolError> {
-        let content = std::fs::read_to_string(path).map_err(|e| {
-            ToolError::execution_failed("grep", format!("failed to read {}: {e}", path.display()))
-        })?;
-
+    ) -> Vec<GrepMatch> {
         let lines: Vec<&str> = content.lines().collect();
         let mut matches = Vec::new();
 
@@ -195,7 +192,7 @@ impl GrepTool {
             }
         }
 
-        Ok(matches)
+        matches
     }
 
     /// Searches one file, or every file under a directory.
@@ -214,8 +211,9 @@ impl GrepTool {
         let mut omitted = Omitted::default();
 
         if search_path.is_file() {
-            if let Ok(found) = Self::search_file(search_path, regex, context_lines) {
-                matches = found;
+            let spot = validator.spot(search_path);
+            if let Some(content) = spot.and_then(|spot| spot.read_text().ok()) {
+                matches = Self::search_file(search_path, &content, regex, context_lines);
                 files_searched = 1;
             }
         } else {
@@ -241,11 +239,13 @@ impl GrepTool {
                     omitted.ran_out_of_time = true;
                     break;
                 }
-                if !Self::is_searchable(file, validator) {
+                let Some(content) = Self::searchable(file, validator) else {
                     continue;
-                }
+                };
                 files_searched += 1;
-                let found = Self::search_file(file, regex, context_lines).unwrap_or_default();
+                // Text that isn't UTF-8 is searched for nothing.
+                let content = String::from_utf8(content).unwrap_or_default();
+                let found = Self::search_file(file, &content, regex, context_lines);
                 let room = MAX_MATCHES - matches.len();
                 truncated = found.len() > room;
                 matches.extend(found.into_iter().take(room));
@@ -265,15 +265,19 @@ impl GrepTool {
         result
     }
 
-    /// Whether a path is a text file this search may read.
-    fn is_searchable(path: &Path, validator: &PathValidator) -> bool {
-        path.is_file()
-            // Every file is checked, not only the place the walk began. A
-            // symlink inside the boundary can point anywhere, and reading
-            // through it would read its target.
-            && validator.validate(path).is_ok()
-            && std::fs::metadata(path).is_ok_and(|metadata| metadata.len() <= MAX_FILE_SIZE)
-            && std::fs::read(path).is_ok_and(|content| !looks_binary(&content))
+    /// What is in `path` if it is a text file this search may read.
+    fn searchable(path: &Path, validator: &PathValidator) -> Option<Vec<u8>> {
+        if !path.is_file() {
+            return None;
+        }
+        // Every file is checked, not only the place the walk began. A
+        // symlink inside the boundary can point anywhere, and reading
+        // through it would read its target.
+        let checked = validator.validate(path).ok()?;
+        let spot = validator.spot(&checked)?;
+        let is_small = std::fs::metadata(&checked).is_ok_and(|about| about.len() <= MAX_FILE_SIZE);
+        let content = is_small.then(|| spot.read().ok()).flatten()?;
+        (!looks_binary(&content)).then_some(content)
     }
 }
 

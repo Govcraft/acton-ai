@@ -32,6 +32,8 @@
 //! And restricts access to the current working directory.
 
 mod path;
+mod spot;
 
 pub(crate) use path::is_git_dir;
 pub use path::{PathValidationError, PathValidator};
+pub(crate) use spot::Spot;

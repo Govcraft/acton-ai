@@ -80,12 +80,18 @@ pub fn needs_approval(tool_name: &str) -> bool {
     !READ_ONLY_TOOLS.contains(&tool_name)
 }
 
+/// Whether a tool changes the one file that its argument `path` names, and
+/// nothing else.
+pub(crate) fn is_file_tool(tool_name: &str) -> bool {
+    matches!(tool_name, WRITE_FILE_TOOL | EDIT_FILE_TOOL)
+}
+
 /// Whether a tool is known to change files or what later chats are told. In
 /// a conversation where the [plan comes first](desk::Guard::PlanFirst)
 /// such a call is refused, and nobody is asked.
 pub(crate) fn is_known_to_change(tool_name: &str, arguments: &serde_json::Value) -> bool {
     match tool_name {
-        WRITE_FILE_TOOL | EDIT_FILE_TOOL => true,
+        file_tool if is_file_tool(file_tool) => true,
         MEMORY_SAVE_TOOL | MEMORY_UPDATE_TOOL | MEMORY_FORGET_TOOL => true,
         // The tool also reads.
         SETTINGS_TOOL => arguments.get("propose").is_some_and(|it| !it.is_null()),

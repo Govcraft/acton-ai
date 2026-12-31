@@ -332,6 +332,8 @@ let result = validator.validate(Path::new("/home/user/project/link.txt"));
 // Returns Err(OutsideAllowedRoots { ... })
 ```
 
+A command can put a link in the place of a folder after the check and before the file is opened. So `read_file`, `write_file`, `edit_file` and `grep` open the file one folder at a time from the allowed directory down, and follow no link on the way. A call that meets one fails and says that the path was replaced.
+
 ### Paths of other computers on Windows
 
 On Windows, looking whether `\\host\share\file` exists contacts that host. `PathValidator` refuses such a path by how it is written, before anything looks, unless an allowed directory is on the same share. The limit: a link on your own disk that leads to a share is followed before it is refused, so it does contact the host.

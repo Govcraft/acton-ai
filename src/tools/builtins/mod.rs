@@ -131,7 +131,7 @@ pub use skill_list::ListSkillsTool;
 pub(crate) use skill_list::LIST_SKILLS_TOOL;
 
 use crate::messages::ToolDefinition;
-use crate::tools::security::PathValidator;
+use crate::tools::security::{PathValidator, Spot};
 use crate::tools::{BoxedToolExecutor, ToolConfig, ToolError, ToolErrorKind};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -270,6 +270,19 @@ pub(crate) fn file_to_write(
         }
     });
     file.map_err(|e| ToolError::validation_failed(tool, e.to_string()))
+}
+
+/// Does `what` with the file at `checked`, a path `validator` gave back, off
+/// the actors' threads.
+pub(crate) async fn at_spot<T: Send + 'static>(
+    validator: &PathValidator,
+    checked: &std::path::Path,
+    what: impl FnOnce(&Spot) -> std::io::Result<T> + Send + 'static,
+) -> std::io::Result<T> {
+    let nowhere = || std::io::Error::other("it lies outside the allowed folders");
+    let spot = validator.spot(checked).ok_or_else(nowhere)?;
+    let work = tokio::task::spawn_blocking(move || what(&spot));
+    work.await.map_err(std::io::Error::other)?
 }
 
 /// Builds a filesystem-capable builtin confined to `root`.
