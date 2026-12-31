@@ -5,7 +5,7 @@
 //! task has a [`TaskWork`] of its own under this one, git steps are the
 //! [`Worktrees`]'s, and files the [`TaskFiles`]'s.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -113,10 +113,15 @@ pub struct ProjectWork {
     unreadable: Arc<[UnreadableTask]>,
     /// Who makes the worktrees, for each folder.
     worktrees: HashMap<PathBuf, ActorHandle>,
+    /// The folders that will have somebody for that in a moment.
+    coming: HashSet<PathBuf>,
     /// The folders where none can be made.
     without: HashMap<PathBuf, NotMade>,
     /// How many runs of tasks there were.
     runs: usize,
+    /// How many tasks are being handed out.
+    adding: usize,
+    /// Who waits for everything to be closed. Until then nothing begins.
     leaving: Vec<OutboundEnvelope>,
     view: watch::Sender<ProjectView>,
 }
@@ -135,6 +140,8 @@ struct Entry {
     words: Option<String>,
     /// Whether nothing but a place is missing for it to begin.
     is_queued: bool,
+    /// Whether the person agreed to where the chat goes. It holds until the
+    /// task is open, or can't be opened.
     agreed: bool,
     /// Who hears when it is open.
     opening: Vec<Asker>,
@@ -175,6 +182,14 @@ impl Entry {
             opening: Vec::new(),
             after: Vec::new(),
         }
+    }
+
+    /// Has it wait for nothing any more, and says who waited for it.
+    fn leaves_queue(&mut self) -> Vec<Asker> {
+        self.is_queued = false;
+        self.agreed = false;
+        self.now = TaskNow::AtRest;
+        std::mem::take(&mut self.opening)
     }
 
     fn is_run(&self, run: usize) -> bool {
@@ -306,6 +321,7 @@ fn from_the_person(work: &mut ManagedActor<Idle, ProjectWork, Supervising>) {
         };
         let (how, files, project) = (Arc::clone(how), files.clone(), Arc::clone(project));
         let me = actor.handle().clone();
+        actor.model.adding += 1;
         actor.handle().tracker().spawn(async move {
             let words = asked.words.clone();
             let result = hand_out(&how, &files, &project, folder, asked).await;
@@ -319,8 +335,10 @@ fn from_the_person(work: &mut ManagedActor<Idle, ProjectWork, Supervising>) {
     });
     work.mutate_on_sync::<StartTask>(|actor, ctx| {
         let (number, asker) = (ctx.message().number, ctx.reply_envelope());
+        let is_leaving = !actor.model.leaving.is_empty();
         let result = match actor.model.tasks.get_mut(&number) {
             None => Err(TaskError::NoSuchTask),
+            Some(_) if is_leaving => Err(TaskError::Stopping),
             Some(entry) => match why_not(entry) {
                 Some(why) => Err(why),
                 None if entry.task.conversation.is_some() || entry.child.is_some() => {
@@ -425,15 +443,15 @@ fn from_the_person(work: &mut ManagedActor<Idle, ProjectWork, Supervising>) {
     });
     work.mutate_on_sync::<LeaveProject>(|actor, ctx| {
         actor.model.leaving.push(ctx.reply_envelope());
-        let mut open = Vec::new();
+        let (mut open, mut askers) = (Vec::new(), Vec::new());
         for entry in actor.model.tasks.values_mut() {
             if entry.child.is_some() {
                 open.push(entry.task.number);
             } else if entry.is_queued {
-                entry.is_queued = false;
-                entry.now = TaskNow::AtRest;
+                askers.append(&mut entry.leaves_queue());
             }
         }
+        hear(actor, askers, &Err(TaskError::Stopping));
         for number in open {
             stop(actor, number, TaskStage::BrokenOff);
         }
@@ -450,6 +468,7 @@ fn from_the_tasks(work: &mut ManagedActor<Idle, ProjectWork, Supervising>) {
             result,
             task,
         } = ctx.message().clone();
+        let is_leaving = !actor.model.leaving.is_empty();
         let Some(entry) = actor.model.tasks.get_mut(&number) else {
             return;
         };
@@ -463,6 +482,7 @@ fn from_the_tasks(work: &mut ManagedActor<Idle, ProjectWork, Supervising>) {
             Ok(runs) => {
                 entry.runs = Some(runs.clone());
                 entry.agent = None;
+                entry.agreed = false;
                 if entry.now != TaskNow::Stopping {
                     entry.now = match entry.words.take() {
                         Some(_) => TaskNow::Working,
@@ -487,11 +507,12 @@ fn from_the_tasks(work: &mut ManagedActor<Idle, ProjectWork, Supervising>) {
             _ => None,
         };
         let folder = entry.task.folder.clone();
-        if begins_again.is_some() && entry.after.is_empty() {
+        if begins_again.is_some() && entry.after.is_empty() && !is_leaving {
             // It waits for others that write in the folder.
             entry.is_queued = true;
         } else {
             entry.words = None;
+            entry.agreed = false;
             let askers = std::mem::take(&mut entry.opening);
             hear(actor, askers, &result);
         }
@@ -548,6 +569,7 @@ fn from_itself(work: &mut ManagedActor<Idle, ProjectWork, Supervising>) {
             words,
             asker,
         } = ctx.message().clone();
+        actor.model.adding = actor.model.adding.saturating_sub(1);
         let result = result.map(|(task, agent)| {
             let mut entry = Entry::new(task.clone());
             entry.agent = agent;
@@ -558,6 +580,7 @@ fn from_itself(work: &mut ManagedActor<Idle, ProjectWork, Supervising>) {
         });
         answer(actor, asker, HandedOut { result });
         go_on(actor);
+        has_left(actor);
     });
     work.mutate_on_sync::<Looked>(|actor, ctx| {
         let Looked { result, asker } = ctx.message().clone();
@@ -591,7 +614,8 @@ fn from_itself(work: &mut ManagedActor<Idle, ProjectWork, Supervising>) {
     });
     work.mutate_on_sync::<HasWorktrees>(|actor, ctx| {
         let HasWorktrees { folder, worktrees } = ctx.message().clone();
-        actor.model.worktrees.insert(folder, worktrees);
+        actor.model.coming.remove(&folder);
+        actor.model.worktrees.entry(folder).or_insert(worktrees);
         go_on(actor);
     });
     work.mutate_on_sync::<ProjectsChanged>(|actor, ctx| {
@@ -650,7 +674,8 @@ fn let_go_of(actor: &Work, child: Option<(usize, SupervisedChild)>) {
 
 /// Begins what can begin, and shows how everything stands.
 fn go_on(actor: &mut Work) {
-    let waiting = actor.model.tasks.values();
+    let is_leaving = !actor.model.leaving.is_empty();
+    let waiting = actor.model.tasks.values().filter(|_| !is_leaving);
     let waiting = waiting.filter(|entry| entry.is_queued && entry.child.is_none());
     let waiting: Vec<u32> = waiting.map(|entry| entry.task.number).collect();
     for number in waiting {
@@ -670,10 +695,12 @@ fn go_on(actor: &mut Work) {
 /// Has a task open, and tells it `words`.
 fn open(actor: &mut Work, number: u32, agreed: bool, words: Option<String>, asker: Asker) {
     let hears = |actor: &Work, asker, why| hear(actor, vec![asker], &Err(why));
+    let is_leaving = !actor.model.leaving.is_empty();
     let Some(entry) = actor.model.tasks.get_mut(&number) else {
         return hears(actor, asker, TaskError::NoSuchTask);
     };
-    if let Some(why) = why_not(entry) {
+    let why = why_not(entry).or(is_leaving.then_some(TaskError::Stopping));
+    if let Some(why) = why {
         return hears(actor, asker, why);
     }
     if let Some(runs) = entry.runs.clone() {
@@ -728,7 +755,7 @@ fn begin(actor: &mut Work, number: u32) {
             entry.is_queued = true;
             entry.now = TaskNow::Starting;
         }
-        if let Some(how) = how {
+        if let Some(how) = how.filter(|_| model.coming.insert(folder.clone())) {
             has_worktrees(actor, &how, folder);
         }
         return;
@@ -757,7 +784,7 @@ fn begin(actor: &mut Work, number: u32) {
         agent: entry.agent.clone(),
         words: entry.words.clone(),
         is_first: entry.task.conversation.is_none(),
-        agreed: std::mem::take(&mut entry.agreed),
+        agreed: entry.agreed,
         in_folder,
         runs: runtime::sync::watch::Sender::new(None),
     };
@@ -782,6 +809,7 @@ fn begin(actor: &mut Work, number: u32) {
         Err(why) => {
             entry.now = TaskNow::AtRest;
             entry.words = None;
+            entry.agreed = false;
             let askers = std::mem::take(&mut entry.opening);
             hear(actor, askers, &Err(TaskError::NotStarted { why }));
         }
@@ -839,10 +867,11 @@ fn end(
     if let Some(why) = why_not(entry) {
         return said(actor, asker, Err(why));
     }
-    let is_queued = std::mem::take(&mut entry.is_queued);
-    if is_queued {
-        entry.now = TaskNow::AtRest;
-        let askers = std::mem::take(&mut entry.opening);
+    if how.is_none() && entry.now == TaskNow::Elsewhere {
+        return said(actor, asker, Err(TaskError::OpenElsewhere));
+    }
+    if entry.is_queued {
+        let askers = entry.leaves_queue();
         hear(actor, askers, &Err(TaskError::Stopping));
     }
     let Some(entry) = actor.model.tasks.get_mut(&number) else {
@@ -879,7 +908,7 @@ fn ended(actor: &mut Work, number: u32) {
 fn has_left(actor: &mut Work) {
     // One that is being merged has no run.
     let is_busy = |entry: &Entry| entry.child.is_some() || entry.now == TaskNow::Stopping;
-    if actor.model.tasks.values().any(is_busy) {
+    if actor.model.adding > 0 || actor.model.tasks.values().any(is_busy) {
         return;
     }
     for asker in std::mem::take(&mut actor.model.leaving) {

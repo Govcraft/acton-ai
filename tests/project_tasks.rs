@@ -530,6 +530,7 @@ async fn what_another_program_works_on_is_left_to_it() {
     assert_eq!(one.now, TaskNow::Elsewhere);
     let not = other.settle(1, merging(&change)).await;
     assert_eq!(not, Err(TaskError::OpenElsewhere));
+    assert_eq!(other.stop(1).await, Err(TaskError::OpenElsewhere));
     let not = other.follow_up(1, "hello").await;
     assert_eq!(not, Err(TaskError::OpenElsewhere));
     // A title is nobody's work.
@@ -693,5 +694,31 @@ async fn a_decision_that_came_to_nothing_changes_nothing() {
     let stage = &view.task(1).expect("it is there").task.stage;
     assert!(matches!(stage, TaskStage::Answered { .. }), "{stage:?}");
     app.settle(1, merging(&change)).await.expect("it is merged");
+    app.ends().await;
+}
+
+#[tokio::test]
+async fn nothing_begins_once_the_person_leaves() {
+    let machine = Machine::without_git();
+    let app = machine.app(|_| {}).await;
+    // It is told only now that it has to work in the folder itself.
+    app.hand_out(None, "wait").await.expect("handed out");
+    timeout(PATIENCE, app.ends()).await.expect("nobody waits");
+    assert!(machine.model.asked.lock().expect("a lock").is_empty());
+}
+
+#[tokio::test]
+async fn whoever_waits_for_a_task_hears_that_the_person_leaves() {
+    let machine = Machine::new();
+    let app = machine.app(|project| project.tasks_at_once = Some(1)).await;
+    for _ in 0..2 {
+        app.hand_out(None, "wait").await.expect("it is handed out");
+    }
+    let is_queued = TaskNow::Queued(QueuedFor::Place);
+    app.once(|view| view.task(2).is_some_and(|one| one.now == is_queued))
+        .await;
+    let (opened, left) = tokio::join!(app.open(2), app.work.ask(LeaveProject));
+    assert_eq!(opened.err(), Some(TaskError::Stopping));
+    left.expect("it answers");
     app.ends().await;
 }
