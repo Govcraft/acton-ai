@@ -1,0 +1,221 @@
+//! What is kept of each worktree beside its files, so that a program that
+//! was killed finds its way again.
+
+use std::io::{self, Write as _};
+use std::path::{Path, PathBuf};
+
+use mti::prelude::*;
+use serde::{Deserialize, Serialize};
+
+use crate::owner_only;
+use crate::types::WorktreeId;
+
+/// The file with what is known of a worktree.
+const ABOUT: &str = "about.json";
+
+/// Its files, as the agent sees them.
+const FILES: &str = "files";
+
+/// What a merge that is under way has written down.
+const MERGE: &str = "merge";
+
+/// What the name of a folder for one step begins with.
+const SCRATCH: &str = "step-";
+
+/// The folder with the worktrees made from one checkout.
+#[derive(Clone, Debug)]
+pub(super) struct Place {
+    root: PathBuf,
+}
+
+/// What is known of one worktree.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct About {
+    pub(super) id: WorktreeId,
+    /// Whose it is, in the words of whoever asked for it.
+    pub(super) made_for: String,
+    /// The top of the person's checkout.
+    pub(super) top: PathBuf,
+    /// The way from there to the folder the agent works in.
+    pub(super) inside: PathBuf,
+    /// The branch the person was on. `None` when they were on none.
+    pub(super) branch: Option<String>,
+    /// The commit they were on.
+    pub(super) head: String,
+    /// When it was made, in seconds since 1970.
+    pub(super) made_at: u64,
+    /// The commit with the person's files as they were. `None` while the
+    /// worktree is being made.
+    pub(super) start: Option<String>,
+    /// The commit with what the last look found.
+    pub(super) change: Option<String>,
+    /// Where git keeps what belongs to it.
+    pub(super) own: Option<PathBuf>,
+    /// Folders that are repositories of their own, and empty here.
+    pub(super) empty: Vec<PathBuf>,
+    /// New files of the person's that were too large to copy.
+    pub(super) too_large: Vec<PathBuf>,
+    /// Since when nobody works in it.
+    pub(super) rests_since: Option<u64>,
+    /// Whether it is on its way out.
+    #[serde(default)]
+    pub(super) goes: bool,
+}
+
+impl Place {
+    /// The folder in `all` for the checkout whose git folder is `own`. A
+    /// repository can have several, and a merge goes to the one that the
+    /// worktree was made from.
+    pub(super) fn of(all: &Path, own: &Path) -> io::Result<Self> {
+        let code =
+            "repository".create_type_id_v5(NamespaceId::URL, own.as_os_str().as_encoded_bytes());
+        let root = all.join(code.to_string());
+        owner_only::create_dir_all(&root)?;
+        // A worktree's path is compared with what git says of it.
+        Ok(Self {
+            root: std::fs::canonicalize(root)?,
+        })
+    }
+
+    /// The file whose lock a program holds while it does a git step.
+    pub(super) fn lock(&self) -> PathBuf {
+        self.root.join("lock")
+    }
+
+    fn of_one(&self, id: &WorktreeId) -> PathBuf {
+        self.root.join(id.to_string())
+    }
+
+    pub(super) fn files(&self, id: &WorktreeId) -> PathBuf {
+        self.of_one(id).join(FILES)
+    }
+
+    pub(super) fn merge(&self, id: &WorktreeId) -> PathBuf {
+        self.of_one(id).join(MERGE)
+    }
+
+    /// A folder for what one step needs only while it runs.
+    pub(super) fn scratch(&self) -> io::Result<tempfile::TempDir> {
+        tempfile::Builder::new()
+            .prefix(SCRATCH)
+            .tempdir_in(&self.root)
+    }
+
+    /// Takes away what steps left that never came to their end. Only for
+    /// whoever holds the [`lock`](Self::lock).
+    pub(super) fn drop_scratch(&self) {
+        let Ok(entries) = std::fs::read_dir(&self.root) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            if entry.file_name().to_string_lossy().starts_with(SCRATCH) {
+                let _ = remove_all(&entry.path());
+            }
+        }
+    }
+
+    pub(super) fn save(&self, about: &About) -> io::Result<()> {
+        let folder = self.of_one(&about.id);
+        owner_only::create_dir_all(&folder)?;
+        write_whole(&folder.join(ABOUT), &serde_json::to_vec_pretty(about)?)
+    }
+
+    pub(super) fn read(&self, id: &WorktreeId) -> io::Result<About> {
+        let text = std::fs::read(self.of_one(id).join(ABOUT))?;
+        Ok(serde_json::from_slice(&text)?)
+    }
+
+    /// Every worktree there is, the oldest first. Also the ids of those that
+    /// were never made or are almost gone, with no word about them.
+    pub(super) fn all(&self) -> io::Result<(Vec<About>, Vec<WorktreeId>)> {
+        let (mut known, mut unknown) = (Vec::new(), Vec::new());
+        for entry in std::fs::read_dir(&self.root)? {
+            let name = entry?.file_name();
+            let Ok(id) = WorktreeId::parse(&name.to_string_lossy()) else {
+                continue;
+            };
+            match self.read(&id) {
+                Ok(about) => known.push(about),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => unknown.push(id),
+                // A newer program can have written it, so it stays.
+                Err(error) => {
+                    tracing::warn!(%id, %error, "nothing can be read about a worktree");
+                }
+            }
+        }
+        known.sort_by_key(|about| (about.made_at, about.id.to_string()));
+        Ok((known, unknown))
+    }
+
+    /// Takes away the files of `id`, and leaves what is known of it.
+    pub(super) fn drop_files(&self, id: &WorktreeId) -> io::Result<()> {
+        remove_all(&self.files(id))
+    }
+
+    /// Takes away everything about `id`.
+    pub(super) fn forget(&self, id: &WorktreeId) -> io::Result<()> {
+        remove_all(&self.of_one(id))
+    }
+}
+
+/// Writes all of a file or nothing of it.
+pub(super) fn write_whole(path: &Path, text: &[u8]) -> io::Result<()> {
+    let folder = path.parent().unwrap_or(Path::new("."));
+    let mut draft = tempfile::NamedTempFile::new_in(folder)?;
+    draft.write_all(text)?;
+    draft.as_file().sync_all()?;
+    draft.persist(path).map_err(|error| error.error)?;
+    Ok(())
+}
+
+/// Removes a folder with everything in it, also what was made read-only, as
+/// some tools make what they download. A link in it is removed, and what it
+/// leads to stays.
+fn remove_all(folder: &Path) -> io::Result<()> {
+    let first = match std::fs::remove_dir_all(folder) {
+        Ok(()) => return Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => error,
+    };
+    if first.kind() != io::ErrorKind::PermissionDenied {
+        return Err(first);
+    }
+    open_up(folder);
+    std::fs::remove_dir_all(folder)
+}
+
+/// Lets the owner change every folder in `folder`.
+fn open_up(folder: &Path) {
+    let Ok(about) = std::fs::symlink_metadata(folder) else {
+        return;
+    };
+    if !about.is_dir() {
+        return;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = about.permissions().mode() | 0o700;
+        let _ = std::fs::set_permissions(folder, std::fs::Permissions::from_mode(mode));
+    }
+    let Ok(entries) = std::fs::read_dir(folder) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        open_up(&entry.path());
+    }
+}
+
+/// The bytes of all files in `folder`, whether git knows them or not.
+/// What can't be read counts nothing.
+pub(super) fn bytes_in(folder: &Path) -> u64 {
+    let Ok(entries) = std::fs::read_dir(folder) else {
+        return 0;
+    };
+    let sizes = entries.flatten().map(|entry| match entry.file_type() {
+        Ok(kind) if kind.is_dir() => bytes_in(&entry.path()),
+        Ok(kind) if kind.is_file() => entry.metadata().map_or(0, |about| about.len()),
+        _ => 0,
+    });
+    sizes.sum()
+}

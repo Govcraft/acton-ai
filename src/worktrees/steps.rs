@@ -1,0 +1,754 @@
+//! Making a worktree, looking at what changed in it, and taking it away.
+
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
+use super::change::{
+    moment, Change, ChangedFile, FileDiff, HowChanged, LeftOut, NotMade, NotMerged, Worktree,
+    WorktreeError,
+};
+use super::git::{as_git_reads, is_too_old, parts, path_of, Checkout, GitFailed};
+use super::kept::{write_whole, About, Place};
+use crate::types::{ChangeId, WorktreeId};
+
+/// The file that names what git ignores and a worktree gets all the same.
+const INCLUDED: &str = ".worktreeinclude";
+
+/// The most of one file's difference that is read.
+const LONGEST_DIFF: usize = 512 * 1024;
+
+/// The largest new file, in bytes, that is copied to a worktree or taken from
+/// one. What git keeps once, it keeps for good, and hosts refuse larger ones.
+const LARGEST_NEW: u64 = 100_000_000;
+
+/// How a link to a repository is written in a list of files.
+const REPOSITORY: &[u8] = b"160000";
+
+/// Works on the worktrees of one repository, one step at a time.
+#[derive(Clone, Debug)]
+pub(super) struct Steps {
+    pub(super) place: Place,
+    /// The person's checkout.
+    pub(super) theirs: Checkout,
+    /// The way from its top to the person's folder.
+    pub(super) inside: PathBuf,
+    /// Files and folders of the person's that no worktree gets.
+    pub(super) closed: Vec<PathBuf>,
+    /// Where a test has a merge end as if the program were killed.
+    #[cfg(test)]
+    pub(super) cut: Option<Cut>,
+}
+
+/// A point in a merge at which a program can be killed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Cut {
+    Noted,
+    Locked,
+    FilesWritten,
+    IndexMade,
+    BranchMoved,
+}
+
+/// What a look found, by git's names for it.
+pub(super) struct Looked {
+    pub(super) about: About,
+    /// The commit the worktree started from.
+    pub(super) start: String,
+    /// The commit with what is in it now.
+    pub(super) change: String,
+    pub(super) id: ChangeId,
+    pub(super) left_out: Vec<LeftOut>,
+}
+
+impl Steps {
+    /// The steps for the repository that `folder` is in, with its worktrees
+    /// in `all`.
+    pub(super) async fn over(
+        folder: &Path,
+        all: &Path,
+        closed: &[PathBuf],
+    ) -> Result<Self, NotMade> {
+        let Ok(old) = is_too_old(folder).await else {
+            return Err(NotMade::NoGit);
+        };
+        if let Some(has) = old {
+            return Err(NotMade::GitTooOld { has });
+        }
+        // Hooks are looked for here, and there are none.
+        let empty = all.join("no-hooks");
+        crate::owner_only::create_dir_all(&empty)?;
+        let Some((theirs, inside)) = Checkout::around(folder, &empty).await? else {
+            return Err(NotMade::NotInGit);
+        };
+        let place = Place::of(all, &theirs.own)?;
+        let mut closed = closed.to_vec();
+        // Where the home folder is a repository, the worktrees lie in it.
+        closed.push(std::fs::canonicalize(all)?);
+        let closed = closed.iter().filter_map(|path| {
+            let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.clone());
+            let inside = path.strip_prefix(&theirs.top).ok()?;
+            (!inside.as_os_str().is_empty()).then(|| inside.to_path_buf())
+        });
+        Ok(Self {
+            closed: closed.collect(),
+            place,
+            theirs,
+            inside,
+            #[cfg(test)]
+            cut: None,
+        })
+    }
+
+    /// Makes a worktree with the person's files as they are now.
+    pub(super) async fn begin(&self, made_for: String, now: u64) -> Result<Worktree, NotMade> {
+        let git = |asked: &[&str]| self.theirs.git(asked);
+        let head = git(&["rev-parse", "-q", "--verify", "HEAD^{commit}"]);
+        let head = head.said().await?;
+        if head.code != Some(0) {
+            return Err(NotMade::NoCommitYet);
+        }
+        let head = String::from_utf8_lossy(&head.out).trim().to_string();
+        if !git(&["ls-files", "-z", "--unmerged"])
+            .read()
+            .await?
+            .is_empty()
+        {
+            return Err(NotMade::UnfinishedMerge);
+        }
+        self.no_filter_is_missed().await?;
+
+        let mut about = About {
+            id: WorktreeId::new(),
+            made_for,
+            top: self.theirs.top.clone(),
+            inside: self.inside.clone(),
+            branch: self.branch().await?,
+            head: head.clone(),
+            made_at: now,
+            start: None,
+            change: None,
+            own: None,
+            empty: Vec::new(),
+            too_large: Vec::new(),
+            rests_since: None,
+            goes: false,
+        };
+        self.place.save(&about)?;
+        match self.fill(&mut about, &head).await {
+            Ok(()) => Ok(self.shown(&about)),
+            Err(why) => {
+                if let Err(error) = self.away(&mut about).await {
+                    tracing::warn!(id = %about.id, %error, "part of a worktree was left behind");
+                }
+                Err(why)
+            }
+        }
+    }
+
+    async fn fill(&self, about: &mut About, head: &str) -> Result<(), NotMade> {
+        let scratch = self.place.scratch()?;
+        let now = self.files_now(&self.theirs, scratch.path(), "theirs");
+        let Files { tree, left_out, .. } = now.await?;
+        let is_there = self.inside.as_os_str().is_empty() || self.has(&tree, &self.inside).await?;
+        if !is_there {
+            return Err(NotMade::LeftOutByGit);
+        }
+        let start = if self.tree_of(head).await? == tree {
+            head.to_string()
+        } else {
+            let message = "Uncommitted files, as an agent found them";
+            commit(&self.theirs, &tree, head, message).await?
+        };
+        let mut empty = self.repositories_in(&start).await?;
+        self.check_out(about, &start).await?;
+        self.copy_included(&self.place.files(&about.id)).await?;
+        for left in left_out {
+            match left {
+                LeftOut::Repository(path) => empty.push(path),
+                LeftOut::TooLarge(path) => about.too_large.push(path),
+            }
+        }
+        about.empty = empty;
+        about.start = Some(start);
+        self.place.save(about)?;
+        Ok(())
+    }
+
+    /// Has git put the files of `commit` in the worktree's folder.
+    ///
+    /// What git knows of a worktree holds its commits against git's own
+    /// tidying, by the worktree's `HEAD`. No ref does: `git push --mirror`
+    /// would send it, with what the person hasn't committed. The lock keeps
+    /// `git worktree prune` away while the files are gone.
+    async fn check_out(&self, about: &mut About, commit: &str) -> Result<(), WorktreeError> {
+        let files = self.place.files(&about.id);
+        let git = self.theirs.git(["worktree", "add", "--quiet", "--detach"]);
+        // Twice, for one whose files are gone: git holds on to that.
+        let git = git.args(["--force", "--force", "--lock"]).arg(&files);
+        git.arg(commit).read().await?;
+        let mark = std::fs::read(files.join(".git"))?;
+        let own = mark.strip_prefix(b"gitdir: ").unwrap_or(&mark);
+        let own = std::fs::canonicalize(path_of(own.trim_ascii_end()))?;
+        if !own.starts_with(self.theirs.shared.join("worktrees")) {
+            return Err(WorktreeError::Failed(format!(
+                "git keeps the worktree at an unexpected place, {}",
+                own.display()
+            )));
+        }
+        let why = "acton-ai: an agent's work, which goes when it is merged or thrown away\n";
+        std::fs::write(own.join("locked"), why)?;
+        about.own = Some(own);
+        self.place.save(about)?;
+        Ok(())
+    }
+
+    /// Gives a worktree that lost its files its files back, and has it in
+    /// use.
+    pub(super) async fn take_up(&self, id: &WorktreeId) -> Result<Worktree, WorktreeError> {
+        let mut about = self.about(id)?;
+        if !self.place.files(id).is_dir() {
+            let start = about.start.clone().ok_or(WorktreeError::NoSuchWorktree)?;
+            let commit = about.change.clone().unwrap_or_else(|| start.clone());
+            self.check_out(&mut about, &commit).await?;
+            // To the agent its changes are changes, as they were before.
+            let own = about.own.clone().ok_or(WorktreeError::NoSuchWorktree)?;
+            let files = self.theirs.beside(self.place.files(id), own);
+            files.git(["reset", "--quiet", &start]).read().await?;
+            self.copy_included(&self.place.files(id)).await?;
+        }
+        about.rests_since = None;
+        self.place.save(&about)?;
+        Ok(self.shown(&about))
+    }
+
+    /// Finds what is in the worktree now, and has git hold on to it.
+    pub(super) async fn look(&self, id: &WorktreeId) -> Result<Looked, WorktreeError> {
+        let mut about = self.about(id)?;
+        let Some(start) = about.start.clone() else {
+            return Err(WorktreeError::NoSuchWorktree);
+        };
+        let from = self.tree_of(&start).await?;
+        let was = match &about.change {
+            // One that nobody held can be gone. It is made again then.
+            Some(change) => self.tree_of(change).await.ok(),
+            None => None,
+        };
+        let files = self.place.files(id);
+        let (tree, left_out) = if files.is_dir() {
+            self.agents_files(&about).await?
+        } else {
+            let was = was.clone().ok_or(WorktreeError::NoSuchWorktree)?;
+            (was, Vec::new())
+        };
+        let change = match (&about.change, was) {
+            (Some(change), Some(was)) if was == tree => change.clone(),
+            _ => {
+                let message = "What an agent changed";
+                let change = commit(&self.theirs, &tree, &start, message).await?;
+                about.change = Some(change.clone());
+                self.place.save(&about)?;
+                change
+            }
+        };
+        Ok(Looked {
+            id: ChangeId::of(format!("{from}\n{tree}\n").as_bytes()),
+            about,
+            start,
+            change,
+            left_out,
+        })
+    }
+
+    /// The files in the worktree as a tree of git's, and what is new there
+    /// and not in it.
+    async fn agents_files(&self, about: &About) -> Result<(String, Vec<LeftOut>), WorktreeError> {
+        let own = about.own.clone().filter(|own| own.is_dir());
+        let own = own.unwrap_or_else(|| self.theirs.shared.clone());
+        let files = self.theirs.beside(self.place.files(&about.id), own);
+        let scratch = self.place.scratch()?;
+        let index = match files.own == files.shared {
+            // Somebody took git's part of the worktree away. That of the
+            // person's checkout says nothing about these files.
+            true => scratch.path().join("agents"),
+            false => copy_index(&files, scratch.path(), "agents")?,
+        };
+        // A repository of the person's inside theirs is an empty folder
+        // here, and stays what it is.
+        let left_out = add_all(&files, &index, &about.empty).await?;
+        let tree = files.git(["write-tree"]).index(&index).line().await?;
+        Ok((tree, left_out))
+    }
+
+    /// What changed from `start` to `change`, file by file.
+    pub(super) async fn files_between(
+        &self,
+        start: &str,
+        change: &str,
+    ) -> Result<Vec<ChangedFile>, GitFailed> {
+        let asked = |how| {
+            let asked = [
+                "diff-tree",
+                "-r",
+                "-z",
+                "-M",
+                "--no-ext-diff",
+                "--no-textconv",
+            ];
+            let git = self.theirs.git(asked);
+            git.arg(how).arg(start).arg(change)
+        };
+        let raw = asked("--raw").read().await?;
+        let counted = asked("--numstat").read().await?;
+        let mut lines = counts(&counted).into_iter();
+        let mut raw = parts(&raw);
+        let mut files = Vec::new();
+        while let Some(entry) = raw.next() {
+            let how = entry.rsplit(|byte| *byte == b' ').next();
+            let how = how.and_then(<[u8]>::first).copied();
+            let Some(path) = raw.next().map(path_of) else {
+                break;
+            };
+            let (path, how) = match how {
+                Some(b'A') => (path, HowChanged::Added),
+                Some(b'D') => (path, HowChanged::Deleted),
+                Some(b'R') => match raw.next().map(path_of) {
+                    Some(now) => (now, HowChanged::Renamed(path)),
+                    None => break,
+                },
+                _ => (path, HowChanged::Edited),
+            };
+            let lines = lines.next().flatten();
+            files.push(ChangedFile { path, how, lines });
+        }
+        Ok(files)
+    }
+
+    /// The difference in the file `path` of a change.
+    pub(super) async fn diff_of(
+        &self,
+        looked: &Looked,
+        path: &Path,
+    ) -> Result<FileDiff, WorktreeError> {
+        let files = self.files_between(&looked.start, &looked.change).await?;
+        let file = files.into_iter().find(|file| file.path == path);
+        let was = file.and_then(|file| match file.how {
+            HowChanged::Renamed(was) => Some(was),
+            _ => None,
+        });
+        let asked = [
+            "diff-tree",
+            "-r",
+            "-p",
+            "-M",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+        ];
+        let mut git = self.theirs.git(asked);
+        git = git.arg(&looked.start).arg(&looked.change).arg("--");
+        for path in [Some(path), was.as_deref()].into_iter().flatten() {
+            git = git.arg(literally(path));
+        }
+        let text = git.read().await?;
+        let is_cut = text.len() > LONGEST_DIFF;
+        let text = &text[..text.len().min(LONGEST_DIFF)];
+        // A cut line would look like another change than the one made.
+        let whole = match (is_cut, text.iter().rposition(|byte| *byte == b'\n')) {
+            (true, Some(end)) => &text[..=end],
+            _ => text,
+        };
+        Ok(FileDiff {
+            text: String::from_utf8_lossy(whole).into(),
+            is_cut,
+        })
+    }
+
+    /// A change as a front end is told of it.
+    pub(super) async fn change_of(
+        &self,
+        looked: &Looked,
+        fits: Result<super::change::MergesInto, NotMerged>,
+    ) -> Result<Change, WorktreeError> {
+        Ok(Change {
+            id: looked.id.clone(),
+            worktree: looked.about.id.clone(),
+            files: self.files_between(&looked.start, &looked.change).await?,
+            left_out: looked.left_out.clone(),
+            fits,
+        })
+    }
+
+    /// Says that nobody works in the worktree from `now` on.
+    pub(super) fn rest(&self, id: &WorktreeId, now: u64) -> Result<(), WorktreeError> {
+        let mut about = self.about(id)?;
+        about.rests_since.get_or_insert(now);
+        self.place.save(&about)?;
+        Ok(())
+    }
+
+    /// Takes the files of a worktree that rests away, once git holds what
+    /// changed in them. Returns whether they are gone: they stay when some
+    /// of them are no part of the change.
+    pub(super) async fn fold(&self, id: &WorktreeId) -> Result<bool, WorktreeError> {
+        let looked = self.look(id).await?;
+        if !looked.left_out.is_empty() {
+            return Ok(false);
+        }
+        let own = looked.about.own.as_ref().filter(|own| own.is_dir());
+        let Some(own) = own else {
+            // Nothing would hold the commit.
+            return Ok(false);
+        };
+        let files = self.theirs.beside(self.place.files(id), own.clone());
+        let hold = ["update-ref", "--no-deref", "HEAD", &looked.change];
+        files.git(hold).read().await?;
+        self.drop_files(id).await?;
+        Ok(true)
+    }
+
+    /// Takes a worktree away with everything that belongs to it.
+    pub(super) async fn away(&self, about: &mut About) -> Result<(), WorktreeError> {
+        about.goes = true;
+        self.place.save(about)?;
+        self.drop_files(&about.id).await?;
+        self.drop_own(about)?;
+        self.place.forget(&about.id)?;
+        Ok(())
+    }
+
+    async fn drop_files(&self, id: &WorktreeId) -> Result<(), WorktreeError> {
+        let (place, id) = (self.place.clone(), id.clone());
+        let dropped = tokio::task::spawn_blocking(move || place.drop_files(&id)).await;
+        dropped.map_err(std::io::Error::other)??;
+        Ok(())
+    }
+
+    /// Takes away what git keeps of a worktree. Git's own command for it
+    /// reads the worktree's `.git` file, which an agent can have changed.
+    fn drop_own(&self, about: &About) -> Result<(), WorktreeError> {
+        let files = self.place.files(&about.id).join(".git");
+        let Ok(entries) = std::fs::read_dir(self.theirs.shared.join("worktrees")) else {
+            return Ok(());
+        };
+        for entry in entries.flatten() {
+            let leads_to = std::fs::read(entry.path().join("gitdir"));
+            let is_it = leads_to.is_ok_and(|to| path_of(to.trim_ascii_end()) == files);
+            if is_it {
+                self.drop_own_at(&entry.path())?;
+            }
+        }
+        Ok(())
+    }
+
+    fn drop_own_at(&self, own: &Path) -> Result<(), WorktreeError> {
+        if own.starts_with(self.theirs.shared.join("worktrees")) && own.is_dir() {
+            std::fs::remove_dir_all(own)?;
+        }
+        Ok(())
+    }
+
+    /// What is known of `id`.
+    pub(super) fn about(&self, id: &WorktreeId) -> Result<About, WorktreeError> {
+        let about = self.place.read(id);
+        let about = about.map_err(|_| WorktreeError::NoSuchWorktree)?;
+        match about.goes || about.start.is_none() {
+            true => Err(WorktreeError::NoSuchWorktree),
+            false => Ok(about),
+        }
+    }
+
+    pub(super) fn shown(&self, about: &About) -> Worktree {
+        let top = self.place.files(&about.id);
+        Worktree {
+            id: about.id.clone(),
+            made_for: about.made_for.clone(),
+            folder: top.join(&about.inside),
+            has_files: top.is_dir(),
+            top,
+            made_from: about.top.join(&about.inside),
+            branch: about.branch.clone(),
+            made_at: moment(about.made_at),
+            rests_since: about.rests_since.map(moment),
+            empty: about.empty.clone(),
+            too_large: about.too_large.clone(),
+            room: None,
+        }
+    }
+
+    /// The branch the person is on, or `None`.
+    pub(super) async fn branch(&self) -> Result<Option<String>, GitFailed> {
+        let asked = ["symbolic-ref", "-q", "--short", "HEAD"];
+        let said = self.theirs.git(asked).said().await?;
+        let name = String::from_utf8_lossy(&said.out).trim().to_string();
+        Ok((said.code == Some(0) && !name.is_empty()).then_some(name))
+    }
+
+    pub(super) async fn tree_of(&self, commit: &str) -> Result<String, GitFailed> {
+        let tree = format!("{commit}^{{tree}}");
+        let asked = ["rev-parse", "-q", "--verify", &tree];
+        self.theirs.git(asked).line().await
+    }
+
+    /// The files of `checkout` as they are now: with what isn't committed and
+    /// what is new, without what git ignores.
+    pub(super) async fn files_now(
+        &self,
+        checkout: &Checkout,
+        scratch: &Path,
+        name: &str,
+    ) -> Result<Files, WorktreeError> {
+        let index = copy_index(checkout, scratch, name)?;
+        let left_out = add_all(checkout, &index, &self.closed).await?;
+        let tree = checkout.git(["write-tree"]).index(&index).line().await?;
+        Ok(Files {
+            index,
+            tree,
+            left_out,
+        })
+    }
+
+    /// Whether `tree` has something at `path`.
+    async fn has(&self, tree: &str, path: &Path) -> Result<bool, GitFailed> {
+        let git = self
+            .theirs
+            .git(["ls-tree", "-z", "--full-tree", tree, "--"]);
+        Ok(!git.arg(path).read().await?.is_empty())
+    }
+
+    /// Says so when a file of the person's goes through a filter that isn't
+    /// run.
+    async fn no_filter_is_missed(&self) -> Result<(), NotMade> {
+        if self.theirs.not_run.is_empty() {
+            return Ok(());
+        }
+        let asked = [
+            "ls-files",
+            "-z",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+        ];
+        let files = self.theirs.git(asked).read().await?;
+        let asked = ["check-attr", "-z", "--stdin", "filter"];
+        let said = self.theirs.git(asked).input(files).read().await?;
+        let words: Vec<&[u8]> = parts(&said).collect();
+        for [_, _, filter] in words.as_chunks::<3>().0 {
+            let used = String::from_utf8_lossy(filter);
+            let missed = self.theirs.not_run.iter().find(|one| one.name == used);
+            if let Some(filter) = missed {
+                return Err(NotMade::Filter {
+                    name: filter.name.clone(),
+                    command: filter.command.clone(),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// The folders in `commit` that are repositories of their own.
+    async fn repositories_in(&self, commit: &str) -> Result<Vec<PathBuf>, GitFailed> {
+        let asked = ["ls-tree", "-r", "-z", "--full-tree", commit];
+        let entries = self.theirs.git(asked).read().await?;
+        let entries = parts(&entries).filter(|entry| entry.starts_with(REPOSITORY));
+        let paths = entries.filter_map(|entry| entry.splitn(2, |byte| *byte == b'\t').nth(1));
+        Ok(paths.map(path_of).collect())
+    }
+
+    /// Copies the files that git ignores and the person wants in every
+    /// worktree.
+    async fn copy_included(&self, files: &Path) -> Result<(), WorktreeError> {
+        let top = &self.theirs.top;
+        let list = top.join(INCLUDED);
+        if !std::fs::symlink_metadata(&list).is_ok_and(|about| about.is_file()) {
+            return Ok(());
+        }
+        let ignored = ["ls-files", "-z", "--others", "--ignored"];
+        let named = self.theirs.git(ignored).arg("--exclude-from").arg(&list);
+        let named = named.read().await?;
+        let ignored = self.theirs.git(ignored).arg("--exclude-standard");
+        let ignored = ignored.read().await?;
+        let ignored: std::collections::HashSet<&[u8]> = parts(&ignored).collect();
+        let both = parts(&named).filter(|name| ignored.contains(name));
+        let is_open = |path: &PathBuf| !is_in(&self.closed, path);
+        let paths: Vec<PathBuf> = both.map(path_of).filter(is_open).collect();
+        let (from, to) = (top.clone(), files.to_path_buf());
+        let copying = tokio::task::spawn_blocking(move || {
+            for path in paths {
+                copy_one(&from.join(&path), &to.join(&path)).map_err(|error| {
+                    std::io::Error::new(
+                        error.kind(),
+                        format!("{} was not copied: {error}", path.display()),
+                    )
+                })?;
+            }
+            Ok::<_, std::io::Error>(())
+        });
+        copying.await.map_err(std::io::Error::other)??;
+        Ok(())
+    }
+}
+
+/// Copies one file, or one link as the link it is.
+fn copy_one(from: &Path, to: &Path) -> std::io::Result<()> {
+    let about = std::fs::symlink_metadata(from)?;
+    if let Some(folder) = to.parent() {
+        std::fs::create_dir_all(folder)?;
+    }
+    if about.is_symlink() {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(std::fs::read_link(from)?, to)?;
+    } else if about.is_file() {
+        std::fs::copy(from, to)?;
+    }
+    Ok(())
+}
+
+/// A copy of the index of `checkout` to work with, so that its own stays as
+/// it is.
+fn copy_index(checkout: &Checkout, scratch: &Path, name: &str) -> std::io::Result<PathBuf> {
+    let copy = scratch.join(name);
+    if let Some(index) = Index::read(&checkout.own.join("index"))? {
+        index.write(&copy)?;
+    }
+    Ok(copy)
+}
+
+/// An index, byte for byte, with the time it was written.
+///
+/// Git goes by that time: a file that changed in the same moment as its
+/// index was written may have changed after it, and is read again. A copy
+/// with a later time would hide such a change.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Index {
+    pub(super) bytes: Vec<u8>,
+    written: SystemTime,
+}
+
+impl Index {
+    /// The one at `path`. `None` when there is none.
+    pub(super) fn read(path: &Path) -> std::io::Result<Option<Self>> {
+        match std::fs::read(path) {
+            Ok(bytes) => Ok(Some(Self {
+                bytes,
+                written: std::fs::metadata(path)?.modified()?,
+            })),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub(super) fn write(&self, path: &Path) -> std::io::Result<()> {
+        write_whole(path, &self.bytes)?;
+        let file = std::fs::File::options().write(true).open(path)?;
+        file.set_modified(self.written)
+    }
+
+    /// Writes it in an open file.
+    pub(super) fn write_in(&self, file: &mut std::fs::File) -> std::io::Result<()> {
+        std::io::Write::write_all(file, &self.bytes)?;
+        file.set_modified(self.written)?;
+        file.sync_all()
+    }
+}
+
+/// Makes a commit of ours, in nobody's name.
+pub(super) async fn commit(
+    checkout: &Checkout,
+    tree: &str,
+    parent: &str,
+    message: &str,
+) -> Result<String, GitFailed> {
+    let mut git = checkout.git(["commit-tree", tree, "-p", parent]);
+    for who in ["AUTHOR", "COMMITTER"] {
+        git = git
+            .env(&format!("GIT_{who}_NAME"), "acton-ai")
+            .env(&format!("GIT_{who}_EMAIL"), "acton-ai@localhost");
+    }
+    git.input(message).line().await
+}
+
+/// Files as git has them in its store.
+pub(super) struct Files {
+    /// An index that knows them.
+    pub(super) index: PathBuf,
+    /// The tree of them.
+    pub(super) tree: String,
+    /// What is new and not in it.
+    pub(super) left_out: Vec<LeftOut>,
+}
+
+/// Adds what is new and changed in `checkout` to the index at `index`,
+/// without what is `closed` and what can't be added, which it returns.
+async fn add_all(
+    checkout: &Checkout,
+    index: &Path,
+    closed: &[PathBuf],
+) -> Result<Vec<LeftOut>, WorktreeError> {
+    let new = ["ls-files", "-z", "--others", "--exclude-standard"];
+    let new = checkout.git(new).index(index).read().await?;
+    let mut left_out = Vec::new();
+    for name in parts(&new) {
+        // Git names a folder only where it is a repository of its own.
+        if let Some(folder) = name.strip_suffix(b"/") {
+            let folder = path_of(folder);
+            if !is_in(closed, &folder) {
+                left_out.push(LeftOut::Repository(folder));
+            }
+            continue;
+        }
+        let path = path_of(name);
+        let about = std::fs::symlink_metadata(checkout.top.join(&path));
+        let is_large = about.is_ok_and(|about| about.is_file() && about.len() > LARGEST_NEW);
+        if is_large && !is_in(closed, &path) {
+            left_out.push(LeftOut::TooLarge(path));
+        }
+    }
+    let mut wanted = b":(top)\0".to_vec();
+    let not_added = left_out.iter().map(|left| match left {
+        LeftOut::Repository(path) | LeftOut::TooLarge(path) => path,
+    });
+    for path in closed.iter().chain(not_added) {
+        wanted.extend(b":(exclude,top,literal)");
+        wanted.extend(as_git_reads(path));
+        wanted.push(0);
+    }
+    let asked = ["add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul"];
+    let add = checkout.git(asked).index(index).input(wanted);
+    add.read().await?;
+    Ok(left_out)
+}
+
+/// Whether `path` is one of `folders` or in one of them.
+fn is_in(folders: &[PathBuf], path: &Path) -> bool {
+    folders.iter().any(|folder| path.starts_with(folder))
+}
+
+/// `path` for git, where no character in it means anything else.
+fn literally(path: &Path) -> std::ffi::OsString {
+    let mut said = std::ffi::OsString::from(":(top,literal)");
+    said.push(path);
+    said
+}
+
+/// The lines that came and went in each file of a `--numstat -z` list.
+fn counts(list: &[u8]) -> Vec<Option<(u64, u64)>> {
+    let mut counts = Vec::new();
+    let mut entries = list.split(|byte| *byte == 0);
+    while let Some(entry) = entries.next().filter(|entry| !entry.is_empty()) {
+        let mut fields = entry.splitn(3, |byte| *byte == b'\t');
+        let mut number = || {
+            let field = fields.next()?;
+            std::str::from_utf8(field).ok()?.parse().ok()
+        };
+        let (came, went) = (number(), number());
+        if fields.next().is_some_and(<[u8]>::is_empty) {
+            // A file with a new name: both names follow by themselves.
+            entries.next();
+            entries.next();
+        }
+        counts.push(came.zip(went));
+    }
+    counts
+}

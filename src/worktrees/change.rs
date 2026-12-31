@@ -1,0 +1,443 @@
+//! What a front end is told about worktrees and what changed in them.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
+
+use crate::types::{ChangeId, WorktreeId};
+
+/// A worktree an agent can work in.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Worktree {
+    /// Its id.
+    pub id: WorktreeId,
+    /// Whose it is, in the words of whoever asked for it.
+    pub made_for: String,
+    /// The folder to work in: what the person's folder is, in the worktree.
+    pub folder: PathBuf,
+    /// The top of the worktree. Above [`folder`](Self::folder) where the
+    /// person's folder is one inside its repository.
+    pub top: PathBuf,
+    /// The person's folder that it was made from.
+    pub made_from: PathBuf,
+    /// The branch the person was on. `None` when they were on none.
+    pub branch: Option<String>,
+    /// When it was made.
+    pub made_at: SystemTime,
+    /// Since when nobody works in it.
+    pub rests_since: Option<SystemTime>,
+    /// Whether its files are there. A worktree that rested for long has only
+    /// what changed in it, and gets its files back with
+    /// [`UseWorktree`](super::UseWorktree).
+    pub has_files: bool,
+    /// Folders that are repositories of their own, by their way from the
+    /// top. They are empty here.
+    pub empty: Vec<PathBuf>,
+    /// New files in the person's folder that are too large to copy, by their
+    /// way from the top. They aren't here.
+    pub too_large: Vec<PathBuf>,
+    /// The bytes its files take on disk, with those that git ignores. `None`
+    /// when nobody asked.
+    pub room: Option<u64>,
+}
+
+/// What an agent changed, as a look at its worktree found it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Change {
+    /// The change. A merge brings back the change with this id or none.
+    pub id: ChangeId,
+    /// Where it was made.
+    pub worktree: WorktreeId,
+    /// The files that differ, in the order of their names.
+    pub files: Vec<ChangedFile>,
+    /// What is new in the worktree and no part of the change.
+    pub left_out: Vec<LeftOut>,
+    /// Whether it could be merged now, and why not.
+    pub fits: Result<MergesInto, NotMerged>,
+}
+
+/// Something new in a worktree that is no part of the change, by its way from
+/// the top.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum LeftOut {
+    /// A folder that the agent made a repository of its own.
+    Repository(PathBuf),
+    /// A file that is too large to keep in git.
+    TooLarge(PathBuf),
+}
+
+/// Where a change would go.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct MergesInto {
+    /// The branch the person is on now. Name it in
+    /// [`MergeChange`](super::MergeChange).
+    pub branch: String,
+    /// Whether other commits came to it since the worktree was made.
+    pub moved_on: bool,
+    /// Files with edits of the person's that aren't committed and that the
+    /// change touches too. The merge leaves those edits uncommitted.
+    pub beside_edits: Vec<PathBuf>,
+}
+
+/// One file that differs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ChangedFile {
+    /// The file, by its way from the top of the repository.
+    pub path: PathBuf,
+    /// What happened to it.
+    pub how: HowChanged,
+    /// Lines that came and lines that went. `None` for a file that isn't
+    /// text.
+    pub lines: Option<(u64, u64)>,
+}
+
+/// What happened to a file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum HowChanged {
+    /// It is new.
+    Added,
+    /// Its text changed, or whether it can be run.
+    Edited,
+    /// It is gone.
+    Deleted,
+    /// It had another name, which is given here. Its text may have changed
+    /// too.
+    Renamed(PathBuf),
+}
+
+/// How a change comes to the person's folder.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum MergeAs {
+    /// One commit on their branch, with this message, in their name.
+    Commit(String),
+    /// Edits in their files that they commit themselves.
+    Edits,
+}
+
+/// A change that was merged.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Merged {
+    /// The branch it is on now.
+    pub branch: String,
+    /// The commit. `None` for a change that came as edits.
+    pub commit: Option<String>,
+    /// The person's settings ask for signed commits, and this one isn't
+    /// signed.
+    pub is_unsigned: bool,
+}
+
+/// A step that git or the disk did not let through, or that found nothing to
+/// work on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum WorktreeError {
+    /// There is no such worktree any more.
+    NoSuchWorktree,
+    /// Another program works on the worktrees of this folder.
+    Busy,
+    /// The worktree has changed since the look.
+    ChangedSince,
+    /// A step failed. Holds what to tell the person.
+    Failed(String),
+}
+
+/// Why there is no worktree.
+///
+/// Where the folder has none, one agent at a time can change files there.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum NotMade {
+    /// There is no git on this machine.
+    NoGit,
+    /// The git on this machine is too old.
+    GitTooOld {
+        /// Its version.
+        has: String,
+    },
+    /// The folder is in no repository.
+    NotInGit,
+    /// The repository has no commit yet.
+    NoCommitYet,
+    /// The folder is one that git ignores or finds no file in.
+    LeftOutByGit,
+    /// Files clash from a merge that isn't finished.
+    UnfinishedMerge,
+    /// Files go through a filter that isn't run beside an agent's files.
+    Filter {
+        /// Its name in git's settings.
+        name: String,
+        /// The command it runs.
+        command: String,
+    },
+    /// The worktrees take all the room they may.
+    NoRoom {
+        /// The bytes they take.
+        takes: u64,
+        /// The bytes they may take.
+        may: u64,
+    },
+    /// The step did not work.
+    Failed(WorktreeError),
+}
+
+/// Why a change did not become a branch. The worktree is as it was.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum NotKept {
+    /// Nothing changed in the worktree.
+    Nothing,
+    /// There is a branch of that name.
+    NameTaken,
+    /// A branch can't have that name.
+    NotAName,
+    /// Git doesn't know who the person is, so there is nobody to commit as.
+    NobodyToCommitAs,
+    /// The step did not work.
+    Failed(WorktreeError),
+}
+
+/// Why a change was not merged. The person's folder is as it was, unless
+/// [`Left`](Self::Left) says otherwise.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum NotMerged {
+    /// Nothing differs from what is there.
+    Nothing,
+    /// The person is on another branch than the one that was named.
+    OtherBranch {
+        /// The branch they are on. `None` when they are on none.
+        now: Option<String>,
+    },
+    /// The folder is in the middle of something of git's, such as a rebase.
+    Unfinished(String),
+    /// These files changed on the branch in the same places. The agent has
+    /// to fit its change in.
+    Clashes(Vec<PathBuf>),
+    /// It builds on edits in these files that the person has not committed.
+    /// It fits once they have, or as [`Edits`](MergeAs::Edits).
+    NeedsEditsCommitted(Vec<PathBuf>),
+    /// Something of the person's is in the way in these files: edits in the
+    /// same places, or a file that git ignores or doesn't know.
+    InTheWay(Vec<PathBuf>),
+    /// Git doesn't know who the person is (`user.name` and `user.email`), so
+    /// there is nobody to commit as.
+    NobodyToCommitAs,
+    /// Another git command is at work in the folder.
+    GitIsBusy,
+    /// The branch or a file changed during the merge.
+    MovedOn,
+    /// It could not be written, and these files could not be put back,
+    /// because somebody else changed them meanwhile.
+    Left(Vec<PathBuf>),
+    /// The step did not work.
+    Failed(WorktreeError),
+}
+
+impl std::fmt::Display for WorktreeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NoSuchWorktree => f.write_str("there is no such worktree any more"),
+            Self::Busy => f.write_str("another program works on the worktrees of this folder"),
+            Self::ChangedSince => f.write_str("the worktree has changed since the look"),
+            Self::Failed(why) => f.write_str(why),
+        }
+    }
+}
+
+impl std::error::Error for WorktreeError {}
+
+impl std::fmt::Display for NotMade {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NoGit => f.write_str("there is no git on this machine"),
+            Self::GitTooOld { has } => {
+                let (major, minor) = super::git::NEEDED;
+                write!(
+                    f,
+                    "git {has} is too old: {major}.{minor} or later is needed"
+                )
+            }
+            Self::NotInGit => f.write_str("the folder is in no git repository"),
+            Self::NoCommitYet => f.write_str("the repository has no commit yet"),
+            Self::LeftOutByGit => f.write_str("git ignores the folder or has no file in it"),
+            Self::UnfinishedMerge => {
+                f.write_str("files in the folder clash from a merge that isn't finished")
+            }
+            Self::Filter { name, command } => write!(
+                f,
+                "files go through the filter {name} (`{command}`), which isn't run beside an \
+                 agent's files"
+            ),
+            Self::NoRoom { takes, may } => write!(
+                f,
+                "the worktrees take {} of the {} they may",
+                gigabytes(*takes),
+                gigabytes(*may)
+            ),
+            Self::Failed(error) => error.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for NotMade {}
+
+impl std::fmt::Display for NotMerged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Nothing => f.write_str("nothing differs from what is there"),
+            Self::OtherBranch { now: Some(now) } => write!(f, "the folder is on {now} now"),
+            Self::OtherBranch { now: None } => f.write_str("the folder is on no branch"),
+            Self::Unfinished(what) => {
+                write!(f, "the folder is in the middle of a {what}")
+            }
+            Self::Clashes(files) => {
+                write!(f, "the branch changed in the same places: {}", names(files))
+            }
+            Self::NeedsEditsCommitted(files) => write!(
+                f,
+                "it builds on edits that aren't committed: {}",
+                names(files)
+            ),
+            Self::InTheWay(files) => {
+                write!(f, "something of yours is in the way: {}", names(files))
+            }
+            Self::NobodyToCommitAs => {
+                f.write_str("git doesn't know your name and email address, so it can't commit")
+            }
+            Self::GitIsBusy => f.write_str("another git command is at work in the folder"),
+            Self::MovedOn => f.write_str("the folder changed during the merge"),
+            Self::Left(files) => write!(
+                f,
+                "it could not be written, and these files changed meanwhile and were left as \
+                 they are: {}",
+                names(files)
+            ),
+            Self::Failed(error) => error.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for NotMerged {}
+
+impl std::fmt::Display for NotKept {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Nothing => f.write_str("nothing changed in the worktree"),
+            Self::NameTaken => f.write_str("there is a branch of that name"),
+            Self::NotAName => f.write_str("a branch can't have that name"),
+            Self::NobodyToCommitAs => NotMerged::NobodyToCommitAs.fmt(f),
+            Self::Failed(error) => error.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for NotKept {}
+
+impl From<WorktreeError> for NotKept {
+    fn from(error: WorktreeError) -> Self {
+        Self::Failed(error)
+    }
+}
+
+impl From<super::git::GitFailed> for NotKept {
+    fn from(failed: super::git::GitFailed) -> Self {
+        Self::Failed(failed.into())
+    }
+}
+
+impl From<NotMade> for WorktreeError {
+    /// What keeps a folder from having worktrees keeps every other step from
+    /// working too.
+    fn from(why: NotMade) -> Self {
+        match why {
+            NotMade::Failed(error) => error,
+            why => Self::Failed(why.to_string()),
+        }
+    }
+}
+
+impl From<WorktreeError> for NotMade {
+    fn from(error: WorktreeError) -> Self {
+        Self::Failed(error)
+    }
+}
+
+impl From<WorktreeError> for NotMerged {
+    fn from(error: WorktreeError) -> Self {
+        Self::Failed(error)
+    }
+}
+
+impl From<super::git::GitFailed> for WorktreeError {
+    fn from(failed: super::git::GitFailed) -> Self {
+        Self::Failed(failed.to_string())
+    }
+}
+
+impl From<std::io::Error> for WorktreeError {
+    fn from(error: std::io::Error) -> Self {
+        Self::Failed(error.to_string())
+    }
+}
+
+impl From<super::git::GitFailed> for NotMade {
+    fn from(failed: super::git::GitFailed) -> Self {
+        Self::Failed(failed.into())
+    }
+}
+
+impl From<std::io::Error> for NotMade {
+    fn from(error: std::io::Error) -> Self {
+        Self::Failed(error.into())
+    }
+}
+
+impl From<super::git::GitFailed> for NotMerged {
+    fn from(failed: super::git::GitFailed) -> Self {
+        Self::Failed(failed.into())
+    }
+}
+
+impl From<std::io::Error> for NotMerged {
+    fn from(error: std::io::Error) -> Self {
+        Self::Failed(error.into())
+    }
+}
+
+/// The part of a file's difference that is shown, as git writes it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct FileDiff {
+    /// The text, from its `diff --git` line on.
+    pub text: Arc<str>,
+    /// Whether there is more than that.
+    pub is_cut: bool,
+}
+
+/// The moment `seconds` after 1970 began.
+pub(super) fn moment(seconds: u64) -> SystemTime {
+    SystemTime::UNIX_EPOCH + Duration::from_secs(seconds)
+}
+
+fn names(files: &[PathBuf]) -> String {
+    let names: Vec<_> = files.iter().map(|file| shown(file)).collect();
+    names.join(", ")
+}
+
+fn shown(file: &Path) -> String {
+    file.display().to_string()
+}
+
+fn gigabytes(bytes: u64) -> String {
+    #[allow(clippy::cast_precision_loss)]
+    let gigabytes = bytes as f64 / 1e9;
+    format!("{gigabytes:.1} GB")
+}
