@@ -20,6 +20,7 @@ use crate::approval::{
     call_fields, call_parts, fields_text, make_safe, ChangeKind, ChangeRow, Extent, Limits,
     QuestionParts, Showing,
 };
+use crate::cli::agents::goes_to;
 use crate::cli::output::{fitted, room_on};
 use crate::config::tool::{ProposalPart, ProposalParts, ProposeSetting};
 use crate::session::asked::{AskedCall, SettingAnswer};
@@ -93,10 +94,16 @@ pub(super) fn proposal_rows(question: &ProposeSetting, room: usize) -> Shown {
     };
     let parts = |extent| question.parts(extent, &limits);
     let short = parts(Extent::Short);
-    let mut rows = drawn_proposal(&short);
-    let whole = short
-        .shortened
-        .then(|| drawn_proposal(&parts(Extent::Whole)));
+    let drawn = |parts: &ProposalParts| {
+        let mut rows = drawn_proposal(parts);
+        // Under what changes, and over the model's own words.
+        if let Some(place) = &question.goes_to {
+            rows.insert(1, Line::of(Tone::Strong, goes_to(place)));
+        }
+        rows
+    };
+    let mut rows = drawn(&short);
+    let whole = short.shortened.then(|| drawn(&parts(Extent::Whole)));
     if whole.is_some() {
         rows.push(shortened(WHOLE_PROPOSAL));
     }

@@ -368,7 +368,7 @@ pub(crate) fn answers_on(agent: &AgentFile, providers: &[ProviderInfo]) -> Strin
     }
 }
 
-fn goes_to(location: &ProviderLocation) -> String {
+pub(crate) fn goes_to(location: &ProviderLocation) -> String {
     let place = place(location);
     format!("this chat goes to: {place}, all of it, with your next message")
 }

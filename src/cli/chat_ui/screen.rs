@@ -3369,6 +3369,7 @@ fn file_row(asking: &Asking, room: usize) -> Line {
 mod tests {
     use super::super::receipt::Spend;
     use super::*;
+    use crate::providers::ProviderLocation;
     use crate::tools::plan::PlanStep;
     use crate::types::{CorrelationId, TurnId};
 
@@ -5018,6 +5019,7 @@ mod tests {
             reason: "steadier answers for this task".to_string(),
             can_save,
             conversations_own: false,
+            goes_to: None,
         }
     }
 
@@ -5061,6 +5063,28 @@ mod tests {
         assert_eq!(printed(&effects), ["      ✓ yes, saved as the default"]);
         // A proposal is not a call the person approved.
         assert_eq!(screen.approved, 0);
+    }
+
+    /// A yes to a provider on another machine is a yes to that machine, so
+    /// the question names it.
+    #[test]
+    fn a_proposal_that_sends_the_chat_to_another_machine_names_it() {
+        let start = Instant::now();
+        let mut screen = wide(100);
+        let mut question = proposal(false);
+        question.goes_to = Some(ProviderLocation::PrivateNetwork {
+            host: "10.0.0.5".to_string(),
+        });
+        screen.asked_setting(&question, start);
+        let lines = printed(&screen.take_effects());
+        assert_eq!(
+            lines[1..],
+            [
+                "      from 0.7 to 0.2",
+                "      this chat goes to: 10.0.0.5, all of it, with your next message",
+                "      its reason: steadier answers for this task",
+            ]
+        );
     }
 
     /// Where the change cannot be saved there is no third answer, on the

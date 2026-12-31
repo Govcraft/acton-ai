@@ -1490,3 +1490,36 @@ async fn a_message_behind_a_choice_nobody_agreed_to_is_held() {
     assert!(view.turn.is_none());
     assert_eq!(one.requests().len(), 1);
 }
+
+/// The model may propose a provider on the person's own network. That is
+/// another machine than this one, so the question says so, and a yes to it is
+/// a yes to that place.
+#[tokio::test]
+async fn a_yes_to_a_proposed_provider_on_the_network_sends_the_chat_there() {
+    let script = vec![
+        proposes("call_1", "provider", "near"),
+        Round::text("Say more."),
+    ];
+    let one = MockServer::start(script).await;
+    let other = MockServer::start(Vec::new()).await;
+    let folder = tempfile::tempdir().expect("a folder");
+    let near = "[providers.near]\ntype = \"openai-compatible\"\n\
+                base_url = \"http://10.0.0.5:8000/v1\"\nmodel = \"larger\"\n";
+    let config = format!("{}{near}", two(&one, &other));
+    let app = App::new(&config, &folder).await;
+    let session = app.open().await;
+    let _here = session.attend().await;
+    say(&session, "a secret").await;
+
+    let asked = proposed(&session).await;
+    let host = "10.0.0.5".to_string();
+    assert_eq!(
+        asked.goes_to,
+        Some(ProviderLocation::PrivateNetwork { host })
+    );
+    let yes = AnswerSetting::new(asked.id, SettingAnswer::ForChat);
+    assert!(answer(&session, yes).await, "the answer is taken");
+    answered(&session, 2).await;
+    let settings = session.view().settings;
+    assert_eq!(settings.provider, OpensOn::Chosen("near".to_string()));
+}

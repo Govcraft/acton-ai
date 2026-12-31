@@ -647,7 +647,13 @@ pub(super) fn take_proposed(
         Proposable::Provider => value.as_str().map(ConversationChoice::provider_named),
     };
     let choice = choice.ok_or(NotChosen::NotListed)?;
-    take(actor, ChooseForConversation::new(choice), doing)?;
+    let choose = ChooseForConversation::new(choice);
+    // The question named the place.
+    let choose = match proposal.goes_to.clone() {
+        Some(place) => choose.agreed_to(place),
+        None => choose,
+    };
+    take(actor, choose, doing)?;
     save(actor);
     Ok(())
 }
