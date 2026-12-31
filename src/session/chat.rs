@@ -1747,8 +1747,11 @@ fn leave_off(actor: &mut Chat, turn: TurnId) {
             What::Question(asked) => Some((at, asked.content())),
             _ => None,
         });
-    let news =
-        begins_at.and_then(|_| choices::news_of_who_answers(actor, &setup.conversation.history()));
+    // It has them already when the question is there.
+    let history = setup.conversation.history();
+    let news = is_missing(begins_at, &history)
+        .then(|| choices::news_of_who_answers(actor, &history))
+        .flatten();
     let ending = async move {
         let conversation = &setup.conversation;
         setup.ai.cancel_turn(&turn).await;
