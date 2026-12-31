@@ -1,0 +1,142 @@
+//! What is known of a task: the part that is kept in its file.
+
+use std::path::PathBuf;
+use std::time::{Duration, SystemTime};
+
+use serde::{Deserialize, Serialize};
+
+use crate::types::{ConversationId, ProjectTaskId, WorktreeId};
+
+/// The most characters of a title that is made of what was asked.
+const MOST_IN_A_TITLE: usize = 80;
+
+/// Work in a project that was handed to an agent.
+///
+/// One task is one saved chat, and a worktree when it changes files.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+pub struct Task {
+    /// Which one it is, wherever it is written down.
+    pub id: ProjectTaskId,
+    /// What a person calls it by. Each project counts its own.
+    pub number: u32,
+    /// What it is about, in a line.
+    pub title: String,
+    /// What was asked, without the keys and tokens that were in it.
+    pub words: String,
+    /// The agent it was handed to. `None` for one without a role.
+    pub agent: Option<String>,
+    /// The provider that it began on.
+    pub provider: String,
+    /// Whether it may change files.
+    pub writes: bool,
+    /// The project's folder.
+    pub folder: PathBuf,
+    /// The worktree it works in. `None` before it begins, for one that only
+    /// reads, and where there are no worktrees.
+    pub worktree: Option<WorktreeId>,
+    /// The name its chat is saved under.
+    pub chat: String,
+    /// The chat, once it began.
+    pub conversation: Option<ConversationId>,
+    /// When it was handed out, in seconds since 1970.
+    pub(super) made_at: u64,
+    /// How far it is.
+    pub stage: TaskStage,
+    /// How often its file was changed.
+    pub(super) revision: u32,
+}
+
+/// How far a task is, as its file says.
+///
+/// What it does at this moment is [`TaskNow`](super::TaskNow).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+#[non_exhaustive]
+pub enum TaskStage {
+    /// It was handed out and has not begun.
+    Waiting,
+    /// An agent works on it.
+    Working,
+    /// The person stopped it.
+    Stopped,
+    /// Its program ended while an agent worked on it.
+    BrokenOff,
+    /// It could not begin, or its last answer failed.
+    Failed {
+        /// Why.
+        why: String,
+    },
+    /// The agent answered.
+    Answered {
+        /// The end of what it said.
+        said: String,
+    },
+    /// The person merged its change.
+    Merged {
+        /// The branch it is on.
+        branch: String,
+        /// The commit. `None` when the change was left uncommitted.
+        commit: Option<String>,
+    },
+    /// The person kept its change as a branch.
+    Kept {
+        /// The branch.
+        branch: String,
+    },
+    /// The person threw its change away.
+    ThrownAway,
+    /// The person closed it, and there was no change.
+    Closed,
+}
+
+impl Task {
+    /// When it was handed out.
+    #[must_use]
+    pub fn made_at(&self) -> SystemTime {
+        SystemTime::UNIX_EPOCH + Duration::from_secs(self.made_at)
+    }
+}
+
+impl TaskStage {
+    /// Whether the person is done with the task. Nothing changes it any
+    /// more.
+    #[must_use]
+    pub const fn is_over(&self) -> bool {
+        matches!(
+            self,
+            Self::Merged { .. } | Self::Kept { .. } | Self::ThrownAway | Self::Closed
+        )
+    }
+}
+
+/// A title for what was asked: its first line, cut between two words.
+pub(super) fn title_of(words: &str) -> String {
+    let line = words.lines().map(str::trim).find(|line| !line.is_empty());
+    let line = line.unwrap_or_default();
+    if line.chars().count() <= MOST_IN_A_TITLE {
+        return line.to_string();
+    }
+    let cut: String = line.chars().take(MOST_IN_A_TITLE).collect();
+    let whole = cut
+        .rsplit_once(' ')
+        .map_or(cut.as_str(), |(whole, _)| whole);
+    format!("{whole}…")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_title_is_the_first_line_of_what_was_asked() {
+        assert_eq!(
+            title_of("\n  Add percentiles.\nMind the API."),
+            "Add percentiles."
+        );
+        let long = title_of(&"percentiles ".repeat(20));
+        assert!(long.ends_with("percentiles…") && long.chars().count() <= MOST_IN_A_TITLE + 1);
+        assert_eq!(title_of(" "), "");
+    }
+}

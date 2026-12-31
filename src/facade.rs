@@ -5822,6 +5822,19 @@ impl ActonAIBuilder {
                 Some(resolved)
             }
         };
+        let own_folder = approvals.as_ref().and_then(|it| it.own_folder());
+        if let Some(own_folder) = own_folder {
+            let resolved = own_folder.canonicalize().ok();
+            if resolved.is_none() || resolved != workspace {
+                return Err(ActonAIError::configuration(
+                    "approval",
+                    format!(
+                        "the agent's own folder '{}' is not the workspace of this runtime",
+                        own_folder.display()
+                    ),
+                ));
+            }
+        }
 
         // No tool may read the folder a sign-in is kept in. The file tools
         // refuse it by name, and the sandbox grants its child everything

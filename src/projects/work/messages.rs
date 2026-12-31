@@ -1,0 +1,228 @@
+//! What a front end says to a [`ProjectWork`](super::ProjectWork), and what
+//! it hears.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use acton_reactive::prelude::*;
+use tokio::sync::watch;
+
+use super::{ProjectView, Settle, Task, TaskError, TaskRuns};
+use crate::types::ChangeId;
+use crate::worktrees::{Change, FileDiff};
+
+/// Asks for the tasks as their files are now, with what other programs did.
+///
+/// Nobody watches the files. Ask when the person comes back to the project.
+/// What an agent of a program that ended was working on is then
+/// [broken off](TaskStage::BrokenOff).
+#[acton_message]
+pub struct LookAtTasks;
+
+/// Reply to [`LookAtTasks`].
+#[acton_message]
+pub struct TasksLooked {
+    /// The project as it is now, or why its files could not be read.
+    pub result: Result<ProjectView, TaskError>,
+}
+
+impl Request for LookAtTasks {
+    type Response = TasksLooked;
+}
+
+/// Asks for the view that follows the project.
+#[acton_message]
+pub struct WatchTasks;
+
+/// Reply to [`WatchTasks`].
+#[acton_message]
+pub struct WatchingTasks {
+    /// Everything there is to draw, as it is at each moment.
+    pub view: watch::Receiver<ProjectView>,
+}
+
+impl Request for WatchTasks {
+    type Response = WatchingTasks;
+}
+
+/// Hands work to an agent. It begins as soon as there is a place for it.
+#[acton_message]
+pub struct HandOut {
+    /// Who does it, by name. `None` for an agent without a role, on the
+    /// configuration's default model.
+    pub agent: Option<String>,
+    /// What is to be done.
+    pub words: String,
+    /// Whether it may change files.
+    pub writes: bool,
+}
+
+/// Reply to [`HandOut`].
+#[acton_message]
+pub struct HandedOut {
+    /// The task, or why there is none.
+    pub result: Result<Task, TaskError>,
+}
+
+impl Request for HandOut {
+    type Response = HandedOut;
+}
+
+/// Begins a task that waits since an earlier run, or that could not begin.
+/// No task of an earlier run begins by itself.
+#[acton_message]
+pub struct StartTask {
+    /// Its number.
+    pub number: u32,
+}
+
+/// Opens a task's chat, for the person to read and to write in.
+#[acton_message]
+pub struct OpenTask {
+    /// Its number.
+    pub number: u32,
+    /// Whether the person agreed that the chat goes to the place that
+    /// [`TaskError::NewPlace`] named.
+    pub agreed: bool,
+}
+
+/// Reply to [`OpenTask`], once it is open.
+#[acton_message]
+pub struct TaskOpened {
+    /// Its chat and its runtime.
+    pub result: Result<TaskRuns, TaskError>,
+}
+
+impl Request for OpenTask {
+    type Response = TaskOpened;
+}
+
+/// Tells a task's agent something more. A task that is not open is opened
+/// for it, whatever else is at work: the person asked for it now.
+#[acton_message]
+pub struct FollowUp {
+    /// Its number.
+    pub number: u32,
+    /// What the person says.
+    pub words: String,
+    /// As [`OpenTask::agreed`].
+    pub agreed: bool,
+}
+
+/// Reply to [`FollowUp`].
+#[acton_message]
+pub struct FollowedUp {
+    /// Why the agent wasn't told, if it wasn't.
+    pub result: Result<(), TaskError>,
+}
+
+impl Request for FollowUp {
+    type Response = FollowedUp;
+}
+
+/// Stops a task's agent and closes the task's chat. What it did stays, and
+/// the task can go on later. One that waits for a place doesn't begin.
+#[acton_message]
+pub struct StopTask {
+    /// Its number.
+    pub number: u32,
+}
+
+/// Reply to [`StopTask`], [`StartTask`], [`SettleTask`] and [`RenameTask`].
+#[acton_message]
+pub struct TaskSaid {
+    /// The task as it is now, or why nothing was done.
+    pub result: Result<Task, TaskError>,
+}
+
+impl Request for StopTask {
+    type Response = TaskSaid;
+}
+
+impl Request for StartTask {
+    type Response = TaskSaid;
+}
+
+/// Asks what a task changed. Its agent may still be at work.
+#[acton_message]
+pub struct LookAtTask {
+    /// Its number.
+    pub number: u32,
+}
+
+/// Reply to [`LookAtTask`].
+#[acton_message]
+pub struct TaskChangeLooked {
+    /// The change.
+    pub result: Result<Arc<Change>, TaskError>,
+}
+
+impl Request for LookAtTask {
+    type Response = TaskChangeLooked;
+}
+
+/// Asks for the difference in one file of a change.
+#[acton_message]
+pub struct ReadTaskDiff {
+    /// The task's number.
+    pub number: u32,
+    /// The change that the person looked at.
+    pub change: ChangeId,
+    /// The file.
+    pub path: PathBuf,
+}
+
+/// Reply to [`ReadTaskDiff`].
+#[acton_message]
+pub struct TaskDiffRead {
+    /// The difference.
+    pub result: Result<FileDiff, TaskError>,
+}
+
+impl Request for ReadTaskDiff {
+    type Response = TaskDiffRead;
+}
+
+/// Does with a task what the person decided. A task that is open is stopped
+/// first, and stays stopped where the decision can't be carried out.
+///
+/// Send it when the person presses a button, and never for a model. Stopping
+/// an agent and a step of git can take minutes, so give the answer that
+/// long. The [`ProjectView`] shows what became of it too.
+#[acton_message]
+pub struct SettleTask {
+    /// Its number.
+    pub number: u32,
+    /// What they decided.
+    pub how: Settle,
+}
+
+impl Request for SettleTask {
+    type Response = TaskSaid;
+}
+
+/// Gives a task another title.
+#[acton_message]
+pub struct RenameTask {
+    /// Its number.
+    pub number: u32,
+    /// The title.
+    pub title: String,
+}
+
+impl Request for RenameTask {
+    type Response = TaskSaid;
+}
+
+/// Stops every task, as when the program ends. Those at work are then
+/// [broken off](TaskStage::BrokenOff). Answered once all have let go.
+#[acton_message]
+pub struct LeaveProject;
+
+/// Reply to [`LeaveProject`].
+#[acton_message]
+pub struct ProjectLeft;
+
+impl Request for LeaveProject {
+    type Response = ProjectLeft;
+}

@@ -79,6 +79,8 @@ mod steps;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use kept::write_whole;
+
 pub use actor::{
     BranchKept, ChangeLooked, ChangeMerged, DiffRead, KeepAsBranch, ListWorktrees, LookAtChange,
     MakeWorktree, MergeChange, MergeSettled, ReadDiff, RestWorktree, ThrowAway, ThrownAway,

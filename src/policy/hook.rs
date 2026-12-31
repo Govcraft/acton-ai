@@ -4,6 +4,7 @@
 //! hook. It sees the tool name and the arguments the model proposed, and it
 //! may approve, approve a rewritten set of arguments, or refuse with a reason.
 
+use crate::tools::MayChange;
 use crate::types::{ConversationId, CorrelationId, TurnId};
 use std::future::Future;
 use std::pin::Pin;
@@ -52,13 +53,18 @@ pub struct ToolInvocation {
     /// [`delegated_by`](Self::delegated_by), unless an agent delegated
     /// again. `None` for a turn a caller started itself.
     pub begun_by: Option<TurnId>,
+    /// What the call may change on the person's disk, as the tool itself
+    /// says it. For `write_file` and `edit_file` that is the one file, found
+    /// from the folder that this tool works in.
+    pub may_change: MayChange,
 }
 
 impl ToolInvocation {
     /// A call as a hook is shown it, for a turn no agent runs and nobody
     /// delegated. Set [`conversation`](Self::conversation),
     /// [`agent`](Self::agent) and [`delegated_by`](Self::delegated_by) on
-    /// the value for the others.
+    /// the value for the others. It may change anything, until
+    /// [`may_change`](Self::may_change) says less.
     ///
     /// For a test of your own hook: the library builds the value it hands
     /// to a hook itself.
@@ -80,6 +86,7 @@ impl ToolInvocation {
             agent: None,
             delegated_by: None,
             begun_by: None,
+            may_change: MayChange::Anything,
         }
     }
 }
@@ -191,6 +198,7 @@ mod tests {
             agent: None,
             delegated_by: None,
             begun_by: None,
+            may_change: crate::tools::MayChange::Anything,
         }
     }
 

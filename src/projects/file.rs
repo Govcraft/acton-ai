@@ -191,6 +191,13 @@ impl ProjectFile {
         named.is_none_or(|named| named.iter().any(|it| it == entry || it == provider))
     }
 
+    /// Whether it names a further model of the provider `entry` alone, as
+    /// `chatgpt/gpt-6-luna` does.
+    pub(crate) fn names_a_model_of(&self, entry: &str) -> bool {
+        let mut named = self.providers.iter().flatten();
+        named.any(|it| it.split_once('/').is_some_and(|(of, _)| of == entry))
+    }
+
     /// Whether the agent `name` works on it.
     #[must_use]
     pub fn has_on_its_team(&self, name: &str) -> bool {
