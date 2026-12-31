@@ -5,6 +5,8 @@
 //! task has a [`TaskWork`] of its own under this one, git steps are the
 //! [`Worktrees`]'s, and files the [`TaskFiles`]'s.
 
+mod gate;
+
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -17,7 +19,7 @@ use super::runs::{
     works_in_folder, End, SaidToTask, Say, Setup, TaskBegan, TaskEnded, TaskIs, TaskSpent,
     TaskUses, TaskWork, GIT_LIMIT,
 };
-use super::steps::{change, hand_out};
+use super::steps::{change, hand_out, who_does, Doer};
 use super::task::{title_of, Task, TaskStage};
 use super::{
     FollowUp, FollowedUp, HandOut, HandedOut, LeaveProject, LookAtTask, LookAtTasks, OpenTask,
@@ -25,13 +27,15 @@ use super::{
     TaskChangeLooked, TaskDiffRead, TaskOpened, TaskSaid, TasksLooked, WatchTasks, WatchingTasks,
 };
 use super::{
-    ProjectView, QueuedFor, Settle, Spending, TaskError, TaskNow, TaskRuns, TaskView, WorkConfig,
+    HandedOutBy, ProjectView, QueuedFor, Settle, Spending, TaskError, TaskNow, TaskRuns, TaskView,
+    WorkConfig,
 };
 use crate::accounting::allowances::{
     AllowanceOpened, ChangeAllowance, CloseAllowance, OpenAllowance, Used,
 };
 use crate::accounting::{Allowance, SpendCarried};
 use crate::agents::ChosenAgent;
+use crate::config::conversation::OpensOn;
 use crate::projects::{FoundProject, ProjectsChanged};
 use crate::prompt::BackgroundTurn;
 use crate::providers::ProviderLocation;
@@ -47,6 +51,8 @@ const AT_ONCE: usize = 3;
 struct Added {
     result: Result<(Task, Option<ChosenAgent>), TaskError>,
     words: String,
+    /// How often everything had been stopped when it was asked for.
+    stops: usize,
     asker: OutboundEnvelope,
 }
 
@@ -141,6 +147,9 @@ pub struct ProjectWork {
     adding: usize,
     /// Who waits for everything to be closed. Until then nothing begins.
     leaving: Vec<OutboundEnvelope>,
+    /// How often everything was stopped.
+    stops: usize,
+    lead: gate::Lead,
     spend: Spend,
     view: watch::Sender<ProjectView>,
 }
@@ -191,6 +200,8 @@ struct Entry {
     words: Option<String>,
     /// Whether nothing but a place is missing for it to begin.
     is_queued: bool,
+    /// What the coordinator says to it as soon as there is a place.
+    to_tell: Option<gate::ToTell>,
     /// Whether the person agreed to where the chat goes. It holds until the
     /// task is open, or can't be opened.
     agreed: bool,
@@ -220,6 +231,8 @@ struct Uses {
 enum Asker {
     Opens(OutboundEnvelope),
     Follows(OutboundEnvelope),
+    /// The coordinator, which told this task something.
+    Told(OutboundEnvelope, Box<Task>),
 }
 
 impl Asker {
@@ -229,6 +242,10 @@ impl Asker {
             Self::Follows(asker) => {
                 let result = result.map(drop);
                 tell::the_asker(&asker, FollowedUp { result }).await;
+            }
+            Self::Told(asker, task) => {
+                let result = result.map(|_| *task);
+                tell::the_asker(&asker, HandedOut { result }).await;
             }
         }
     }
@@ -245,6 +262,7 @@ impl Entry {
             agent: None,
             words: None,
             is_queued: false,
+            to_tell: None,
             agreed: false,
             opening: Vec::new(),
             after: Vec::new(),
@@ -311,6 +329,7 @@ impl ProjectWork {
         from_the_person(&mut work);
         from_the_tasks(&mut work);
         from_itself(&mut work);
+        gate::handlers(&mut work);
         work.after_start(|actor| {
             let me = actor.handle().clone();
             Reply::pending(async move {
@@ -340,22 +359,13 @@ impl ProjectWork {
     }
 
     fn view(&self) -> ProjectView {
-        let pricing = self.how.as_ref().map(|how| how.ai.pricing());
-        let pricing = pricing.unwrap_or_default();
         let project_may = (self.project.as_ref()).map(|project| project.project.budget);
-        let uses = |entry: &Entry| match &entry.uses {
-            Some(uses) => Spending::new(&uses.used, self.may_use(&entry.task)),
-            None => {
-                let used = Used::of(&entry.task.spent, &pricing);
-                Spending::new(&used, self.may_use(&entry.task))
-            }
-        };
         let tasks = self.tasks.values().map(|entry| TaskView {
             task: Arc::new(entry.task.clone()),
             now: entry.now.clone(),
             runs: entry.runs.clone(),
             chat_is_gone: entry.chat_is_gone,
-            spending: uses(entry),
+            spending: self.used_by(entry),
         });
         ProjectView {
             project: self.project.clone(),
@@ -365,7 +375,20 @@ impl ProjectWork {
                 .folder()
                 .and_then(|folder| self.without.get(&folder).cloned()),
             spending: Spending::new(&self.all_used(), project_may.unwrap_or_default()),
+            asks: self.lead.asked(),
+            is_stopped: self.lead.is_stopped(),
         }
+    }
+
+    /// What a task used, and what it may.
+    fn used_by(&self, entry: &Entry) -> Spending {
+        let may_use = self.may_use(&entry.task);
+        if let Some(uses) = &entry.uses {
+            return Spending::new(&uses.used, may_use);
+        }
+        let pricing = self.how.as_ref().map(|how| how.ai.pricing());
+        let used = Used::of(&entry.task.spent, &pricing.unwrap_or_default());
+        Spending::new(&used, may_use)
     }
 
     /// What a task may use.
@@ -443,12 +466,8 @@ impl ProjectWork {
                 return Some(QueuedFor::Files(other.task.number));
             }
         }
-        let is_here = |provider: &str| {
-            let info = self.how.as_ref()?.ai.provider_info(provider)?;
-            Some(info.location == ProviderLocation::ThisMachine)
-        };
         let shares_a_model = most.is_none()
-            && is_here(&task.provider) == Some(true)
+            && self.is_here(&task.provider)
             && at_work().any(|other| other.task.provider == task.provider);
         shares_a_model.then_some(QueuedFor::Model)
     }
@@ -462,26 +481,8 @@ fn from_the_person(work: &mut ManagedActor<Idle, ProjectWork, Supervising>) {
         Reply::pending(async move { tell::the_asker(&asker, WatchingTasks { view }).await })
     });
     work.mutate_on_sync::<HandOut>(|actor, ctx| {
-        let (asked, asker) = (ctx.message().clone(), ctx.reply_envelope());
-        let folder = actor.model.folder();
-        let model = &actor.model;
-        let (Some(how), Some(files), Some(project)) = (&model.how, &model.files, &model.project)
-        else {
-            return;
-        };
-        let (how, files, project) = (Arc::clone(how), files.clone(), Arc::clone(project));
-        let me = actor.handle().clone();
-        actor.model.adding += 1;
-        actor.handle().tracker().spawn(async move {
-            let words = asked.words.clone();
-            let result = hand_out(&how, &files, &project, folder, asked).await;
-            let added = Added {
-                result,
-                words,
-                asker,
-            };
-            tell::while_running(&me, added).await;
-        });
+        let asked = (ctx.message().clone(), HandedOutBy::ThePerson);
+        keep(actor, asked, None, ctx.reply_envelope());
     });
     work.mutate_on_sync::<StartTask>(|actor, ctx| {
         let (number, asker) = (ctx.message().number, ctx.reply_envelope());
@@ -526,6 +527,7 @@ fn from_the_person(work: &mut ManagedActor<Idle, ProjectWork, Supervising>) {
     });
     work.mutate_on_sync::<StopTask>(|actor, ctx| {
         let (number, asker) = (ctx.message().number, ctx.reply_envelope());
+        actor.model.lead.leaves_alone(number);
         end(actor, number, TaskStage::Stopped, None, asker);
     });
     work.mutate_on_sync::<SettleTask>(|actor, ctx| {
@@ -585,6 +587,7 @@ fn from_the_person(work: &mut ManagedActor<Idle, ProjectWork, Supervising>) {
     });
     work.mutate_on_sync::<LeaveProject>(|actor, ctx| {
         actor.model.leaving.push(ctx.reply_envelope());
+        gate::nobody_answers(actor, &TaskError::Stopping);
         let (mut open, mut askers) = (Vec::new(), Vec::new());
         for entry in actor.model.tasks.values_mut() {
             if entry.child.is_some() {
@@ -758,14 +761,16 @@ fn from_itself(work: &mut ManagedActor<Idle, ProjectWork, Supervising>) {
         let Added {
             result,
             words,
+            stops,
             asker,
         } = ctx.message().clone();
+        let was_stopped = stops != actor.model.stops;
         actor.model.adding = actor.model.adding.saturating_sub(1);
         let result = result.map(|(task, agent)| {
             let mut entry = Entry::new(task.clone());
             entry.agent = agent;
             entry.words = Some(words);
-            entry.is_queued = actor.model.leaving.is_empty();
+            entry.is_queued = actor.model.leaving.is_empty() && !was_stopped;
             actor.model.tasks.insert(task.number, entry);
             task
         });
@@ -838,8 +843,45 @@ fn from_itself(work: &mut ManagedActor<Idle, ProjectWork, Supervising>) {
         // One whose file is gone goes on as it was until the person leaves.
         if let Some(now) = now.cloned() {
             actor.model.project = Some(Arc::new(now));
+            gate::has_a_budget(actor);
             go_on(actor);
         }
+    });
+}
+
+/// Keeps a task that was handed out, by whom it says. `doer` is who does it,
+/// where that is known already.
+fn keep(
+    actor: &mut Work,
+    (asked, by): (HandOut, HandedOutBy),
+    doer: Option<Doer>,
+    asker: OutboundEnvelope,
+) {
+    let folder = actor.model.folder();
+    let model = &actor.model;
+    let (Some(how), Some(files), Some(project)) = (&model.how, &model.files, &model.project) else {
+        return;
+    };
+    let (how, files, project) = (Arc::clone(how), files.clone(), Arc::clone(project));
+    let me = actor.handle().clone();
+    let stops = model.stops;
+    actor.model.adding += 1;
+    actor.handle().tracker().spawn(async move {
+        let words = asked.words.clone();
+        let result = async {
+            let doer = match doer {
+                Some(doer) => doer,
+                None => who_does(&how, &project.project, &asked).await?,
+            };
+            hand_out(&how, &files, &project, folder, (asked, by), doer).await
+        };
+        let added = Added {
+            result: result.await,
+            words,
+            stops,
+            asker,
+        };
+        tell::while_running(&me, added).await;
     });
 }
 
@@ -965,6 +1007,24 @@ fn go_on(actor: &mut Work) {
         }
         begin(actor, number);
     }
+    // What the coordinator says to tasks that have begun.
+    let told = actor.model.tasks.values().filter(|_| !is_leaving);
+    let told = told.filter(|entry| entry.to_tell.is_some() && !entry.now.is_at_work());
+    let told = told.filter(|entry| entry.child.is_none() || entry.now == TaskNow::Open);
+    let told: Vec<u32> = told.map(|entry| entry.task.number).collect();
+    for number in told {
+        match actor.model.waits_for(number) {
+            None => gate::tells(actor, number),
+            Some(waits_for) => {
+                if let Some(entry) = actor.model.tasks.get_mut(&number) {
+                    if entry.child.is_none() {
+                        entry.now = TaskNow::Queued(waits_for);
+                    }
+                }
+            }
+        }
+    }
+    gate::have_stopped(actor);
     actor.model.publish();
 }
 
@@ -1147,6 +1207,9 @@ fn end(
     }
     if how.is_none() && entry.now == TaskNow::Elsewhere {
         return said(actor, asker, Err(TaskError::OpenElsewhere));
+    }
+    if entry.to_tell.take().is_some() && entry.child.is_none() {
+        entry.now = TaskNow::AtRest;
     }
     if entry.is_queued {
         let askers = entry.leaves_queue();

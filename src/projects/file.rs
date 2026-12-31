@@ -20,8 +20,10 @@ const BUDGET_USD: &str = "budget_usd";
 const BUDGET_TOKENS: &str = "budget_tokens";
 const TASK_BUDGET_USD: &str = "task_budget_usd";
 const TASK_BUDGET_TOKENS: &str = "task_budget_tokens";
+const COORDINATOR: &str = "coordinator";
+const COORDINATOR_ASKS: &str = "coordinator_asks";
 /// Every setting that is known here, in the order a new file gets them.
-const KNOWN: [&str; 11] = [
+const KNOWN: [&str; 13] = [
     NAME,
     GOAL,
     FOLDERS,
@@ -33,6 +35,8 @@ const KNOWN: [&str; 11] = [
     BUDGET_TOKENS,
     TASK_BUDGET_USD,
     TASK_BUDGET_TOKENS,
+    COORDINATOR,
+    COORDINATOR_ASKS,
 ];
 
 /// The most characters of a name, which stands in lists.
@@ -96,6 +100,13 @@ pub struct ProjectFile {
     pub budget: Allowance,
     /// What each task may use that was given no budget of its own.
     pub task_budget: Allowance,
+    /// The agent that hands out its tasks, by name: the
+    /// [coordinator](crate::projects::work::coordinator). `None` for one
+    /// without a role, on the configuration's default model.
+    pub coordinator: Option<String>,
+    /// Whether the person is asked about each task that the coordinator
+    /// starts. Otherwise it starts them by itself, within the budget.
+    pub coordinator_asks: bool,
     /// What everybody who works on it is told.
     pub instructions: String,
     /// The settings in the file that mean nothing here, by name. They stay
@@ -118,6 +129,8 @@ impl ProjectFile {
             worktrees: true,
             budget: Allowance::default(),
             task_budget: Allowance::default(),
+            coordinator: None,
+            coordinator_asks: false,
             instructions: String::new(),
             unknown: Vec::new(),
         }
@@ -246,6 +259,8 @@ impl ProjectFile {
             BUDGET_TOKENS => self.budget.tokens = Some(value.as_u64()?),
             TASK_BUDGET_USD => self.task_budget.microusd = Some(dollars_in(value)?),
             TASK_BUDGET_TOKENS => self.task_budget.tokens = Some(value.as_u64()?),
+            COORDINATOR => self.coordinator = Some(front_matter::line_in(value)?),
+            COORDINATOR_ASKS => self.coordinator_asks = value.as_bool()?,
             _ => return None,
         }
         Some(())
@@ -269,6 +284,8 @@ impl ProjectFile {
             BUDGET_TOKENS => self.budget.tokens.map(|most| most.to_string()),
             TASK_BUDGET_USD => self.task_budget.microusd.map(dollars),
             TASK_BUDGET_TOKENS => self.task_budget.tokens.map(|most| most.to_string()),
+            COORDINATOR => self.coordinator.as_deref().map(scalar),
+            COORDINATOR_ASKS => self.coordinator_asks.then(|| true.to_string()),
             _ => None,
         }
     }
@@ -305,6 +322,7 @@ impl ProjectFile {
             (BUDGET_TOKENS, is_some(self.budget.tokens)),
             (TASK_BUDGET_USD, is_some(self.task_budget.microusd)),
             (TASK_BUDGET_TOKENS, is_some(self.task_budget.tokens)),
+            (COORDINATOR, self.coordinator.as_deref().is_none_or(is_name)),
         ];
         let wrong = checks.into_iter().find(|(_, is_right)| !is_right);
         wrong.map(|(setting, _)| setting)
@@ -361,7 +379,8 @@ const fn takes(setting: &str) -> ProjectTakes {
         b"team" => ProjectTakes::Agents,
         b"providers" => ProjectTakes::Providers,
         b"tasks_at_once" => ProjectTakes::Number { most: MOST_AT_ONCE },
-        b"worktrees" => ProjectTakes::YesOrNo,
+        b"worktrees" | b"coordinator_asks" => ProjectTakes::YesOrNo,
+        b"coordinator" => ProjectTakes::Agent,
         b"budget_usd" | b"task_budget_usd" => ProjectTakes::Dollars,
         b"budget_tokens" | b"task_budget_tokens" => ProjectTakes::Tokens,
         _ => ProjectTakes::Line,
@@ -413,6 +432,8 @@ pub enum ProjectTakes {
     Folders,
     /// The names of agents.
     Agents,
+    /// The name of one agent.
+    Agent,
     /// The names of providers in the configuration, and not addresses.
     Providers,
     /// A whole number from 1 on.
@@ -458,6 +479,7 @@ impl fmt::Display for ProjectTakes {
                 f.write_str("a list of folders with their whole paths, such as [~/code/shop]")
             }
             Self::Agents => f.write_str("a list of your agents, such as [builder, reviewer]"),
+            Self::Agent => f.write_str("the name of one of your agents, such as lead"),
             Self::Providers => {
                 f.write_str("a list of your providers by their names, not their addresses")
             }
@@ -592,6 +614,14 @@ One change for each pull request.
                 "task_budget_tokens: 1.5",
                 "line 2: `task_budget_tokens` takes a number of tokens",
             ),
+            (
+                "coordinator: Dana Scully",
+                "line 2: `coordinator` takes the name of one of your agents",
+            ),
+            (
+                "coordinator_asks: often",
+                "line 2: `coordinator_asks` takes true or false",
+            ),
             ("team: [a", "line 2: the settings can't be read"),
         ] {
             let error = ProjectFile::parse(&format!("---\n{line}\n---\n"), "x");
@@ -656,6 +686,15 @@ One change for each pull request.
         let text = project.to_text().expect("written");
         assert!(text.contains("\nbudget_usd: 0.000001\n"), "{text}");
         assert!(text.contains("\ntask_budget_usd: 1.5001\n"), "{text}");
+        assert!(!text.contains("coordinator"), "{text}");
+        assert_eq!(ProjectFile::parse(&text, "x"), Ok(project.clone()));
+        project.coordinator = Some("lead".to_string());
+        project.coordinator_asks = true;
+        let text = project.to_text().expect("written");
+        assert!(
+            text.contains("\ncoordinator: lead\ncoordinator_asks: true\n"),
+            "{text}"
+        );
         assert_eq!(ProjectFile::parse(&text, "x"), Ok(project.clone()));
 
         project.folders = vec!["tea".into()];

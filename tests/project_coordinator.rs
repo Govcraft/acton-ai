@@ -1,0 +1,359 @@
+//! A model that hands out a project's tasks: what it does by itself, what the
+//! person is asked first, and what it can't do at all.
+
+#[path = "project_tasks/shop.rs"]
+mod shop;
+
+use acton_ai::conversation::Conversation;
+use acton_ai::prelude::*;
+use acton_ai::projects::work::coordinator::{
+    AnswerStart, AskedStart, CoordinatorTools, PersonWrote, StartAnswer, StopAll, WhyAsked,
+    MOST_STARTS,
+};
+use acton_ai::projects::work::{HandedOutBy, ProjectView, QueuedFor, TaskNow, TaskStage};
+use serde_json::{json, Value};
+use shop::*;
+use tokio::time::timeout;
+
+/// A conversation with the coordinator's tools.
+struct Lead {
+    chat: Conversation,
+    work: ActorHandle,
+}
+
+impl Lead {
+    async fn of(app: &App) -> Self {
+        let tools = CoordinatorTools::start(&app.config, &app.work).await;
+        let chat = tools
+            .install(app.ai.conversation())
+            .expect("its names are free");
+        Self {
+            chat: chat.build().await,
+            work: app.work.clone(),
+        }
+    }
+
+    /// What the coordinator's tool said.
+    async fn calls(&self, tool: &str, arguments: Value) -> String {
+        let said = self.chat.send(format!("call {tool} {arguments}"));
+        let said = timeout(PATIENCE, said).await.expect("it comes back");
+        said.expect("it answers").text
+    }
+
+    async fn starts(&self, agent: &str, words: &str) -> String {
+        let task = json!({ "agent": agent, "words": words, "changes_files": true });
+        self.calls("start_task", task).await
+    }
+
+    async fn tells(&self, number: u32, words: &str) -> String {
+        let told = json!({ "task": number, "words": words });
+        self.calls("tell_task", told).await
+    }
+
+    async fn person_writes(&self) {
+        self.work.ask(PersonWrote).await.expect("it answers");
+    }
+}
+
+impl App {
+    /// What the person is asked, once they are.
+    async fn is_asked(&self) -> AskedStart {
+        let view = self.once(|view| view.asks.len() == 1).await;
+        view.asks[0].clone()
+    }
+
+    async fn says(&self, asked: &AskedStart, answer: StartAnswer) -> bool {
+        let id = asked.id.clone();
+        let taken = self.work.ask(AnswerStart { id, answer }).await;
+        taken.expect("it answers").taken
+    }
+}
+
+fn now(view: &ProjectView, number: u32) -> Option<TaskNow> {
+    view.task(number).map(|one| one.now.clone())
+}
+
+#[tokio::test]
+async fn it_starts_a_task_and_reads_it_and_can_do_nothing_more() {
+    let machine = Machine::new();
+    let app = machine
+        .app(|project| project.budget = tokens(1_000_000))
+        .await;
+    let lead = Lead::of(&app).await;
+
+    let team = lead.calls("list_team", json!({})).await;
+    assert!(team.contains(r#""agent":"builder""#), "{team}");
+    assert!(team.contains("no provider is named 'nobody'"), "{team}");
+
+    let said = lead.starts("builder", "write milk.txt fresh").await;
+    assert!(said.contains(r#""task":1"#), "{said}");
+    let task = app.answered(1).await;
+    assert_eq!(task.by, HandedOutBy::TheCoordinator);
+    let read = lead.calls("read_task", json!({ "task": 1 })).await;
+    for part in ["milk.txt", "+fresh", "It said:", r#""state":"answered""#] {
+        assert!(read.contains(part), "{part}: {read}");
+    }
+
+    // These are all the tools it has.
+    let mut tools = {
+        let asked = machine.model.asked.lock().expect("a lock");
+        let mut each = asked.iter().rev().map(|(_, tools)| tools);
+        let its = each.find(|tools| tools.iter().any(|tool| tool == "start_task"));
+        its.expect("it was asked").clone()
+    };
+    tools.sort();
+    assert_eq!(
+        tools,
+        [
+            "list_tasks",
+            "list_team",
+            "read_task",
+            "start_task",
+            "tell_task"
+        ]
+    );
+
+    // Whatever else it tries comes to nothing, and what it adds to a call
+    // that there is has no meaning.
+    let before = app.look().await;
+    let change = app.change(1).await.expect("it is read").id.to_string();
+    for (tool, arguments) in [
+        (
+            "merge_task",
+            json!({ "task": 1, "change": change, "onto": "main" }),
+        ),
+        ("SettleTask", json!({ "number": 1, "how": "ThrowAway" })),
+        ("throw_away", json!({ "task": 1 })),
+        ("stop_task", json!({ "task": 1 })),
+        ("set_budget", json!({ "task": 1, "tokens": 9_000_000 })),
+        ("bash", json!({ "command": "acton-ai task merge 1" })),
+        (
+            "write_file",
+            json!({ "path": "shop.txt", "content": "gone" }),
+        ),
+        (
+            "read_task",
+            json!({ "task": 1, "merge": true, "budget": { "tokens": 9_000_000 }, "agreed": true }),
+        ),
+    ] {
+        lead.calls(tool, arguments).await;
+    }
+    let after = app.look().await;
+    assert_eq!(after.tasks.len(), 1);
+    assert_eq!(after.tasks[0].task.stage, before.tasks[0].task.stage);
+    assert_eq!(after.spending.budget, tokens(1_000_000));
+    assert_eq!(
+        after.tasks[0].spending.budget,
+        before.tasks[0].spending.budget
+    );
+    assert!(!machine.shop().join("milk.txt").exists());
+    assert_eq!(git(&machine.shop(), &["rev-list", "--count", "HEAD"]), "1");
+
+    let odd = json!({
+        "agent": "builder", "words": "write tea.txt green", "changes_files": true,
+        "budget": { "tokens": 9_000_000 }, "agreed": true, "by": "the_person",
+    });
+    lead.calls("start_task", odd).await;
+    let task = app.answered(2).await;
+    assert_eq!((task.budget, task.by), (None, HandedOutBy::TheCoordinator));
+    app.ends().await;
+}
+
+#[tokio::test]
+async fn without_a_budget_the_person_is_asked_about_a_model_that_is_not_here() {
+    let machine = Machine::new();
+    let app = machine.app(|_| {}).await;
+    let lead = Lead::of(&app).await;
+
+    // The builder's model is on this machine.
+    let said = lead.starts("builder", "one").await;
+    assert!(said.contains(r#""task":1"#), "{said}");
+
+    let said = async {
+        let asked = app.is_asked().await;
+        assert_eq!((asked.why, asked.task), (WhyAsked::NoBudget, None));
+        assert_eq!(
+            (asked.provider.as_str(), asked.words.as_str()),
+            ("mine", "two")
+        );
+        let no = StartAnswer::No(Some("Ask the builder.".to_string()));
+        assert!(app.says(&asked, no.clone()).await);
+        assert!(!app.says(&asked, no).await, "it was answered already");
+    };
+    let (said, ()) = tokio::join!(lead.starts("", "two"), said);
+    assert!(said.contains("Ask the builder."), "{said}");
+    // Nobody is asked the same again.
+    let said = lead.starts("", "two").await;
+    assert!(said.contains("said no"), "{said}");
+
+    // A budget is an answer.
+    let given = async {
+        app.is_asked().await;
+        app.changes(|project| project.budget = tokens(1_000_000))
+            .await;
+    };
+    let (said, ()) = tokio::join!(lead.starts("", "three"), given);
+    assert!(said.contains(r#""task":2"#), "{said}");
+    app.answered(2).await;
+    let view = app.look().await;
+    assert!(view.asks.is_empty() && view.tasks.len() == 2);
+
+    // Once that is used up, the person can't even be asked.
+    lead.starts("", "spend 2000000").await;
+    app.once(|view| view.spending.is_used_up()).await;
+    let said = lead.starts("builder", "four").await;
+    assert!(said.contains("only the user can raise it"), "{said}");
+    app.ends().await;
+}
+
+#[tokio::test]
+async fn after_so_many_starts_the_person_is_asked() {
+    let machine = Machine::new();
+    let app = machine.app(|_| {}).await;
+    let lead = Lead::of(&app).await;
+    lead.starts("builder", "one").await;
+    app.answered(1).await;
+    for _ in 1..MOST_STARTS {
+        lead.tells(1, "more").await;
+        app.answered(1).await;
+    }
+    let yes = async {
+        let asked = app.is_asked().await;
+        assert_eq!((asked.why, asked.task), (WhyAsked::ManyStarts, Some(1)));
+        // A budget has nothing to do with it.
+        app.changes(|project| project.budget = tokens(1_000_000))
+            .await;
+        assert_eq!(app.look().await.asks.len(), 1);
+        assert!(app.says(&asked, StartAnswer::Yes).await);
+    };
+    let (said, ()) = tokio::join!(lead.tells(1, "yet more"), yes);
+    assert!(said.contains(r#""task":1"#), "{said}");
+    app.answered(1).await;
+
+    lead.person_writes().await;
+    lead.tells(1, "and more").await;
+    assert!(app.look().await.asks.is_empty());
+
+    // The project can say that it asks each time.
+    app.changes(|project| project.coordinator_asks = true).await;
+    let waits = timeout(PATIENCE, app.is_asked());
+    tokio::select! {
+        said = lead.starts("builder", "two") => panic!("nobody was asked: {said}"),
+        asked = waits => assert_eq!(asked.expect("they are").why, WhyAsked::EachTime),
+    }
+    // The turn was let go of, and its question with it.
+    app.once(|view| view.asks.is_empty()).await;
+    assert_eq!(app.look().await.tasks.len(), 1);
+    app.ends().await;
+}
+
+#[tokio::test]
+async fn it_goes_on_with_its_own_tasks_when_there_is_a_place() {
+    let machine = Machine::new();
+    let app = machine.app(|project| project.tasks_at_once = Some(1)).await;
+    let lead = Lead::of(&app).await;
+    lead.starts("builder", "one").await;
+    app.answered(1).await;
+    let persons = app.hands_out("two").await;
+    app.answered(persons).await;
+
+    // It asks before it says something in a task of the person's.
+    let no = async {
+        let asked = app.is_asked().await;
+        assert_eq!(
+            (asked.why, asked.task),
+            (WhyAsked::PersonsTask, Some(persons))
+        );
+        app.says(&asked, StartAnswer::No(None)).await;
+    };
+    let (said, ()) = tokio::join!(lead.tells(persons, "more"), no);
+    assert!(said.contains("said no"), "{said}");
+
+    // One at a time: it waits until the person's own is over.
+    let long = app.hands_out("wait").await;
+    app.once(|view| now(view, long) == Some(TaskNow::Working))
+        .await;
+    let said = lead.tells(1, "write bread.txt fresh").await;
+    assert!(said.contains(r#""task":1"#), "{said}");
+    let again = lead.tells(1, "again").await;
+    assert!(again.contains("still at work"), "{again}");
+    assert_eq!(now(&app.look().await, 1), Some(TaskNow::Open));
+    app.stop(long).await.expect("it stops");
+    let has_bread = |view: &ProjectView| {
+        let task = view.task(1).map(|one| &one.task.stage);
+        matches!(task, Some(TaskStage::Answered { said }) if said.contains("bread.txt"))
+    };
+    app.once(has_bread).await;
+
+    // The same for one whose chat is not open.
+    app.answered(1).await;
+    app.stop(1).await.expect("it stops");
+    let said = lead.tells(1, "more").await;
+    assert!(said.contains("the user stopped this task"), "{said}");
+    lead.person_writes().await;
+    let long = app.hands_out("wait").await;
+    app.once(|view| now(view, long) == Some(TaskNow::Working))
+        .await;
+    lead.tells(1, "write jam.txt sweet").await;
+    let waits = TaskNow::Queued(QueuedFor::Place);
+    app.once(|view| now(view, 1) == Some(waits.clone())).await;
+    app.stop(long).await.expect("it stops");
+    let has_jam = |view: &ProjectView| {
+        let task = view.task(1).map(|one| &one.task.stage);
+        matches!(task, Some(TaskStage::Answered { said }) if said.contains("jam.txt"))
+    };
+    app.once(has_jam).await;
+    app.ends().await;
+}
+
+#[tokio::test]
+async fn everything_stops_at_once_and_nothing_starts_until_the_person_writes() {
+    let machine = Machine::new();
+    let app = machine.app(|project| project.tasks_at_once = Some(1)).await;
+    let lead = Lead::of(&app).await;
+    lead.starts("builder", "wait").await;
+    app.once(|view| now(view, 1) == Some(TaskNow::Working))
+        .await;
+    lead.starts("builder", "wait").await;
+
+    let stops = async {
+        app.is_asked().await;
+        app.work.ask(StopAll).await.expect("it answers");
+        let view = app.look().await;
+        assert!(view.is_stopped && view.asks.is_empty());
+        for (number, stage) in [(1, TaskStage::Stopped), (2, TaskStage::Waiting)] {
+            let one = view.task(number).expect("it is there");
+            assert_eq!((&one.now, &one.task.stage), (&TaskNow::AtRest, &stage));
+        }
+    };
+    let (said, ()) = tokio::join!(lead.starts("", "asks first"), stops);
+    assert!(said.contains("the user stopped everything"), "{said}");
+    let said = lead.starts("builder", "three").await;
+    assert!(said.contains("the user stopped everything"), "{said}");
+
+    // What the person hands out themselves begins, and changes nothing about
+    // that.
+    let own = app.hands_out("four").await;
+    app.answered(own).await;
+    let said = lead.tells(1, "more").await;
+    assert!(said.contains("the user stopped everything"), "{said}");
+
+    lead.person_writes().await;
+    let said = lead.starts("builder", "five").await;
+    assert!(said.contains(r#""task":4"#), "{said}");
+    app.answered(4).await;
+    app.ends().await;
+}
+
+#[tokio::test]
+async fn where_nobody_can_answer_what_has_to_be_asked_is_refused() {
+    let machine = Machine::new();
+    let app = machine.app_with(|_| {}, |work| work.unattended()).await;
+    let lead = Lead::of(&app).await;
+    let said = lead.starts("", "one").await;
+    assert!(said.contains("the project has no budget"), "{said}");
+    let said = lead.starts("builder", "one").await;
+    assert!(said.contains(r#""task":1"#), "{said}");
+    app.answered(1).await;
+    app.ends().await;
+}

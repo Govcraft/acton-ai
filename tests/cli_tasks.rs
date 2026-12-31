@@ -411,3 +411,69 @@ async fn a_task_is_opened_on_the_terminal_and_left() {
     assert_eq!(place.state("1").await, "stopped");
     place.run(&["task", "merge", "1"]).await;
 }
+
+/// Merging and limits are the person's, also where an agent finds this
+/// program and the person lets it run.
+#[tokio::test]
+async fn an_agents_command_changes_no_task_and_no_limit() {
+    let tries = |arguments: &str| {
+        let program = env!("CARGO_BIN_EXE_acton-ai");
+        // Without what makes it run as the sandbox's own helper.
+        let bare = format!("env -u ACTON_AI_SANDBOX_RUNNER {program}");
+        format!("{bare} --config $HOME/acton-ai.toml {arguments}; echo \"ended with $?\"")
+    };
+    let command = [
+        "echo it-is-tried",
+        // The worktree is in the person's data folder.
+        "export HOME=${PWD%%/.data/*}",
+        "export XDG_CONFIG_HOME=$HOME/.config XDG_DATA_HOME=$HOME/.data",
+        &tries("task --project shop merge 1"),
+        &tries("task --project shop limit 1 --budget-tokens 80000"),
+        &tries("project edit shop --budget-tokens 80000"),
+    ]
+    .join("\n");
+    let server = MockServer::start(vec![
+        writes("milk.txt"),
+        Round::text("There is milk now."),
+        Round::text("I will."),
+        Round::tool_call("runs", "bash", json!({ "command": command })),
+        Round::text("It did not work."),
+    ])
+    .await;
+    let place = place(&server);
+    let new = ["project", "new", "Shop", "--budget-tokens", "90000"];
+    place.run(&new).await;
+    place.run(&["task", "new", "Add milk"]).await;
+    place.run(&["task", "new", "Merge it"]).await;
+    let project = place.json(&["project", "show", "shop"]).await;
+    let task = place.json(&["task", "show", "1"]).await;
+
+    let mut open = place.command(&["task", "open", "2"]);
+    open.env("ACTON_AI_CHAT_UI", "pinned");
+    on_a_terminal(
+        open,
+        &[
+            (&["Count in dozens."], Then::Answer(b"y")),
+            (&["used in chats here"], Then::Enter("Do it.")),
+            (&["it-is-tried"], Then::Answer(b"y")),
+            (&["It did not work."], Then::Press(b"\x04")),
+        ],
+    )
+    .await;
+    let requests = server.requests();
+    let told = mock_llm::tool_results(requests.last().expect("it was asked"));
+    let told = told.last().expect("the command ran");
+    assert_eq!(told.matches("ended with ").count(), 3, "{told}");
+    assert!(!told.contains("ended with 0"), "{told}");
+    let denied = told.matches("error: ").count();
+    let by_the_sandbox = told.contains("Permission denied") && !told.contains("sandbox: ");
+    assert!(denied == 3 && by_the_sandbox, "{told}");
+    assert_eq!(git(&place.shop, &["log", "--format=%s"]), "first");
+    assert_eq!(place.json(&["project", "show", "shop"]).await, project);
+    assert_eq!(place.json(&["task", "show", "1"]).await, task);
+
+    // The same words do it for the person.
+    let limit = ["task", "limit", "1", "--budget-tokens", "80000"];
+    place.run(&limit).await;
+    place.run(&["task", "merge", "1"]).await;
+}

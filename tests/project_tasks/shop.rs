@@ -1,0 +1,363 @@
+//! A shop with a repository, a project about it, and a model that does what it
+//! is told in one line.
+
+// Not every file of tests needs all of it.
+#![allow(dead_code)]
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use acton_ai::accounting::Allowance;
+use acton_ai::agents::{AgentFile, AgentFolders, AgentKeeper, SaveAgent, SaveAgentTo};
+use acton_ai::agreements::Agreements;
+use acton_ai::config::{ActonAIConfig, SandboxFileConfig};
+use acton_ai::instructions::InstructionFilesConfig;
+use acton_ai::memory::{InitMemoryStore, MemoryStore, PersistenceConfig};
+use acton_ai::prelude::*;
+use acton_ai::projects::work::{
+    FollowUp, HandOut, LeaveProject, LookAtTask, LookAtTasks, OpenTask, ProjectView, ProjectWork,
+    SetTaskBudget, Settle, SettleTask, StopTask, Task, TaskError, TaskNow, TaskRuns, TaskStage,
+    WatchTasks, WorkConfig,
+};
+use acton_ai::projects::{LookAtProjects, ProjectFile, ProjectKeeper, SaveProject, SaveProjectTo};
+use acton_ai::worktrees::Change;
+use serde_json::json;
+use tokio::time::timeout;
+
+/// Long enough for anything that is going to happen.
+pub const PATIENCE: Duration = Duration::from_secs(30);
+
+/// Does what the last thing it was told says: `write FILE TEXT`,
+/// `run COMMAND`, `spend TOKENS`, `wait`, `call TOOL {ARGUMENTS}`, or anything
+/// to say yes to.
+#[derive(Debug, Default)]
+pub struct Model {
+    /// The system prompt and the tools of each request.
+    pub asked: Mutex<Vec<(String, Vec<String>)>>,
+}
+
+#[async_trait]
+impl LLMClient for Model {
+    async fn send_request(
+        &self,
+        request: ClientRequest<'_>,
+    ) -> Result<LLMClientResponse, LLMError> {
+        let messages = request.messages;
+        let system = messages
+            .iter()
+            .filter(|message| message.role == MessageRole::System);
+        let system: String = system.map(Message::text).collect();
+        let tools = request.tools.unwrap_or_default().iter();
+        let tools = tools.map(|tool| tool.name.clone()).collect();
+        self.asked.lock().expect("a lock").push((system, tools));
+
+        let told = messages
+            .iter()
+            .rposition(|message| message.role == MessageRole::User);
+        let told = told.expect("it is told something");
+        let text = messages[told].text();
+        let words = text.lines().last().unwrap_or_default().trim();
+        let mut came = messages[told..].iter();
+        let came = came.rfind(|message| message.role == MessageRole::Tool);
+        let calls = |name: &str, arguments| {
+            let call = ToolCall {
+                id: "call_1".to_string(),
+                name: name.to_string(),
+                arguments,
+            };
+            LLMClientResponse::new("", StopReason::ToolUse).with_tool_calls(vec![call])
+        };
+        if let Some(came) = came {
+            let said = format!("It said: {}", came.text());
+            return Ok(LLMClientResponse::new(said, StopReason::EndTurn));
+        }
+        let mut parts = words.splitn(3, ' ');
+        Ok(match (parts.next(), parts.next(), parts.next()) {
+            (Some("spend"), Some(tokens), _) => {
+                let output_tokens = tokens.parse().expect("a number");
+                let usage = Usage {
+                    output_tokens,
+                    ..Usage::default()
+                };
+                LLMClientResponse::new(format!("Done: {words}"), StopReason::EndTurn)
+                    .with_usage(usage)
+            }
+            (Some("wait"), ..) => std::future::pending().await,
+            (Some("call"), Some(tool), Some(arguments)) => {
+                calls(tool, serde_json::from_str(arguments).expect("JSON"))
+            }
+            (Some("write"), Some(path), Some(content)) => {
+                calls("write_file", json!({ "path": path, "content": content }))
+            }
+            (Some("run"), ..) => calls("bash", json!({ "command": &words[4..] })),
+            _ => LLMClientResponse::new(format!("Done: {words}"), StopReason::EndTurn),
+        })
+    }
+
+    fn provider_name(&self) -> &'static str {
+        "scripted"
+    }
+}
+
+/// What a person has on their machine, whichever program runs.
+pub struct Machine {
+    pub dir: tempfile::TempDir,
+    pub model: Arc<Model>,
+}
+
+/// A program of theirs, with the project open.
+pub struct App {
+    pub ai: ActonAI,
+    pub store: ActorHandle,
+    pub projects: ActorHandle,
+    pub work: ActorHandle,
+    pub config: WorkConfig,
+}
+
+pub fn git(at: &Path, arguments: &[&str]) -> String {
+    let ran = Command::new("git")
+        .current_dir(at)
+        .args(["-c", "user.name=A Person"])
+        .args(["-c", "user.email=person@example.invalid"])
+        .args(arguments)
+        .output()
+        .expect("git runs");
+    assert!(ran.status.success(), "{arguments:?}: {ran:?}");
+    String::from_utf8_lossy(&ran.stdout).trim().to_string()
+}
+
+impl Machine {
+    /// With a repository of one commit in `shop`.
+    pub fn new() -> Self {
+        let this = Self::without_git();
+        let shop = this.shop();
+        git(&shop, &["init", "--quiet", "--initial-branch=main"]);
+        git(&shop, &["config", "user.name", "A Person"]);
+        git(&shop, &["config", "user.email", "person@example.invalid"]);
+        git(&shop, &["config", "core.autocrlf", "false"]);
+        git(&shop, &["add", "."]);
+        git(&shop, &["commit", "--quiet", "-m", "first"]);
+        this
+    }
+
+    pub fn without_git() -> Self {
+        let this = Self {
+            dir: tempfile::tempdir().expect("a folder"),
+            model: Arc::default(),
+        };
+        std::fs::create_dir(this.shop()).expect("made");
+        std::fs::write(this.shop().join("shop.txt"), "tea\n").expect("written");
+        this
+    }
+
+    pub fn root(&self) -> PathBuf {
+        dunce::canonicalize(self.dir.path()).expect("it is there")
+    }
+
+    pub fn shop(&self) -> PathBuf {
+        self.root().join("shop")
+    }
+
+    pub async fn app(&self, change: impl FnOnce(&mut ProjectFile)) -> App {
+        self.app_with(change, |config| config).await
+    }
+
+    pub async fn app_with(
+        &self,
+        change: impl FnOnce(&mut ProjectFile),
+        change_work: impl FnOnce(WorkConfig) -> WorkConfig,
+    ) -> App {
+        let root = self.root();
+        let adds = {
+            let model = Arc::clone(&self.model);
+            move |builder: ActonAIBuilder| {
+                // Nothing is sent there: the client answers.
+                let mine = ProviderConfig::custom("scripted-model");
+                let mine = mine.with_base_url("http://203.0.113.1:1");
+                let near = ProviderConfig::custom("near-model");
+                let near = near.with_base_url("http://127.0.0.1:1");
+                builder
+                    .provider_client("mine", mine, model.clone())
+                    .provider_client("near", near, model.clone())
+            }
+        };
+        let ai = adds(ActonAI::builder().app_name("project-tasks")).default_provider("mine");
+        let ai = ai.launch().await.expect("it launches");
+        let mut runtime = ai.runtime().clone();
+        let store = MemoryStore::spawn(&mut runtime).await;
+        let config = PersistenceConfig::new(root.join("sessions.db").to_string_lossy());
+        let ready = store.ask(InitMemoryStore { config }).await;
+        ready.expect("it answers").result.expect("it opens");
+
+        let folders = AgentFolders::new(root.join("agreed.jsonl")).with_own_in(root.join("agents"));
+        let agents = AgentKeeper::spawn(&mut runtime, folders).await;
+        let projects =
+            ProjectKeeper::spawn(&mut runtime, root.join("projects"), root.join("tasks")).await;
+        let looked = projects.ask(LookAtProjects).await.expect("it answers").now;
+        let project = match looked.get("shop") {
+            Some(project) => project.clone(),
+            None => {
+                let mut project = ProjectFile::new("Shop");
+                project.goal = Some("Sell tea.".to_string());
+                project.folders = vec![self.shop()];
+                project.instructions = "Be kind to customers.".to_string();
+                change(&mut project);
+                let text = project.to_text().expect("it can be written");
+                let to = SaveProjectTo::New;
+                let saved = projects.ask(SaveProject { to, text }).await;
+                saved.expect("it answers").result.expect("it is saved")
+            }
+        };
+        for (name, provider) in [("builder", "near"), ("scout", "nobody")] {
+            let mut agent = AgentFile::new(name, "Builds things");
+            agent.provider = Some(provider.to_string());
+            agent.instructions = format!("You are the {name}.");
+            let text = agent.to_text().expect("it can be written");
+            let to = SaveAgentTo::New(acton_ai::agents::AgentSource::Own);
+            // The first program made them.
+            let _ = agents.ask(SaveAgent { to, text }).await;
+        }
+        let config = ActonAIConfig {
+            sandbox: Some(SandboxFileConfig {
+                enabled: Some(false),
+                ..SandboxFileConfig::default()
+            }),
+            ..ActonAIConfig::default()
+        };
+        let (tasks, worktrees) = (root.join("tasks"), root.join("worktrees"));
+        let config = WorkConfig::new(&ai, config, &store, &agents, tasks, worktrees);
+        let answers = Agreements::spawn(&mut runtime, root.join("agreed.jsonl")).await;
+        let config = config.instructions(InstructionFilesConfig::new(answers));
+        let config = change_work(config.adding(adds));
+        let work = ProjectWork::start(&config, &project).await;
+        App {
+            ai,
+            store,
+            projects,
+            work,
+            config,
+        }
+    }
+}
+
+impl App {
+    pub async fn hand_out(&self, agent: Option<&str>, words: &str) -> Result<Task, TaskError> {
+        let asked = HandOut {
+            agent: agent.map(str::to_string),
+            words: words.to_string(),
+            writes: true,
+            budget: None,
+        };
+        self.work.ask(asked).await.expect("it answers").result
+    }
+
+    /// The view, once it is as `wanted`.
+    pub async fn once(&self, wanted: impl Fn(&ProjectView) -> bool) -> ProjectView {
+        let mut view = self.work.ask(WatchTasks).await.expect("it answers").view;
+        let seen = timeout(PATIENCE, view.wait_for(|view| wanted(view))).await;
+        let seen = seen.map(|seen| seen.expect("the project is open").clone());
+        seen.unwrap_or_else(|_| panic!("it did not come to that: {:#?}", view.borrow().tasks))
+    }
+
+    /// The task, once its agent has answered.
+    pub async fn answered(&self, number: u32) -> Task {
+        let is_answered = |view: &ProjectView| {
+            let task = view.task(number);
+            task.is_some_and(|one| {
+                matches!(one.task.stage, TaskStage::Answered { .. }) && one.now == TaskNow::Open
+            })
+        };
+        let view = self.once(is_answered).await;
+        view.task(number)
+            .expect("it is there")
+            .task
+            .as_ref()
+            .clone()
+    }
+
+    pub async fn change(&self, number: u32) -> Result<Arc<Change>, TaskError> {
+        let looked = self.work.ask(LookAtTask { number }).await;
+        looked.expect("it answers").result
+    }
+
+    pub async fn settle(&self, number: u32, how: Settle) -> Result<Task, TaskError> {
+        let settled = self.work.ask(SettleTask { number, how }).await;
+        settled.expect("it answers").result
+    }
+
+    pub async fn stop(&self, number: u32) -> Result<Task, TaskError> {
+        let stopped = self.work.ask(StopTask { number }).await;
+        stopped.expect("it answers").result
+    }
+
+    pub async fn open(&self, number: u32) -> Result<TaskRuns, TaskError> {
+        let agreed = false;
+        let opened = self.work.ask(OpenTask { number, agreed }).await;
+        opened.expect("it answers").result
+    }
+
+    pub async fn follow_up(&self, number: u32, words: &str) -> Result<(), TaskError> {
+        let words = words.to_string();
+        let agreed = false;
+        let told = FollowUp {
+            number,
+            words,
+            agreed,
+        };
+        self.work.ask(told).await.expect("it answers").result
+    }
+
+    pub async fn look(&self) -> ProjectView {
+        let looked = self.work.ask(LookAtTasks).await;
+        looked.expect("it answers").result.expect("it is read")
+    }
+
+    pub async fn ends(self) {
+        self.work.ask(LeaveProject).await.expect("it answers");
+        self.ai.shutdown().await.expect("it stops");
+    }
+}
+
+pub const fn tokens(most: u64) -> Allowance {
+    Allowance {
+        microusd: None,
+        tokens: Some(most),
+    }
+}
+
+impl App {
+    pub async fn hands_out(&self, words: &str) -> u32 {
+        let task = self.hand_out(Some("builder"), words).await;
+        task.expect("it is handed out").number
+    }
+
+    /// Why the last answer of a task failed.
+    pub async fn failed(&self, number: u32) -> String {
+        let why = |view: &ProjectView| match &view.task(number)?.task.stage {
+            TaskStage::Failed { why } => Some(why.clone()),
+            _ => None,
+        };
+        let view = self.once(|view| why(view).is_some()).await;
+        why(&view).expect("it failed")
+    }
+
+    pub async fn gives(&self, number: u32, budget: Option<Allowance>) -> Task {
+        let given = self.work.ask(SetTaskBudget { number, budget }).await;
+        given.expect("it answers").result.expect("it is kept")
+    }
+
+    /// Writes something else into the project's file.
+    pub async fn changes(&self, change: impl FnOnce(&mut ProjectFile)) {
+        let looked = self.projects.ask(LookAtProjects).await;
+        let found = looked.expect("it answers").now;
+        let found = found.get("shop").expect("it is there").clone();
+        let mut project = found.project.clone();
+        change(&mut project);
+        let text = project.written_into(&found.text).expect("written");
+        let to = SaveProjectTo::Over(found.shown);
+        let saved = self.projects.ask(SaveProject { to, text }).await;
+        saved.expect("it answers").result.expect("it is saved");
+    }
+}

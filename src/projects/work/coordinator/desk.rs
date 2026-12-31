@@ -1,0 +1,383 @@
+//! The actor between the coordinator's tools and the project.
+//!
+//! The tools hold this one and not the project's. It understands five
+//! [`Errand`]s, so there is nothing a model can call that merges, throws
+//! away, or changes a budget.
+
+use std::sync::Arc;
+
+use acton_reactive::prelude::*;
+use serde_json::{json, Value};
+use tokio::sync::watch;
+
+use super::super::steps::who_does;
+use super::super::{
+    HandOut, HandedOut, HandedOutBy, LookAtTask, ProjectView, QueuedFor, ReadTaskDiff, Spending,
+    Task, TaskError, TaskNow, TaskStage, TaskView, WatchTasks, WorkConfig,
+};
+use crate::agents::{AgentsLooked, LookAtAgents};
+use crate::approval::refusal::declined_saying;
+use crate::config::tool::PERSON_REPLY;
+use crate::projects::work::runs::GIT_LIMIT;
+use crate::tell;
+use crate::worktrees::{Change, HowChanged};
+
+/// The most of a change's text that one reading gives, in bytes.
+const MOST_OF_A_CHANGE: usize = 24_000;
+
+/// What the coordinator can have done.
+#[derive(Clone, Debug)]
+pub(super) enum Errand {
+    ListTeam,
+    ListTasks,
+    ReadTask {
+        number: u32,
+    },
+    StartTask {
+        agent: Option<String>,
+        words: String,
+        writes: bool,
+    },
+    TellTask {
+        number: u32,
+        words: String,
+    },
+}
+
+/// To the desk: do this. When the other end of `leash` is dropped, nobody
+/// waits for the answer any more.
+#[acton_message]
+pub(super) struct Do {
+    pub(super) errand: Errand,
+    pub(super) leash: watch::Receiver<()>,
+}
+
+#[acton_message]
+pub(super) struct Done {
+    pub(super) result: Result<Value, String>,
+}
+
+impl Request for Do {
+    type Response = Done;
+}
+
+/// To the project's actor: the coordinator wants this. It has no field for a
+/// budget, and none for the person's word.
+#[acton_message]
+pub(in crate::projects::work) struct Wish {
+    pub(in crate::projects::work) what: Wished,
+    pub(in crate::projects::work) leash: watch::Receiver<()>,
+}
+
+#[derive(Clone, Debug)]
+pub(in crate::projects::work) enum Wished {
+    Start {
+        agent: Option<String>,
+        words: String,
+        writes: bool,
+    },
+    Tell {
+        number: u32,
+        words: String,
+    },
+}
+
+impl Request for Wish {
+    type Response = HandedOut;
+}
+
+/// Does the coordinator's errands. Each is done beside the mailbox.
+#[acton_actor]
+pub(super) struct CoordinatorDesk {
+    way: Option<Way>,
+}
+
+/// What an errand needs.
+#[derive(Clone, Debug)]
+struct Way {
+    how: Arc<WorkConfig>,
+    work: ActorHandle,
+}
+
+impl CoordinatorDesk {
+    pub(super) async fn start(how: &WorkConfig, work: &ActorHandle) -> ActorHandle {
+        let mut runtime = how.ai.runtime().clone();
+        let mut desk = runtime.new_actor_with_name::<Self>("coordinator_desk".to_string());
+        desk.model.way = Some(Way {
+            how: Arc::new(how.clone()),
+            work: work.clone(),
+        });
+        desk.mutate_on_sync::<Do>(|actor, ctx| {
+            let Do { errand, leash } = ctx.message().clone();
+            let asker = ctx.reply_envelope();
+            let Some(way) = actor.model.way.clone() else {
+                return;
+            };
+            actor.handle().tracker().spawn(async move {
+                let result = way.does(errand, leash).await;
+                tell::the_asker(&asker, Done { result }).await;
+            });
+        });
+        desk.start().await
+    }
+}
+
+impl Way {
+    async fn does(&self, errand: Errand, leash: watch::Receiver<()>) -> Result<Value, String> {
+        match errand {
+            Errand::ListTeam => self.team().await,
+            Errand::ListTasks => {
+                let view = self.view().await?;
+                let tasks: Vec<_> = view.tasks.iter().map(in_a_line).collect();
+                Ok(json!({ "tasks": tasks, "spent": spent(&view.spending) }))
+            }
+            Errand::ReadTask { number } => self.read(number).await,
+            Errand::StartTask {
+                agent,
+                words,
+                writes,
+            } => {
+                let what = Wished::Start {
+                    agent,
+                    words,
+                    writes,
+                };
+                self.wish(super::START_TASK_TOOL, what, leash).await
+            }
+            Errand::TellTask { number, words } => {
+                let what = Wished::Tell { number, words };
+                self.wish(super::TELL_TASK_TOOL, what, leash).await
+            }
+        }
+    }
+
+    async fn view(&self) -> Result<ProjectView, String> {
+        let watching = self.work.ask(WatchTasks).await;
+        let view = watching.map_err(|error| error.to_string())?.view;
+        let view = view.borrow().clone();
+        Ok(view)
+    }
+
+    async fn team(&self) -> Result<Value, String> {
+        let view = self.view().await?;
+        let project = view.project.ok_or("the project is closed")?;
+        let looked: Result<AgentsLooked, _> = self.how.agents.ask(LookAtAgents).await;
+        let looked = looked.map_err(|error| error.to_string())?;
+        let mut team = Vec::new();
+        for found in looked.now.usable() {
+            let agent = &found.agent;
+            if !project.project.has_on_its_team(&agent.name) {
+                continue;
+            }
+            let mut says = json!({
+                "agent": agent.name,
+                "good_at": agent.description,
+                "tools": agent.tools,
+            });
+            self.can_begin(&project.project, Some(&agent.name), &mut says)
+                .await;
+            team.push(says);
+        }
+        let mut nobody = json!({
+            "agent": null,
+            "good_at": "An agent without a role, for work that suits nobody else.",
+        });
+        self.can_begin(&project.project, None, &mut nobody).await;
+        team.push(nobody);
+        Ok(json!({ "team": team }))
+    }
+
+    /// Adds to `says` whether the agent could be given a task now.
+    async fn can_begin(
+        &self,
+        project: &crate::projects::ProjectFile,
+        agent: Option<&str>,
+        says: &mut Value,
+    ) {
+        let asked = HandOut {
+            agent: agent.map(str::to_string),
+            words: String::new(),
+            writes: true,
+            budget: None,
+        };
+        match who_does(&self.how, project, &asked).await {
+            Ok(doer) => says["provider"] = json!(doer.provider),
+            Err(why) => says["can_not_begin"] = json!(why.to_string()),
+        }
+    }
+
+    async fn wish(
+        &self,
+        tool: &str,
+        what: Wished,
+        leash: watch::Receiver<()>,
+    ) -> Result<Value, String> {
+        let wish = Wish { what, leash };
+        // As long as a person takes to answer.
+        let handed = self.work.ask_with_timeout(wish, PERSON_REPLY).await;
+        match handed.map_err(|error| error.to_string())?.result {
+            Ok(task) => Ok(json!({
+                "task": task.number,
+                "agent": task.agent,
+                "provider": task.provider,
+                "state": "It begins as soon as there is a place for it. You hear when it has \
+                          answered, so don't wait or look for it.",
+            })),
+            Err(TaskError::SaidNo { words: Some(words) }) => {
+                Ok(Value::from(declined_saying(tool, &words)))
+            }
+            Err(TaskError::SaidNo { words: None }) => Ok(Value::from(
+                "The user said no to this, so nothing was started. Don't ask for the same again.",
+            )),
+            Err(why) => Err(why.to_string()),
+        }
+    }
+
+    async fn read(&self, number: u32) -> Result<Value, String> {
+        let view = self.view().await?;
+        let task = view.task(number).ok_or(TaskError::NoSuchTask);
+        let task = task.map_err(|why| why.to_string())?;
+        let mut says = in_a_line(task);
+        says["asked"] = json!(task.task.words);
+        match &task.task.stage {
+            TaskStage::Answered { said } => says["the_agent_said"] = json!(said),
+            TaskStage::Failed { why } => says["failed"] = json!(why),
+            _ => {}
+        }
+        if task.task.worktree.is_none() || task.task.stage.is_over() {
+            return Ok(says);
+        }
+        let looked = self
+            .work
+            .ask_with_timeout(LookAtTask { number }, GIT_LIMIT)
+            .await;
+        let change = match looked.map_err(|error| error.to_string())?.result {
+            Ok(change) => change,
+            Err(why) => {
+                says["change"] = json!(format!("It can't be looked at now: {why}"));
+                return Ok(says);
+            }
+        };
+        says["files"] = files_of(&change);
+        says["change"] = json!(self.text_of(number, &change).await);
+        Ok(says)
+    }
+
+    /// The change as text, as much of it as one reading gives.
+    async fn text_of(&self, number: u32, change: &Change) -> String {
+        let mut text = String::new();
+        for file in &change.files {
+            let read = ReadTaskDiff {
+                number,
+                change: change.id.clone(),
+                path: file.path.clone(),
+            };
+            let read = self.work.ask_with_timeout(read, GIT_LIMIT).await;
+            let diff = match read.map(|read| read.result) {
+                Ok(Ok(diff)) => diff,
+                Ok(Err(why)) => {
+                    text.push_str(&format!("[{} can't be read: {why}]\n", file.path.display()));
+                    continue;
+                }
+                Err(error) => {
+                    text.push_str(&format!(
+                        "[{} can't be read: {error}]\n",
+                        file.path.display()
+                    ));
+                    continue;
+                }
+            };
+            let room = MOST_OF_A_CHANGE.saturating_sub(text.len());
+            let end = diff.text.floor_char_boundary(room);
+            text.push_str(&diff.text[..end]);
+            if end < diff.text.len() || diff.is_cut {
+                text.push_str("\n[There is more of it than fits here.]\n");
+            }
+            if end < diff.text.len() {
+                break;
+            }
+        }
+        text
+    }
+}
+
+fn files_of(change: &Change) -> Value {
+    let files = change.files.iter().map(|file| {
+        let how = match &file.how {
+            HowChanged::Added => "added",
+            HowChanged::Edited => "edited",
+            HowChanged::Deleted => "deleted",
+            HowChanged::Renamed(_) => "renamed",
+        };
+        let (came, went) = file.lines.unwrap_or_default();
+        json!({
+            "file": file.path.display().to_string(),
+            "how": how,
+            "lines_added": came,
+            "lines_removed": went,
+        })
+    });
+    files.collect()
+}
+
+/// How a task stands, as the coordinator is told it.
+fn in_a_line(view: &TaskView) -> Value {
+    let Task {
+        number,
+        title,
+        agent,
+        by,
+        ..
+    } = view.task.as_ref();
+    json!({
+        "task": number,
+        "title": title,
+        "agent": agent,
+        "handed_out_by": match by {
+            HandedOutBy::ThePerson => "the user",
+            HandedOutBy::TheCoordinator => "you",
+        },
+        "state": state(view),
+        "spent": spent(&view.spending),
+    })
+}
+
+fn state(view: &TaskView) -> String {
+    let now = match view.now {
+        TaskNow::Queued(QueuedFor::Place) => "waits for a place",
+        TaskNow::Queued(QueuedFor::Model) => "waits for the model on this machine",
+        TaskNow::Queued(QueuedFor::Files(_)) => "waits for another task in the same files",
+        TaskNow::Queued(QueuedFor::Budget) => "waits, because the project's budget is used up",
+        TaskNow::Starting | TaskNow::Working => "at work",
+        TaskNow::Asks(_) => "waits for the user, who was asked something",
+        TaskNow::Stopping => "is being stopped",
+        TaskNow::Elsewhere => "open in another program",
+        TaskNow::AtRest | TaskNow::Open => {
+            return match &view.task.stage {
+                TaskStage::Waiting => "was handed out and has not begun".to_string(),
+                TaskStage::Working => "at work".to_string(),
+                TaskStage::Stopped => "stopped".to_string(),
+                TaskStage::BrokenOff => "broken off when the program ended".to_string(),
+                TaskStage::Failed { why } => format!("failed: {why}"),
+                TaskStage::Answered { .. } => "answered".to_string(),
+                TaskStage::Merged { branch, .. } => format!("merged into {branch}"),
+                TaskStage::Kept { branch } => format!("kept as the branch {branch}"),
+                TaskStage::ThrownAway => "thrown away by the user".to_string(),
+                TaskStage::Closed => "closed".to_string(),
+                TaskStage::WorktreeGone => "closed, and its files are gone".to_string(),
+            };
+        }
+    };
+    now.to_string()
+}
+
+fn spent(spending: &Spending) -> Value {
+    #[allow(clippy::cast_precision_loss)] // it is read, not counted with
+    let dollars = |microusd: u64| microusd as f64 / 1e6;
+    json!({
+        "tokens": spending.tokens,
+        "usd": dollars(spending.microusd),
+        "most_tokens": spending.budget.tokens,
+        "most_usd": spending.budget.microusd.map(dollars),
+    })
+}

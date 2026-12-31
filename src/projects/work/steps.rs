@@ -14,7 +14,7 @@ use super::actor::{no_answer, Found, HasWorktrees};
 use super::files::{AddTask, ChangeTask, Changed, ReadTasks, TaskKept};
 use super::runs::{release, GIT_LIMIT};
 use super::task::{title_of, Task, TaskStage};
-use super::{HandOut, Settle, TaskError, WorkConfig};
+use super::{HandOut, HandedOutBy, Settle, TaskError, WorkConfig};
 use crate::accounting::{Allowance, SpendCarried};
 use crate::agents::{AgentsLooked, ChosenAgent, LookAtAgents};
 use crate::memory::{ClaimSession, ListChats, OpenIn, SessionClaim};
@@ -39,22 +39,26 @@ pub(super) async fn change(
     kept.result
 }
 
-/// Finds who does it, and keeps the task.
-pub(super) async fn hand_out(
+/// Who does a task, and where its model answers.
+#[derive(Clone, Debug)]
+pub(super) struct Doer {
+    pub(super) agent: Option<ChosenAgent>,
+    pub(super) provider: String,
+}
+
+/// Finds who does what was `asked`, when they may.
+pub(super) async fn who_does(
     how: &WorkConfig,
-    files: &ActorHandle,
-    project: &FoundProject,
-    folder: Option<PathBuf>,
-    asked: HandOut,
-) -> Result<(Task, Option<ChosenAgent>), TaskError> {
-    let folder = folder.ok_or(TaskError::NoFolder)?;
+    project: &ProjectFile,
+    asked: &HandOut,
+) -> Result<Doer, TaskError> {
     let agent = match &asked.agent {
         None => None,
         Some(name) => {
             let looked: Result<AgentsLooked, _> = how.agents.ask(LookAtAgents).await;
             let looked = looked.map_err(|error| no_answer(&error))?;
             let found = looked.now.get(name);
-            let found = found.filter(|_| project.project.has_on_its_team(name));
+            let found = found.filter(|_| project.has_on_its_team(name));
             let name = name.clone();
             Some(ChosenAgent::from(found.ok_or(TaskError::NoAgent { name })?))
         }
@@ -69,10 +73,24 @@ pub(super) async fn hand_out(
     if !how.ai.has_provider(&provider) && !how.ai.has_provider(entry) {
         return Err(TaskError::NoProvider { name: provider });
     }
-    if !project.project.may_be_seen_by(&provider) {
+    if !project.may_be_seen_by(&provider) {
         return Err(TaskError::MayNotSee { provider });
     }
-    how.can_count(&project.project, asked.budget, &provider)?;
+    how.can_count(project, asked.budget, &provider)?;
+    Ok(Doer { agent, provider })
+}
+
+/// Keeps a task that `doer` does.
+pub(super) async fn hand_out(
+    how: &WorkConfig,
+    files: &ActorHandle,
+    project: &FoundProject,
+    folder: Option<PathBuf>,
+    (asked, by): (HandOut, HandedOutBy),
+    doer: Doer,
+) -> Result<(Task, Option<ChosenAgent>), TaskError> {
+    let folder = folder.ok_or(TaskError::NoFolder)?;
+    let Doer { agent, provider } = doer;
     let secrets = how.ai.secrets().await;
     let words = secrets.taken_out_of(&asked.words);
     let words = words.unwrap_or(asked.words);
@@ -83,6 +101,7 @@ pub(super) async fn hand_out(
         title: title_of(&words),
         words,
         agent: asked.agent,
+        by,
         provider,
         writes: asked.writes,
         folder,

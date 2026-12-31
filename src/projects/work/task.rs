@@ -28,6 +28,9 @@ pub struct Task {
     pub words: String,
     /// The agent it was handed to. `None` for one without a role.
     pub agent: Option<String>,
+    /// Who handed it out.
+    #[serde(default, skip_serializing_if = "HandedOutBy::is_the_person")]
+    pub by: HandedOutBy,
     /// The provider that it began on.
     pub provider: String,
     /// Whether it may change files.
@@ -59,6 +62,25 @@ pub struct Task {
     pub(super) ends_as: Option<TaskStage>,
     /// How often its file was changed.
     pub(super) revision: u32,
+}
+
+/// Who handed a task out.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum HandedOutBy {
+    /// The person.
+    #[default]
+    ThePerson,
+    /// The project's [coordinator](super::coordinator), a model.
+    TheCoordinator,
+}
+
+impl HandedOutBy {
+    #[allow(clippy::trivially_copy_pass_by_ref)] // serde passes it so
+    const fn is_the_person(&self) -> bool {
+        matches!(self, Self::ThePerson)
+    }
 }
 
 /// How far a task is, as its file says.
