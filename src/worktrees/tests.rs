@@ -9,7 +9,7 @@ use acton_reactive::prelude::*;
 
 use super::actor::*;
 use super::change::{
-    HowChanged, LeftOut, MergeAs, Merged, MergesInto, NotMade, NotMerged, Worktree,
+    Change, HowChanged, LeftOut, MergeAs, Merged, MergesInto, NotMade, NotMerged, Worktree,
 };
 use super::change::{NotKept, WorktreeError};
 use super::merge::Settled;
@@ -104,6 +104,14 @@ impl Repository {
     async fn begin(&self) -> Worktree {
         let begun = self.steps().await.begin("a task".into(), 1).await;
         begun.expect("a worktree is made")
+    }
+
+    /// What a front end is told of the change.
+    async fn told(&self, tree: &Worktree) -> Change {
+        let steps = self.steps().await;
+        let looked = steps.look(&tree.id).await.expect("it can be looked at");
+        let fits = self.fits(tree).await;
+        steps.change_of(&looked, fits).await.expect("it is told")
     }
 
     async fn fits(&self, tree: &Worktree) -> Result<MergesInto, NotMerged> {
@@ -445,7 +453,16 @@ async fn a_change_on_top_of_uncommitted_edits_waits_for_them_or_comes_as_edits()
     write(&tree.folder, "mine.txt", "ours\n");
 
     let waits = NotMerged::NeedsEditsCommitted(paths(&["long.txt", "mine.txt"]));
-    assert_eq!(shop.fits(&tree).await, Err(waits));
+    // Whatever the settings of the machine say.
+    shop.git(&["config", "commit.gpgSign", "false"]);
+    let told = shop.told(&tree).await;
+    assert_eq!(told.fits, Err(waits));
+    // As edits it still goes to the branch they are on, which is named.
+    assert_eq!(told.branch.as_deref(), Some("main"));
+    assert!(!told.wants_signing);
+    shop.git(&["checkout", "--quiet", "--detach"]);
+    assert_eq!(shop.told(&tree).await.branch, None);
+    shop.git(&["checkout", "--quiet", "main"]);
 
     // Committed, it fits.
     let copy = Repository::new();
@@ -1143,6 +1160,7 @@ async fn no_program_that_git_is_told_to_run_runs() {
         .diff_of(&looked, Path::new("short.txt"))
         .await
         .expect("a diff");
+    assert!(shop.told(&tree).await.wants_signing, "said beforehand");
     let merged = steps.merge(&mut looked, "main", as_commit()).await;
     assert!(merged.expect("merged").is_unsigned);
     let ran = std::fs::read_to_string(&ran).unwrap_or_default();

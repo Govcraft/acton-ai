@@ -64,6 +64,13 @@ pub struct Change {
     pub left_out: Vec<LeftOut>,
     /// Whether it could be merged now, and why not.
     pub fits: Result<MergesInto, NotMerged>,
+    /// The branch the person is on now, also when the change doesn't fit as
+    /// a commit: [`Edits`](MergeAs::Edits) may still. `None` when they are
+    /// on none.
+    pub branch: Option<String>,
+    /// Whether the person's settings ask for signed commits. The commits
+    /// made here aren't, so say it before they decide.
+    pub wants_signing: bool,
 }
 
 /// Something new in a worktree that is no part of the change, by its way from

@@ -55,7 +55,7 @@
 //! | In git's settings | What happens here |
 //! | --- | --- |
 //! | Hooks, such as `pre-commit` | None runs, neither for the commit nor after it |
-//! | `commit.gpgSign` | The commit has no signature, and [`Merged::is_unsigned`] says so |
+//! | `commit.gpgSign` | The commit has no signature, and [`Change::wants_signing`] says so before, [`Merged::is_unsigned`] after |
 //! | `filter.*`, such as Git LFS | Git LFS runs, and asks no server. A folder with files that go through another gets no worktree: [`NotMade::Filter`] |
 //! | `merge.*.driver` | Git's own merge takes its place |
 //! | `diff.external`, `diff.*.command`, `diff.*.textconv` | Git's own diff takes its place |

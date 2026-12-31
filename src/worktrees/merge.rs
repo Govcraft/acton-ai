@@ -320,7 +320,7 @@ impl Steps {
         Ok(())
     }
 
-    async fn wants_signing(&self) -> bool {
+    pub(super) async fn wants_signing(&self) -> bool {
         let asked = ["config", "--type=bool", "--get", "commit.gpgsign"];
         let said = self.theirs.git(asked).line().await;
         said.is_ok_and(|said| said == "true")
