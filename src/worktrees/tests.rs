@@ -841,6 +841,39 @@ async fn a_worktree_that_rests_keeps_its_change_without_its_files() {
     assert_eq!(shop.git(&["worktree", "list"]).lines().count(), 1);
 }
 
+#[tokio::test]
+async fn files_that_somebody_took_away_are_said_to_be_lost() {
+    let shop = Repository::new();
+    let tree = shop.begin().await;
+    write(&tree.folder, "short.txt", "by the agent\n");
+    let steps = shop.steps().await;
+    steps.look(&tree.id).await.expect("looked at");
+    // This takes them away itself, and git has the change.
+    steps.rest(&tree.id, 1).expect("it rests");
+    steps.fold(&tree.id).await.expect("folded");
+    let back = steps.take_up(&tree.id).await.expect("taken up");
+    assert!(!back.lost_files);
+
+    write(&tree.folder, "short.txt", "by the agent, later\n");
+    std::fs::remove_dir_all(&tree.top).expect("taken away");
+    let back = steps.take_up(&tree.id).await.expect("taken up");
+    assert!(back.lost_files);
+    let text = std::fs::read_to_string(back.folder.join("short.txt"));
+    assert_eq!(text.expect("there"), "by the agent\n");
+    // It stays true: nobody can bring them back.
+    steps.look(&tree.id).await.expect("looked at");
+    steps.fold(&tree.id).await.expect("folded");
+    let back = steps.take_up(&tree.id).await.expect("taken up");
+    assert!(back.lost_files);
+
+    // Also from one that nobody works in any more.
+    let tree = shop.begin().await;
+    steps.rest(&tree.id, 2).expect("it rests");
+    std::fs::remove_dir_all(&tree.top).expect("taken away");
+    let back = steps.take_up(&tree.id).await.expect("taken up");
+    assert!(back.lost_files);
+}
+
 /// A worktree with a change, whose step was cut off in the middle of its
 /// files. Returns the change too.
 async fn half_there(at: Cut) -> (Repository, Worktree, ChangeId) {

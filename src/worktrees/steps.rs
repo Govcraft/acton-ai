@@ -134,6 +134,8 @@ impl Steps {
             too_large: Vec::new(),
             not_copied: Vec::new(),
             is_partial: false,
+            is_folded: false,
+            lost_files: false,
             rests_since: None,
             goes: false,
         };
@@ -213,6 +215,7 @@ impl Steps {
         let start = about.start.clone().ok_or(WorktreeError::NoSuchWorktree)?;
         if !self.has_files(&about) {
             let commit = about.change.clone().unwrap_or_else(|| start.clone());
+            about.lost_files |= self.has_lost_files(&about);
             self.partly(&mut about, true)?;
             self.drop_files(id).await?;
             match about.own.clone().filter(|own| own.is_dir()) {
@@ -221,6 +224,7 @@ impl Steps {
             }
             self.stop_halfway(Cut::FilesComing, id)?;
             about.not_copied = self.copy_included(&self.place.files(id)).await?;
+            about.is_folded = false;
             self.partly(&mut about, false)?;
         }
         self.begin_at(&about, &start).await?;
@@ -279,9 +283,16 @@ impl Steps {
         !about.is_partial && self.place.files(&about.id).is_dir()
     }
 
+    /// Whether somebody else took the files away.
+    fn has_lost_files(&self, about: &About) -> bool {
+        !about.is_folded && !about.is_partial && !self.has_files(about)
+    }
+
     /// Writes down whether the files are on their way in or out.
     fn partly(&self, about: &mut About, is_partial: bool) -> Result<(), WorktreeError> {
         about.is_partial = is_partial;
+        // Only files that git has go or come.
+        about.is_folded |= is_partial;
         self.place.save(about)?;
         Ok(())
     }
@@ -571,6 +582,7 @@ impl Steps {
                 false => top.join(&about.inside),
             },
             has_files: self.has_files(about),
+            lost_files: about.lost_files,
             top,
             made_from: about.top.join(&about.inside),
             branch: about.branch.clone(),

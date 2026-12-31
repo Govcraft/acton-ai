@@ -31,6 +31,11 @@ pub struct Worktree {
     /// what changed in it, and gets its files back with
     /// [`UseWorktree`](super::UseWorktree).
     pub has_files: bool,
+    /// Whether somebody took its files away, with a file manager for example,
+    /// before git had what changed in them. They are back as the last look
+    /// found them, or as they were at the start: what the agent changed after
+    /// that is not known.
+    pub lost_files: bool,
     /// Folders that are repositories of their own, by their way from the
     /// top. They are empty here.
     pub empty: Vec<PathBuf>,

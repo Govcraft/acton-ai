@@ -65,6 +65,12 @@ pub(super) struct About {
     pub(super) is_partial: bool,
     /// Since when nobody works in it.
     pub(super) rests_since: Option<u64>,
+    /// Whether this took its files away, so that git has them.
+    #[serde(default)]
+    pub(super) is_folded: bool,
+    /// Whether somebody else took its files away.
+    #[serde(default)]
+    pub(super) lost_files: bool,
     /// Whether it is on its way out.
     #[serde(default)]
     pub(super) goes: bool,

@@ -19,7 +19,7 @@ use crate::config::conversation::Finds;
 use crate::config::ActonAIConfig;
 use crate::conversation::DEFAULT_SYSTEM_PROMPT;
 use crate::facade::{ActonAI, ActonAIBuilder};
-use crate::instructions::{InstructionFiles, InstructionFilesConfig};
+use crate::instructions::{InstructionFiles, InstructionFilesConfig, InstructionsView};
 use crate::llm::SamplingParams;
 use crate::memory::ReleaseSession;
 use crate::projects::ProjectFile;
@@ -89,7 +89,8 @@ impl WorkConfig {
     /// [`AgentKeeper`](crate::agents::AgentKeeper) that knows who there is.
     /// `tasks` and `worktrees` are where both are kept: give all programs of
     /// a person the same, [`default_place`](super::default_place) and
-    /// [`WorktreesConfig::default_place`].
+    /// [`WorktreesConfig::default_place`], and a store of
+    /// [`chats_of`](super::chats_of) the tasks.
     pub fn new(
         ai: &ActonAI,
         config: ActonAIConfig,
@@ -213,8 +214,27 @@ pub struct TaskRuns {
     pub session: Session,
     /// The folder its tools work in.
     pub folder: PathBuf,
+    /// The instruction files of the chat, which can ask the person something
+    /// before the task goes on. `None` where the agents are given none.
+    pub instructions: Option<TaskInstructions>,
+    /// Whether somebody took the files of its worktree away before
+    /// ([`Worktree::lost_files`]), so that the agent may speak of changes that
+    /// aren't there.
+    pub lost_files: bool,
     /// Somebody can answer what the task asks, so its questions wait.
     _person: Arc<Presence>,
+}
+
+/// The instruction files that an agent at a task is given.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct TaskInstructions {
+    /// The [`InstructionFiles`] of the task's chat, which takes the person's
+    /// answers about them, as
+    /// [`AnswerAbout`](crate::instructions::AnswerAbout).
+    pub files: ActorHandle,
+    /// The files as they stand, with their text.
+    pub view: watch::Receiver<InstructionsView>,
 }
 
 /// What one run of a task is given.
@@ -666,8 +686,10 @@ impl Setup {
         started: &mut Option<ActonAI>,
     ) -> Result<TaskRuns, TaskError> {
         let has_own_folder = task.writes && !self.in_folder;
+        let mut lost_files = false;
         let folder = if has_own_folder {
             let worktree = self.worktree(task).await?;
+            lost_files = worktree.lost_files;
             if task.worktree.as_ref() != Some(&worktree.id) {
                 *task = self.keep(Changed::Worktree(worktree.id)).await?;
             }
@@ -710,10 +732,14 @@ impl Setup {
             .saved_as(&opened, &self.how.store)
             .with_rows(rows)
             .with_settings(settings);
+        let mut instructions = None;
         if let Some(files) = self.how.instructions.clone() {
             let files = files.for_folder(&task.folder);
+            let (feed, view) = watch::channel(InstructionsView::default());
+            let files = files.publishing_to(feed);
             let files = InstructionFiles::start(&mut runtime, files).await;
             session = session.with_instructions(&files);
+            instructions = Some(TaskInstructions { files, view });
         }
         if let Some(config) = self.how.records.clone() {
             let records = TurnRecords::start(&ai, config).await;
@@ -743,6 +769,8 @@ impl Setup {
             sessions,
             session,
             folder,
+            instructions,
+            lost_files,
             _person: person,
         })
     }
@@ -790,6 +818,7 @@ impl Setup {
             start = change(start);
         }
         let config = self.how.config_for(&self.project, task.writes);
+        let config = started_in(config, folder, &task.folder);
         let builder = ActonAI::builder().app_name("acton-ai");
         let builder = builder.safe_start(config, start.ask_through(&approvals));
         let mut builder = builder.map_err(not_started)?;
@@ -834,6 +863,26 @@ impl Setup {
     }
 }
 
+/// Has what the configuration names without a folder start where the task
+/// works: `folder` for a program, and the project's for skills, which the
+/// person can have there without git knowing of them.
+///
+/// The process itself was started in a folder that has nothing to do with the
+/// task.
+fn started_in(mut config: ActonAIConfig, folder: &Path, project: &Path) -> ActonAIConfig {
+    for server in config.mcp_servers.values_mut() {
+        if server.command.is_some() && server.cwd.is_none() {
+            server.cwd = Some(folder.to_path_buf());
+        }
+    }
+    let skills = config.skills.iter_mut();
+    for path in skills.flat_map(|skills| &mut skills.paths) {
+        // An absolute one stays as it is.
+        *path = project.join(&path);
+    }
+    config
+}
+
 fn not_opened(error: OpenError) -> TaskError {
     match error.kind.as_ref() {
         OpenErrorKind::NotFound { .. } => TaskError::ChatGone,
@@ -856,4 +905,39 @@ pub(super) const fn works_in_folder(why: &NotMade) -> bool {
             | NotMade::NoCommitYet
             | NotMade::LeftOutByGit
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_names_no_folder_starts_where_the_task_works() {
+        let config: ActonAIConfig = toml::from_str(
+            r#"
+            [skills]
+            paths = ["skills", "/all/skills"]
+
+            [mcp_servers.here]
+            command = "server"
+
+            [mcp_servers.elsewhere]
+            command = "server"
+            cwd = "/elsewhere"
+
+            [mcp_servers.far]
+            url = "https://example.invalid/mcp"
+            "#,
+        )
+        .expect("it is a configuration");
+        let (own, project) = (Path::new("/worktrees/1"), Path::new("/shop"));
+        let config = started_in(config, own, project);
+        let cwd = |name: &str| config.mcp_servers[name].cwd.clone();
+        assert_eq!(cwd("here"), Some(own.to_path_buf()));
+        assert_eq!(cwd("elsewhere"), Some(PathBuf::from("/elsewhere")));
+        assert_eq!(cwd("far"), None);
+        let paths = config.skills.expect("there are some").paths;
+        assert_eq!(paths[0], project.join("skills"));
+        assert_eq!(paths[1], PathBuf::from("/all/skills"));
+    }
 }

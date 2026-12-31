@@ -60,7 +60,7 @@ mod steps;
 mod task;
 
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 pub use actor::ProjectWork;
@@ -70,7 +70,7 @@ pub use messages::{
     ProjectLeft, ReadTaskDiff, RenameTask, SettleTask, StartTask, StopTask, TaskChangeLooked,
     TaskDiffRead, TaskOpened, TaskSaid, TasksLooked, WatchTasks, WatchingTasks,
 };
-pub use runs::{TaskRuns, WorkConfig};
+pub use runs::{TaskInstructions, TaskRuns, WorkConfig};
 pub use task::{Task, TaskStage};
 
 use super::folder::FoundProject;
@@ -323,4 +323,14 @@ impl std::error::Error for TaskError {}
 #[must_use]
 pub fn default_place() -> Option<PathBuf> {
     dirs::data_dir().map(|data| data.join("acton-ai").join("tasks"))
+}
+
+/// The file with the chats of the tasks that are kept in `tasks`, for the
+/// [`MemoryStore`](crate::memory::MemoryStore) of [`WorkConfig::new`].
+///
+/// A task can go on in any program of the person's, so its chat can't be
+/// among the chats that one of them has for itself.
+#[must_use]
+pub fn chats_of(tasks: &Path) -> PathBuf {
+    tasks.join("chats.db")
 }
