@@ -46,7 +46,9 @@ pub(super) struct Sources {
     /// The project's instruction files, when the chat uses them.
     pub(super) agents: Option<AgentsDesk>,
     /// The agents the chat can run as.
-    pub(super) runs_as: AgentDesk,
+    pub(super) runs_as: Option<AgentDesk>,
+    /// The task whose chat it is, if it is one.
+    pub(super) task: Option<u32>,
     /// Who keeps this chat's settings.
     pub(super) keeper: Option<ActorHandle>,
     /// Held while the person is asked about files, so that they are asked
@@ -212,7 +214,7 @@ impl Sources {
         Over {
             row: last.row.clone(),
             failure: match &last.result {
-                Err(failure) if !failure.is_turn_cancelled() => failure_lines(failure),
+                Err(failure) if !failure.is_turn_cancelled() => failure_lines(failure, self.task),
                 _ => Vec::new(),
             },
             used: answered.map(|response| {

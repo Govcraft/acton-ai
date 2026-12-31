@@ -91,7 +91,7 @@ pub use messages::{
     ProjectLeft, ReadTaskDiff, RenameTask, SetTaskBudget, SettleTask, StartTask, StopTask,
     TaskChangeLooked, TaskDiffRead, TaskOpened, TaskSaid, TasksLooked, WatchTasks, WatchingTasks,
 };
-pub use runs::{TaskInstructions, TaskRuns, WorkConfig};
+pub use runs::{RuntimeHeld, TaskInstructions, TaskRuns, WorkConfig};
 pub use task::{Task, TaskStage};
 
 use super::folder::FoundProject;

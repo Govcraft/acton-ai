@@ -14,6 +14,7 @@ pub(super) use self::arriving::Arriving;
 pub(crate) use self::making::Going;
 use self::making::{Before, Making, Open, Word};
 pub(super) use self::one_message::{answer_in, until_answered};
+pub(super) use self::place::may_go;
 use super::sampling::SamplingArgs;
 use crate::approval::make_safe;
 use crate::cli::agents::{can_run, cannot_run, AgentDesk};
@@ -582,7 +583,7 @@ pub async fn execute<'a>(
                     chat
                 };
                 let run_options = crate::cli::chat_ui::RunOptions {
-                    open: chat,
+                    chat: crate::cli::chat_ui::TheChat::Opens(Box::new(chat)),
                     typed: open.typed.take(),
                     render_markdown: args.render,
                     settings: open.keeper.clone().map(|keeper| {
@@ -609,6 +610,7 @@ pub async fn execute<'a>(
                             allowlist,
                         ),
                         workspace: Some(trust.workspace.clone()),
+                        task: None,
                     },
                     cases: crate::cli::chat_ui::CaseDesk {
                         // Named as the person would type it, when the chat was
@@ -624,16 +626,16 @@ pub async fn execute<'a>(
                     notify: defaults.notify.unwrap_or(true),
                     last,
                     agents: agents.clone(),
-                    runs_as: desk.clone(),
+                    runs_as: Some(desk.clone()),
                     records: open.records.take(),
                     went_back: went_back.take(),
-                    others: crate::cli::chat_ui::chats::Finding {
+                    others: Some(crate::cli::chat_ui::chats::Finding {
                         store: store.clone(),
                         project: project.key().to_string(),
                         name: project.session_name().to_string(),
                         system_prompt: new_chat_prompt.to_string(),
                         going: making.going.clone(),
-                    },
+                    }),
                     trouble: std::mem::take(&mut trouble),
                 };
                 let recorded_by = run_options
@@ -717,23 +719,8 @@ pub async fn execute<'a>(
                     output,
                 );
             }
-            // Warnings logged while the chat owned the terminal were kept
-            // out of it. Say where they went.
-            let logged = crate::cli::runtime::diverted_log_lines();
-            if logged > 0 && !output.is_quiet() && !is_cut_off {
-                if let Some(path) = crate::cli::runtime::diverted_log_path() {
-                    eprintln!(
-                        "{}{logged} log {} written to {}{}",
-                        theme.dim_open,
-                        if logged == 1 {
-                            "line was"
-                        } else {
-                            "lines were"
-                        },
-                        path.display(),
-                        theme.dim_close,
-                    );
-                }
+            if !output.is_quiet() && !is_cut_off {
+                say_where_the_log_is(&theme);
             }
             run_result?;
         }
@@ -741,6 +728,24 @@ pub async fn execute<'a>(
 
     rt.shutdown().await?;
     Ok(())
+}
+
+/// Warnings logged while a chat owned the terminal were kept out of it. Says
+/// where they went.
+pub(super) fn say_where_the_log_is(theme: &crate::cli::chat_ui::style::Theme) {
+    let logged = crate::cli::runtime::diverted_log_lines();
+    let path = crate::cli::runtime::diverted_log_path();
+    if let Some(path) = path.filter(|_| logged > 0) {
+        let lines = match logged {
+            1 => "1 log line was".to_string(),
+            many => format!("{many} log lines were"),
+        };
+        let path = path.display();
+        eprintln!(
+            "{}{lines} written to {path}{}",
+            theme.dim_open, theme.dim_close
+        );
+    }
 }
 
 /// What `/settings` lists: the configuration as the chat runs with it, which

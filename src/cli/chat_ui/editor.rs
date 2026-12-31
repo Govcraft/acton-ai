@@ -24,7 +24,11 @@ const COMPLETION_MENU: &str = "completion_menu";
 
 /// Offers the slash commands and the skills that start with what has been
 /// typed.
-struct SlashCompleter(Skills);
+struct SlashCompleter {
+    skills: Skills,
+    /// The task whose chat it is, if it is one.
+    task: Option<u32>,
+}
 
 impl Completer for SlashCompleter {
     fn complete(&mut self, line: &str, pos: usize) -> Vec<Suggestion> {
@@ -33,9 +37,9 @@ impl Completer for SlashCompleter {
         if pos != line.len() {
             return Vec::new();
         }
-        let own = slash::completions(line).into_iter();
+        let own = slash::completions(line, self.task).into_iter();
         let own = own.map(|(name, what)| (name.to_string(), what.to_string()));
-        let skills = self.0.offered(line).into_iter();
+        let skills = self.skills.offered(line).into_iter();
         own.chain(skills.map(|skill| (skill.name, skill.what)))
             .map(|(name, what)| Suggestion {
                 value: name,
@@ -178,12 +182,12 @@ fn bindings() -> Keybindings {
 /// Builds the editor, with what was typed in the session before, oldest
 /// first. The editor writes none of it down: what is typed can hold a key,
 /// so the chat's own writer does.
-pub(super) fn build(earlier: Vec<String>, skills: Skills) -> Reedline {
+pub(super) fn build(earlier: Vec<String>, skills: Skills, task: Option<u32>) -> Reedline {
     let editor = Reedline::create()
         // Without this the terminal delivers a paste as typed keys, and
         // every line break in it sends what came before as its own message.
         .use_bracketed_paste(true)
-        .with_completer(Box::new(SlashCompleter(skills)))
+        .with_completer(Box::new(SlashCompleter { skills, task }))
         // A command with one match is filled in at once, with no menu.
         .with_quick_completions(true)
         .with_menu(ReedlineMenu::EngineCompleter(Box::new(
@@ -209,8 +213,15 @@ pub(super) fn build(earlier: Vec<String>, skills: Skills) -> Reedline {
 mod tests {
     use super::*;
 
+    fn completer() -> SlashCompleter {
+        SlashCompleter {
+            skills: Skills::default(),
+            task: None,
+        }
+    }
+
     fn offered(line: &str, pos: usize) -> Vec<String> {
-        SlashCompleter(Skills::default())
+        completer()
             .complete(line, pos)
             .into_iter()
             .map(|suggestion| suggestion.value)
@@ -219,7 +230,7 @@ mod tests {
 
     #[test]
     fn a_command_prefix_is_replaced_by_the_whole_command() {
-        let suggestions = SlashCompleter(Skills::default()).complete("/hi", 3);
+        let suggestions = completer().complete("/hi", 3);
 
         assert_eq!(suggestions.len(), 1);
         assert_eq!(suggestions[0].value, "/history");

@@ -698,6 +698,7 @@ acton-ai task list                      # those you have not decided about
 acton-ai task show 3                    # what was asked, the answer, and the files
 acton-ai task diff 3                    # line by line
 acton-ai task say 3 "Test the empty list too."
+acton-ai task open 3                    # its chat, here in the terminal
 acton-ai task merge 3                   # one commit on the branch you are on
 ```
 
@@ -705,13 +706,16 @@ The project is the one about the folder you are in. `--project KEY`, before the 
 
 `task new`, `task say` and `task start` wait for the answer and write it to standard output, and what they say beside it to standard error. With `--json` the answer is one line, with the files that changed. Run several at once in terminals of their own. Ctrl+C stops the agent. What it did so far is kept, and `task say` has it go on.
 
-**Nobody is asked meanwhile.** An agent edits files in its own worktree. A shell command, and any other call that needs your OK, is refused, and the agent is told so. `--approval auto` lets them all run, and `[tool_policy] allow` those you name. The project's `AGENTS.md` files are used as they are, as in `chat -m`.
+**Nobody is asked meanwhile**, except in `task open`. An agent edits files in its own worktree. A shell command, and any other call that needs your OK, is refused, and the agent is told so. `--approval auto` lets them all run, and `[tool_policy] allow` those you name. The project's `AGENTS.md` files are used as they are, as in `chat -m`.
+
+`task open N` shows the task's chat as `acton-ai chat` shows yours. You watch the agent there, answer what it asks, stop it with Esc and tell it more, and your own `!` commands run in its worktree. The project's `AGENTS.md` files are shown to you before they are used. Ctrl+D leaves the chat and stops the agent, and `/exit` leaves once it has answered. A task has no `/sessions`, `/new`, `/back`, `/settings`, `/model` and `/agent`, and its turns are not recorded, so `/receipt`, `/case`, `/context` and `/again` are not there either.
 
 | Command | What it does |
 |---|---|
 | `task new "WORDS"` | Hands out work. `--agent NAME` says to whom, `--read-only` gives it no tool that changes files, and `--budget-usd` or `--budget-tokens` limits it in place of what the project gives each task. The one you don't name stays what the project gives |
 | `task start N` | Begins one that could not begin, as when the project's limit was used up |
 | `task say N "WORDS"` | Tells the agent more. When its provider is another one by now, that is refused unless you add `--elsewhere` |
+| `task open N` | Shows its chat in this terminal, for you to stay in |
 | `task merge N` | Commits the change on the branch you are on, with the task's title or `--message`. `--as-edits` puts it in your files and leaves the commit to you |
 | `task keep N BRANCH` | Keeps the change as a branch |
 | `task throw-away N --force` | Deletes the change. Nothing brings it back |
@@ -721,7 +725,7 @@ The project is the one about the folder you are in. `--project KEY`, before the 
 
 - Edits of yours that are not committed stay as they are in a merge. Where your branch changed in the same places, nothing is merged and `task merge` says which files clash.
 - A task that is open in another program says `open elsewhere`. Stop it there before you go on with it here.
-- Where git can't make worktrees, as in a folder without a repository, an agent works in your folder itself. There every change needs your OK, so with nobody to ask it can only look.
+- Where git can't make worktrees, as in a folder without a repository, an agent works in your folder itself. There every change needs your OK, so without `task open` it can only look.
 
 ### Find an earlier message
 

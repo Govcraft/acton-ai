@@ -44,7 +44,7 @@ use crate::case::{
 use crate::cli::chat_records::ChatRecords;
 use crate::cli::commands::eval::case::{notes, replaced, told_besides};
 use crate::cli::error::{CliError, SENT_NOTHING};
-use crate::cli::stopping::{chat_is_ended, CHAT_SAVES_WITHIN};
+use crate::cli::stopping::chat_is_ended;
 use crate::cli::turn_shelf;
 use crate::conversation::{Conversation, DEFAULT_SYSTEM_PROMPT};
 use crate::error::ActonAIError;
@@ -65,13 +65,11 @@ use crate::remedy::Remedy;
 use crate::session::asked::{AnswerCall, AnswerSetting, ChatGuarded, GuardChat};
 use crate::session::back::{GoBack, NotBack, Places, PlacesFound, WentBack, WhereTo};
 use crate::session::broke_off::Unfinished;
-use crate::session::chat::{
-    Clear, Hold, Pause, Resume, SendNext, Stop, TakeBack, TryAgain, CLOSE_LIMIT,
-};
+use crate::session::chat::{Clear, Hold, Pause, Resume, SendNext, Stop, TakeBack, TryAgain};
 use crate::session::errand::{ErrandOver, YourTurn};
 use crate::session::next::NextIsSentWith;
 use crate::session::row::{LastExchange, Row, RowId};
-use crate::session::sessions::{Session, Sessions};
+use crate::session::sessions::Session;
 use crate::session::view::View;
 use crate::shell::{self, CommandEnded, CommandPrinted, CommandStarted, Ending, OutputShown};
 use crate::skills::{SkillsChanged, StartedSkill};
@@ -1128,7 +1126,7 @@ pub(super) async fn run(
     options: RunOptions,
 ) -> Result<Left, ActonAIError> {
     let RunOptions {
-        open,
+        chat,
         typed,
         // The answer is styled as it streams here, so there is nothing for
         // the option to turn on. It still means what it did at the line
@@ -1159,16 +1157,15 @@ pub(super) async fn run(
     let (signals, mut heard) = mpsc::channel(SIGNALS);
     let (keep_open, closed) = watch::channel(());
 
-    let sessions = Sessions::start(ai).await;
-    let session = open.ask(&sessions).await;
-    let session = session.map_err(|error| ActonAIError::prompt_failed(error.to_string()))?;
+    let on_screen = chat.begin(ai).await?;
+    let session = on_screen.session.clone();
     // The questions of the chat's calls come here, for as long as this is
     // held.
     let presence = session.attend().await;
 
     let mut runtime = ai.runtime().clone();
     let mut screen = runtime.new_actor::<LiveScreen>();
-    let workspace = facts.workspace.clone();
+    let (workspace, task) = (facts.workspace.clone(), facts.task);
     screen.model.screen = Screen::new(usize::from(width), usize::from(height), facts, history)
         .below_other_output()
         .with_plain_answers(!crate::cli::output::OutputWriter::use_colors_on_stdout())
@@ -1308,6 +1305,7 @@ pub(super) async fn run(
         memory: memory.is_some(),
         agents,
         runs_as,
+        task,
         keeper,
         asking: tokio::sync::Mutex::new(()),
     });
@@ -1339,11 +1337,7 @@ pub(super) async fn run(
     }
     let _ = outbox.stop().await;
     // What runs is stopped and saved, and how the chat was left is drawn.
-    let last = if is_cut_off {
-        session.cut_off(CHAT_SAVES_WITHIN).await
-    } else {
-        session.close(CLOSE_LIMIT).await
-    };
+    let last = on_screen.close(is_cut_off).await;
     drop(presence);
     drop(leaving);
     if let Err(error) = telling.await {
@@ -2024,7 +2018,7 @@ impl Chat<'_> {
         let lines = match slash::parse(text.trim()) {
             slash::SlashAction::Retry => self.retry().await,
             slash::SlashAction::Back => self.back().await,
-            slash::SlashAction::Help => help(&Skills::of(self.ai)),
+            slash::SlashAction::Help => help(&Skills::of(self.ai), self.sources.task),
             slash::SlashAction::Clear => vec![self.clear().await],
             slash::SlashAction::History => {
                 history_lines(&self.sources.chat.view().rows, &self.conv.history())
@@ -2177,10 +2171,10 @@ impl Chat<'_> {
         // Another question may be on its way.
         let _one = sources.asking.lock().await;
         let ask = |question| word_about(&sources.screen, question);
-        let said = sources
-            .runs_as
-            .told(rest, &sources.chat, self.ai, ask)
-            .await;
+        let Some(runs_as) = &sources.runs_as else {
+            return Vec::new();
+        };
+        let said = runs_as.told(rest, &sources.chat, self.ai, ask).await;
         said.into_iter()
             .map(|line| Line::dim(format!("  {line}")))
             .collect()
@@ -2839,8 +2833,12 @@ fn room_for_output() -> (u16, u16) {
 
 /// Why a turn failed, in the words the same failure gets when it ends a
 /// one-shot run, and how to send the message again.
-fn failure_lines(failure: &ActonAIError) -> Vec<Line> {
-    let steps: Vec<_> = failure.remedies().iter().filter_map(step_here).collect();
+fn failure_lines(failure: &ActonAIError, task: Option<u32>) -> Vec<Line> {
+    let steps = failure.remedies();
+    let steps = steps.iter().filter_map(step_here);
+    let is_here =
+        |(command, _): &(&str, &str)| slash::not_in_a_task(&slash::parse(command), task).is_none();
+    let steps: Vec<_> = steps.filter(is_here).collect();
     let sent_nothing = failure.sent_nothing();
     let failure = CliError::from(failure.clone());
     let mut lines = vec![Line::plain("  ")
@@ -2880,9 +2878,9 @@ fn step_here(remedy: &Remedy) -> Option<(&'static str, &'static str)> {
     }
 }
 
-fn help(skills: &Skills) -> Vec<Line> {
+fn help(skills: &Skills, task: Option<u32>) -> Vec<Line> {
     let mut lines = vec![Line::of(Tone::Strong, "  Commands")];
-    for &(name, what) in slash::COMMANDS {
+    for (name, what) in slash::commands(task) {
         lines.push(
             Line::plain("    ")
                 .with(Tone::Accent, format!("{name:<20}"))
@@ -2911,7 +2909,13 @@ fn help(skills: &Skills) -> Vec<Line> {
     }
     lines.push(Line::new());
     lines.push(Line::of(Tone::Strong, "  Keys"));
-    for (key, what) in [
+    let search = match task {
+        None => {
+            "find an earlier message, in the project's other chats too; Enter takes it into the box"
+        }
+        Some(_) => "find an earlier message; Enter takes it into the box",
+    };
+    let keys = [
         (
             "Enter",
             "send the message; while the model works, it goes in at the next step",
@@ -2931,17 +2935,17 @@ fn help(skills: &Skills) -> Vec<Line> {
             "Shift+Tab",
             "have the model show a plan before it changes anything, or no longer",
         ),
-        (
-            "Ctrl+R",
-            "find an earlier message, in the project's other chats too; Enter takes it into the box",
-        ),
+        ("Ctrl+R", search),
         (
             "@",
             "list the project's files; Up and Down choose, Enter picks",
         ),
         ("Tab", "complete a command"),
         ("Ctrl+D", "leave"),
-    ] {
+    ];
+    // A task's chat does not go back.
+    let there = |(key, _): &(&str, &str)| task.is_none() || *key != "Esc Esc";
+    for (key, what) in keys.into_iter().filter(there) {
         lines.push(
             Line::plain("    ")
                 .with(Tone::Accent, format!("{key:<20}"))
@@ -3044,7 +3048,10 @@ mod tests {
         use crate::error::ProviderFault;
 
         let shown = |failure: ActonAIError| -> Vec<String> {
-            failure_lines(&failure).iter().map(Line::text).collect()
+            failure_lines(&failure, None)
+                .iter()
+                .map(Line::text)
+                .collect()
         };
         let cap = shown(ActonAIError::budget_exceeded(
             crate::accounting::BudgetScope::Total,

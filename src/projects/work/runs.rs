@@ -21,7 +21,7 @@ use crate::approval::desk::Approvals;
 use crate::clock::TimeSource;
 use crate::config::conversation::Finds;
 use crate::config::ActonAIConfig;
-use crate::conversation::DEFAULT_SYSTEM_PROMPT;
+use crate::conversation::{Conversation, DEFAULT_SYSTEM_PROMPT};
 use crate::facade::{ActonAI, ActonAIBuilder};
 use crate::instructions::{
     AgentInstructions, InstructionFiles, InstructionFilesConfig, InstructionsView,
@@ -39,6 +39,7 @@ use crate::session::open::{OpenChat, OpenError, OpenErrorKind, OpenedChat};
 use crate::session::row::{Question, RowId, What};
 use crate::session::sessions::{OpenSession, Session, Sessions};
 use crate::session::view::View;
+use crate::shell::ShellOptions;
 use crate::tell;
 use crate::tools::builtins::BuiltinTools;
 use crate::types::AllowanceId;
@@ -55,6 +56,9 @@ const KEPT_EVERY: Duration = Duration::from_secs(10);
 
 /// The built-in tools that a task that only looks goes without.
 const CHANGES_FILES: [&str; 3] = ["write_file", "edit_file", "bash"];
+
+/// How long a task that stops waits for those who hold its runtime.
+const HELD_FOR: Duration = Duration::from_secs(10);
 
 /// How long a worktree's step may take: a merge waits for the ones before.
 pub(super) const GIT_LIMIT: Duration = Duration::from_secs(30 * 60);
@@ -251,6 +255,8 @@ pub struct TaskRuns {
     pub sessions: ActorHandle,
     /// Its chat.
     pub session: Session,
+    /// What the model is given of it. Only the session sends to it.
+    pub conversation: Conversation,
     /// The folder its tools work in.
     pub folder: PathBuf,
     /// The instruction files of the chat, which can ask the person something
@@ -262,6 +268,35 @@ pub struct TaskRuns {
     pub lost_files: bool,
     /// While somebody can answer what the task asks, its questions wait.
     _person: Option<Arc<Presence>>,
+    /// Knows who [holds the runtime](Self::hold_runtime).
+    held: Arc<tokio::sync::watch::Sender<()>>,
+}
+
+impl TaskRuns {
+    /// Keeps the task's runtime until what this returns is dropped, though
+    /// the task stops. That is for a front end with actors of its own in that
+    /// runtime, which still have to draw how the task was left. It gets a
+    /// few seconds for that.
+    pub fn hold_runtime(&self) -> RuntimeHeld {
+        RuntimeHeld {
+            _held: self.held.subscribe(),
+        }
+    }
+
+    /// Waits until nobody holds the runtime any more.
+    async fn until_nobody_holds_it(&self) {
+        let free = runtime::time::timeout(HELD_FOR, self.held.closed());
+        if free.await.is_err() {
+            tracing::warn!("a task's runtime is shut down while somebody holds it");
+        }
+    }
+}
+
+/// Holds the runtime of a task that stops. See [`TaskRuns::hold_runtime`].
+#[derive(Debug)]
+#[must_use = "the runtime is let go of when this is dropped"]
+pub struct RuntimeHeld {
+    _held: tokio::sync::watch::Receiver<()>,
 }
 
 /// The instruction files that an agent at a task is given.
@@ -643,6 +678,7 @@ impl TaskWork {
                 }
                 runs.session.close(CLOSE_LIMIT).await;
                 setup.runs.send_replace(None);
+                runs.until_nobody_holds_it().await;
                 let spent = setup.let_go(Some(runs.ai), task.as_ref()).await;
                 task = spent.or(task);
                 let (number, run) = (setup.number, setup.run);
@@ -971,6 +1007,10 @@ impl Setup {
             .with_rows(rows)
             .with_settings(settings)
             .with_sources(sources);
+        if self.how.is_attended {
+            // The person's own, which they type.
+            session = session.with_commands(ShellOptions::new().dir(&folder));
+        }
         let mut instructions = None;
         if let Instructs::Asked(files) = self.how.instructions.clone() {
             let files = files.for_folder(&task.folder);
@@ -1010,10 +1050,12 @@ impl Setup {
             ai,
             sessions,
             session,
+            conversation,
             folder,
             instructions,
             lost_files,
             _person: person,
+            held: Arc::new(tokio::sync::watch::Sender::new(())),
         })
     }
 

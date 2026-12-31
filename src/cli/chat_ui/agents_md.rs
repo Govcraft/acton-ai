@@ -196,14 +196,29 @@ impl AgentsDesk {
     /// Starts the actors for a chat in `folder`, with the person's answers
     /// kept in `answers`.
     pub(crate) async fn open(runtime: &mut ActorRuntime, folder: &Path, answers: PathBuf) -> Self {
-        let agreements = Agreements::spawn(runtime, answers).await;
-        let mut config = InstructionFilesConfig::new(agreements).for_folder(folder);
-        if let Some(own) = crate::instructions::own_file() {
-            config = config.with_own_file(own);
-        }
+        let config = Self::config(runtime, answers).await.for_folder(folder);
         Self {
             files: InstructionFiles::start(runtime, config).await,
         }
+    }
+
+    /// How a chat that asks about its files is given them, whatever its
+    /// folder, with the person's answers kept in `answers`.
+    pub(crate) async fn config(
+        runtime: &mut ActorRuntime,
+        answers: PathBuf,
+    ) -> InstructionFilesConfig {
+        let agreements = Agreements::spawn(runtime, answers).await;
+        let config = InstructionFilesConfig::new(agreements);
+        match crate::instructions::own_file() {
+            Some(own) => config.with_own_file(own),
+            None => config,
+        }
+    }
+
+    /// The files of a chat that another opened.
+    pub(crate) const fn of(files: ActorHandle) -> Self {
+        Self { files }
     }
 
     /// The files as they are, or a line that says why nobody knows.

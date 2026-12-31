@@ -33,7 +33,7 @@ pub(in crate::cli::chat_ui) struct LineChats {
 impl LineChats {
     pub(in crate::cli::chat_ui) async fn start(
         runtime: &mut ActorRuntime,
-        finding: Finding,
+        finding: Option<Finding>,
     ) -> Self {
         Self {
             others: OtherChats::start(runtime, finding, None).await,

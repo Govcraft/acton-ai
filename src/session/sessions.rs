@@ -292,6 +292,17 @@ impl Session {
         self.closed_by(close, limit).await
     }
 
+    /// Waits until the chat has closed, for somebody who leaves that to
+    /// another. Gives it as it was left.
+    pub async fn closed(&self) -> View {
+        let mut stage = self.stage.clone();
+        // An error means that nothing is left of the sessions.
+        if stage.wait_for(|stage| *stage == Stage::Left).await.is_ok() {
+            self.gone().await;
+        }
+        self.view()
+    }
+
     async fn closed_by(&self, close: Close, limit: Duration) -> View {
         let gone = self.left(limit);
         let Some(chat) = self.running().await else {

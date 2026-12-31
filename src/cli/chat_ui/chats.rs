@@ -185,11 +185,11 @@ impl OtherChats {
     /// Starts it. It has no chat open.
     pub(crate) async fn start(
         runtime: &mut ActorRuntime,
-        finding: Finding,
+        finding: Option<Finding>,
         typed: Option<ChatTyped>,
     ) -> ActorHandle {
         let mut actor = runtime.new_actor::<Self>();
-        actor.model.finding = Some(finding);
+        actor.model.finding = finding;
         actor.model.typed = typed;
         // It changes nothing, so nothing waits for it.
         actor.act_on::<ReadOthers>(|actor, ctx| {
