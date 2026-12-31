@@ -22,6 +22,7 @@ use crate::config::Caller;
 use crate::config::{ConfigChanged, ConfigReloaded, ListSettings, SettingsList};
 use crate::facade::{AddModel, ModelAdded, ProvidersChanged};
 use crate::memory::SaveSessionSettings;
+use crate::messages::Message;
 use crate::prompt::BackgroundTurn;
 use crate::providers::{MoveMeans, ProviderInfo, ProviderLocation};
 use crate::types::ConversationId;
@@ -543,6 +544,17 @@ fn go_where_it_belongs(actor: &mut Chat, doing: &mut Doing) {
         doing.then(async move { to_the_registry.send(add).await });
     }
     in_force(actor, doing);
+}
+
+/// A new question goes to the model behind `history`. Gives what the model is
+/// to be told before it, when it answers as somebody else than before.
+pub(super) fn news_of_who_answers(actor: &mut Chat, history: &[Message]) -> Option<String> {
+    let question = actor.model.carried.ledger.questions();
+    let own = Arc::make_mut(&mut actor.model.choices.shown.own);
+    let news = own.asks(question, history);
+    // It does nothing while the store has the same.
+    save(actor);
+    news
 }
 
 /// The chat stays with what answers this question.

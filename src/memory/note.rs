@@ -237,6 +237,14 @@ pub(crate) fn inside(text: &str) -> Vec<&str> {
     blocks(text).into_iter().map(|block| block.body).collect()
 }
 
+/// The notes in `text` as they stand there, with their lines and without
+/// what is around them. `None` when it holds none.
+pub(crate) fn only(text: &str) -> Option<String> {
+    let blocks = blocks(text);
+    let notes: Vec<_> = blocks.iter().map(|it| &text[it.start..it.end]).collect();
+    (!notes.is_empty()).then(|| notes.join("\n\n"))
+}
+
 /// `text` without its notes. Borrowed when it holds none.
 pub(crate) fn without(text: &str) -> Cow<'_, str> {
     if blocks(text).is_empty() {

@@ -1196,7 +1196,8 @@ async fn a_chat_runs_as_an_agent_with_its_model_tools_and_instructions() {
     assert_eq!(settings.own.agent(), Some(&agent));
     assert_eq!(*settings.tools_not_there, ["no_such_tool".to_string()]);
     say(&session, "is it right?").await;
-    let by = answered(&session, 4).await.answered_by.expect("it says so");
+    // A note tells the model of it, ahead of the question.
+    let by = answered(&session, 5).await.answered_by.expect("it says so");
     assert_eq!(by.provider, "other");
     assert_eq!(by.agent.as_deref(), Some("reviewer"));
     let request = &other.requests()[0];
@@ -1212,7 +1213,7 @@ async fn a_chat_runs_as_an_agent_with_its_model_tools_and_instructions() {
     let session = app.open().await;
     assert_eq!(session.view().settings.own.agent(), Some(&agent));
     say(&session, "and there?").await;
-    answered(&session, 6).await;
+    answered(&session, 7).await;
     let requests = other.requests();
     assert_eq!(offered(&requests[1]), ["read_file"]);
     assert_eq!(told(&requests[1]), system);
@@ -1221,7 +1222,10 @@ async fn a_chat_runs_as_an_agent_with_its_model_tools_and_instructions() {
     let nobody = choose(&session, ConversationChoice::Agent(None)).await;
     assert_eq!(nobody, ChoiceMade::Kept);
     say(&session, "thanks").await;
-    let by = answered(&session, 8).await.answered_by.expect("it says so");
+    let by = answered(&session, 10)
+        .await
+        .answered_by
+        .expect("it says so");
     assert_eq!((by.provider.as_str(), by.agent.as_deref()), ("one", None));
     let request = &one.requests()[1];
     assert_eq!(offered(request), everything);

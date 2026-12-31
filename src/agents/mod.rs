@@ -32,11 +32,13 @@
 //! [`Agent`](crate::agent::Agent) is another thing: an actor that code starts
 //! with a configuration of its own.
 
+mod asked_as;
 mod file;
 mod folders;
 mod keeper;
 mod list;
 
+pub(crate) use asked_as::{is_told, AskedAs};
 pub use file::{is_name, AgentFile, AgentFileError, AgentFileErrorKind, Expects, NO_AGENT};
 pub use folders::{own_folder, AgentChangeError, AgentFolders, SaveAgentTo};
 pub use keeper::{
