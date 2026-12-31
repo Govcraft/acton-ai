@@ -19,7 +19,7 @@ use crate::agents::{AgentsLooked, ChosenAgent, LookAtAgents};
 use crate::memory::{ClaimSession, ListChats, OpenIn, SessionClaim};
 use crate::projects::FoundProject;
 use crate::tell;
-use crate::types::{ProjectTaskId, WorktreeId};
+use crate::types::{ChangeId, ProjectTaskId, WorktreeId};
 use crate::worktrees::{
     KeepAsBranch, LookAtChange, MergeChange, NotKept, NotMerged, RestWorktree, ThrowAway,
     WorktreeError, Worktrees,
@@ -254,7 +254,7 @@ impl WorkConfig {
                 Ok(caught_up) => caught_up,
                 // Its worktree is there, and what is in it is of no matter.
                 Err(TaskError::Worktree(WorktreeError::Failed(_)))
-                    if matches!(how, Settle::ThrowAway) =>
+                    if matches!(how, Settle::ThrowAway { .. }) =>
                 {
                     now
                 }
@@ -266,7 +266,7 @@ impl WorkConfig {
             };
             let noted = Changed::EndsAs(Some(ends_as(&how)));
             let noted = change(files, task.number, noted).await?;
-            let may_be_gone = matches!(how, Settle::Close | Settle::ThrowAway);
+            let may_be_gone = matches!(how, Settle::Close | Settle::ThrowAway { .. });
             let stage = match carry_out(own, how).await {
                 Ok(stage) => stage,
                 Err(TaskError::Worktree(WorktreeError::NoSuchWorktree)) if may_be_gone => {
@@ -296,7 +296,7 @@ impl WorkConfig {
 fn without_worktree(how: &Settle) -> Result<TaskStage, TaskError> {
     match how {
         // What it did, it did in the person's own files.
-        Settle::Close | Settle::ThrowAway => Ok(TaskStage::Closed),
+        Settle::Close | Settle::ThrowAway { .. } => Ok(TaskStage::Closed),
         Settle::Merge { .. } | Settle::KeepAsBranch { .. } => Err(TaskError::NoWorktree),
     }
 }
@@ -312,7 +312,7 @@ fn ends_as(how: &Settle) -> TaskStage {
         Settle::KeepAsBranch { branch, .. } => TaskStage::Kept {
             branch: branch.clone(),
         },
-        Settle::ThrowAway => TaskStage::ThrownAway,
+        Settle::ThrowAway { .. } => TaskStage::ThrownAway,
         Settle::Close => TaskStage::Closed,
     }
 }
@@ -400,8 +400,8 @@ async fn carry_out(
             kept.map_err(TaskError::NotABranch)?;
             Ok(TaskStage::Kept { branch })
         }
-        Settle::ThrowAway => {
-            throw_away(&worktrees, worktree).await?;
+        Settle::ThrowAway { change } => {
+            throw_away(&worktrees, worktree, change).await?;
             Ok(TaskStage::ThrownAway)
         }
         Settle::Close => {
@@ -414,14 +414,19 @@ async fn carry_out(
             if !change.files.is_empty() || !change.left_out.is_empty() {
                 return Err(TaskError::HasChange);
             }
-            throw_away(&worktrees, worktree).await?;
+            throw_away(&worktrees, worktree, Some(change.id.clone())).await?;
             Ok(TaskStage::Closed)
         }
     }
 }
 
-async fn throw_away(worktrees: &ActorHandle, worktree: WorktreeId) -> Result<(), TaskError> {
-    let thrown = worktrees.ask_with_timeout(ThrowAway { worktree }, GIT_LIMIT);
+async fn throw_away(
+    worktrees: &ActorHandle,
+    worktree: WorktreeId,
+    change: Option<ChangeId>,
+) -> Result<(), TaskError> {
+    let throw = ThrowAway { worktree, change };
+    let thrown = worktrees.ask_with_timeout(throw, GIT_LIMIT);
     let thrown = thrown.await.map_err(|error| no_answer(&error))?.result;
     thrown.map_err(TaskError::Worktree)
 }
