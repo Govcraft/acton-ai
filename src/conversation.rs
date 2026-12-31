@@ -729,6 +729,8 @@ pub struct Conversation {
     history_len: Arc<AtomicUsize>,
     /// Broadcast receiver for system prompt changes.
     system_prompt_rx: watch::Receiver<Option<String>>,
+    /// Who its turns run as, from the next one on.
+    agent_rx: watch::Receiver<Option<Arc<crate::agents::AgentFile>>>,
     /// Whether the actor keeps its turns' tool work. Decided at build.
     keeps_tool_rounds: bool,
     /// The tools that hand work to an agent, by name. Decided at build.
@@ -759,6 +761,7 @@ impl Clone for Conversation {
             added_rx: self.added_rx.clone(),
             history_len: self.history_len.clone(),
             system_prompt_rx: self.system_prompt_rx.clone(),
+            agent_rx: self.agent_rx.clone(),
             agent_tools: Arc::clone(&self.agent_tools),
             own_tools: Arc::clone(&self.own_tools),
             keeps_tool_rounds: self.keeps_tool_rounds,
@@ -773,7 +776,8 @@ impl Conversation {
     }
 
     /// Whether the model is offered the tool `name` in this conversation: one
-    /// of its own or a built-in, which the runtime's policy lets it call.
+    /// of its own or a built-in, which the runtime's policy lets it call and
+    /// the agent it runs as may use.
     pub(crate) fn has_tool(&self, name: &str) -> bool {
         let is_built_in = || {
             let builtins = self.runtime.builtins();
@@ -783,6 +787,7 @@ impl Conversation {
         let policy = self.runtime.tool_policy();
         (self.own_tools.iter().any(|tool| tool == name) || is_built_in())
             && policy.is_none_or(|policy| policy.permits_name(name))
+            && self.agent().is_none_or(|agent| agent.may_use(name))
     }
 
     /// This conversation's identity.
@@ -1212,6 +1217,44 @@ impl Conversation {
         }
         self.handle.send(Operation::SetProvider(name)).await;
         Ok(())
+    }
+
+    /// Has the turns from here on run as `agent`, or as nobody in particular
+    /// again.
+    ///
+    /// The model is told who it is after the conversation's own system
+    /// prompt, and is offered only the tools that the agent names, whatever
+    /// the conversation and the runtime have besides. The exit tool of a
+    /// conversation that has one stays. Every rule about a tool still counts:
+    /// an agent that names one gets no approval for it. A turn already
+    /// running finishes as who it started. Ordering behaves as described on
+    /// [`set_system_prompt`](Self::set_system_prompt).
+    ///
+    /// The agent's provider and effort are not part of this. Give them to
+    /// [`set_provider`](Self::set_provider) and
+    /// [`set_sampling`](Self::set_sampling). In a
+    /// [chat session](crate::session),
+    /// [`ConversationChoice::Agent`](crate::config::conversation::ConversationChoice::Agent)
+    /// does all of it.
+    pub async fn set_agent(&self, agent: Option<Arc<crate::agents::AgentFile>>) {
+        self.handle.send(Operation::SetAgent(agent)).await;
+    }
+
+    /// Who the turns run as, as [`set_agent`](Self::set_agent) set it.
+    #[must_use]
+    pub fn agent(&self) -> Option<Arc<crate::agents::AgentFile>> {
+        self.agent_rx.borrow().clone()
+    }
+
+    /// Whether a tool of this name is there for the model, by any way that a
+    /// conversation gets its tools.
+    pub(crate) fn knows_tool(&self, name: &str) -> bool {
+        self.own_tools.iter().any(|tool| tool == name)
+            || self
+                .runtime
+                .injected_tool_names()
+                .iter()
+                .any(|tool| tool == name)
     }
 
     /// Waits until every operation issued before this call has been applied.
@@ -1958,6 +2001,7 @@ impl ConversationBuilder {
             added.map(|said| AddedMessage::new(crate::types::MessageId::new(), said.content));
         let (added_tx, added_rx) = watch::channel(added.collect());
         let (system_prompt_tx, system_prompt_rx) = watch::channel(self.system_prompt);
+        let (agent_tx, agent_rx) = watch::channel(None);
 
         let history_len = Arc::new(AtomicUsize::new(initial_history.len()));
         let exit_requested = Arc::new(AtomicBool::new(false));
@@ -1982,6 +2026,7 @@ impl ConversationBuilder {
             context_window,
             window_is_own,
             provider: None,
+            agent: agent_tx,
             refused_images: crate::prompt::RefusedImages::default(),
             tools: self.tools,
             history: history_tx,
@@ -2012,6 +2057,7 @@ impl ConversationBuilder {
             added_rx,
             history_len,
             system_prompt_rx,
+            agent_rx,
             keeps_tool_rounds,
             agent_tools,
             own_tools,

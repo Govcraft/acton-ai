@@ -8,6 +8,7 @@
 use std::fmt;
 use std::ops::Range;
 
+use serde::{Deserialize, Serialize};
 use serde_yaml::{Mapping, Value};
 
 use crate::llm::ReasoningEffort;
@@ -47,7 +48,7 @@ const MOST_IN_A_DESCRIPTION: usize = 1024;
 /// assert!(changed.contains("provider: local # the second opinion\n"));
 /// # Ok::<(), acton_ai::agents::AgentFileError>(())
 /// ```
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct AgentFile {
     /// What the agent is called: lowercase letters, digits and single `-`
@@ -58,21 +59,26 @@ pub struct AgentFile {
     pub description: String,
     /// The provider it works with, by its name in the configuration: a
     /// `[providers.NAME]`, or `NAME/MODEL` for a further model of one.
-    /// `None` for the default one.
+    /// `None` for whichever answers in a chat that chose none.
     ///
     /// It is a name and never an address, so a file that came with a
     /// repository can't say where a conversation is sent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider: Option<String>,
     /// How much its model reasons. `None` leaves it to the provider.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<ReasoningEffort>,
     /// The tools it may use, by name. `None` for all that a chat has, and
     /// an empty list for none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tools: Option<Vec<String>>,
     /// What it is told to be and do.
+    #[serde(default)]
     pub instructions: String,
     /// The settings in the file that mean nothing here, by name. They stay
     /// in the file. A front end says that they have no effect, since
     /// somebody wrote them to have one.
+    #[serde(skip)]
     pub unknown: Vec<String>,
 }
 
@@ -187,6 +193,29 @@ impl AgentFile {
             self.body(line_end)
         };
         self.read_back(format!("{}{settings}{}{body}", parts.open, parts.close))
+    }
+
+    /// Whether it may use the tool `name`, as far as its file says.
+    #[must_use]
+    pub fn may_use(&self, name: &str) -> bool {
+        let named = self.tools.as_ref();
+        named.is_none_or(|tools| tools.iter().any(|tool| tool == name))
+    }
+
+    /// The system prompt of a chat that runs as this agent: the chat's own
+    /// `prompt`, and then who it is and what it is told.
+    #[must_use]
+    pub fn after(&self, prompt: &str) -> String {
+        let parts = [
+            prompt.trim_end().to_string(),
+            format!(
+                "# Your role\n\nYou are the agent `{}`: {}",
+                self.name, self.description
+            ),
+            self.instructions.trim().to_string(),
+        ];
+        let said = parts.into_iter().filter(|part| !part.is_empty());
+        said.collect::<Vec<_>>().join("\n\n")
     }
 
     /// `text`, when it reads as this agent.
