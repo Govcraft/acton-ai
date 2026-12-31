@@ -4,6 +4,7 @@
 #[path = "project_tasks/shop.rs"]
 mod shop;
 
+use acton_ai::accounting::Allowance;
 use acton_ai::conversation::Conversation;
 use acton_ai::prelude::*;
 use acton_ai::projects::work::coordinator::{
@@ -13,6 +14,7 @@ use acton_ai::projects::work::coordinator::{
 use acton_ai::projects::work::{HandedOutBy, ProjectView, QueuedFor, TaskNow, TaskStage};
 use serde_json::{json, Value};
 use shop::*;
+use std::sync::Arc;
 use tokio::time::timeout;
 
 /// A conversation with the coordinator's tools.
@@ -353,6 +355,57 @@ async fn where_nobody_can_answer_what_has_to_be_asked_is_refused() {
     let said = lead.starts("", "one").await;
     assert!(said.contains("the project has no budget"), "{said}");
     let said = lead.starts("builder", "one").await;
+    assert!(said.contains(r#""task":1"#), "{said}");
+    app.answered(1).await;
+    app.ends().await;
+}
+
+#[tokio::test]
+async fn what_changed_while_a_question_was_open_counts() {
+    let machine = Machine::new();
+    let app = machine.app(|_| {}).await;
+    let lead = Lead::of(&app).await;
+    // The model has no price, so a limit in dollars would not see its cost.
+    let limits = async {
+        app.is_asked().await;
+        let dollars = Allowance {
+            microusd: Some(5_000_000),
+            tokens: None,
+        };
+        app.changes(|project| project.budget = dollars).await;
+    };
+    let (said, ()) = tokio::join!(lead.starts("", "one"), limits);
+    assert!(said.contains("the provider 'mine' has no price"), "{said}");
+
+    app.changes(|project| project.coordinator_asks = true).await;
+    let leaves = async {
+        let asked = app.is_asked().await;
+        app.changes(|project| project.team = Some(vec!["scout".to_string()]))
+            .await;
+        assert!(app.says(&asked, StartAnswer::Yes).await);
+    };
+    let (said, ()) = tokio::join!(lead.starts("builder", "two"), leaves);
+    assert!(said.contains("builder"), "{said}");
+    assert!(app.look().await.tasks.is_empty());
+    app.ends().await;
+}
+
+#[tokio::test]
+async fn what_was_on_its_way_when_everything_stopped_does_not_start() {
+    let mut machine = Machine::new();
+    let slow = Arc::new(Slow::default());
+    machine.slow = Some(slow.clone());
+    let app = machine.app(|_| {}).await;
+    let lead = Lead::of(&app).await;
+    let stops = async {
+        slow.asked.acquire().await.expect("it stays open").forget();
+        app.work.ask(StopAll).await.expect("it answers");
+        lead.person_writes().await;
+        slow.gate.add_permits(10);
+    };
+    let (said, ()) = tokio::join!(lead.starts("builder", "one"), stops);
+    assert!(said.contains("the user stopped everything"), "{said}");
+    let said = lead.starts("builder", "two").await;
     assert!(said.contains(r#""task":1"#), "{said}");
     app.answered(1).await;
     app.ends().await;

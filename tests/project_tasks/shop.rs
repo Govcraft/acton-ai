@@ -10,7 +10,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use acton_ai::accounting::Allowance;
-use acton_ai::agents::{AgentFile, AgentFolders, AgentKeeper, SaveAgent, SaveAgentTo};
+use acton_ai::agents::{
+    AgentFile, AgentFolders, AgentKeeper, LookAtAgents, SaveAgent, SaveAgentTo,
+};
 use acton_ai::agreements::Agreements;
 use acton_ai::config::{ActonAIConfig, SandboxFileConfig};
 use acton_ai::instructions::InstructionFilesConfig;
@@ -24,18 +26,41 @@ use acton_ai::projects::work::{
 use acton_ai::projects::{LookAtProjects, ProjectFile, ProjectKeeper, SaveProject, SaveProjectTo};
 use acton_ai::worktrees::Change;
 use serde_json::json;
+use tokio::sync::Semaphore;
 use tokio::time::timeout;
 
 /// Long enough for anything that is going to happen.
 pub const PATIENCE: Duration = Duration::from_secs(30);
 
 /// Does what the last thing it was told says: `write FILE TEXT`,
-/// `run COMMAND`, `spend TOKENS`, `wait`, `call TOOL {ARGUMENTS}`, or anything
-/// to say yes to.
-#[derive(Debug, Default)]
+/// `run COMMAND`, `spend TOKENS`, `wait`, `call TOOL {ARGUMENTS}`, `held WORDS`,
+/// or anything to say yes to.
+#[derive(Debug)]
 pub struct Model {
     /// The system prompt and the tools of each request.
     pub asked: Mutex<Vec<(String, Vec<String>)>>,
+    /// What each request said, all messages but the system prompt.
+    pub heard: Mutex<Vec<String>>,
+    /// Each `held` one is answered when there is a permit for it.
+    pub gate: Semaphore,
+}
+
+impl Default for Model {
+    fn default() -> Self {
+        Self {
+            asked: Mutex::default(),
+            heard: Mutex::default(),
+            gate: Semaphore::new(0),
+        }
+    }
+}
+
+impl Model {
+    /// The last request that has `part` in it.
+    pub fn heard_last(&self, part: &str) -> Option<String> {
+        let heard = self.heard.lock().expect("a lock");
+        heard.iter().rfind(|said| said.contains(part)).cloned()
+    }
 }
 
 #[async_trait]
@@ -52,6 +77,11 @@ impl LLMClient for Model {
         let tools = request.tools.unwrap_or_default().iter();
         let tools = tools.map(|tool| tool.name.clone()).collect();
         self.asked.lock().expect("a lock").push((system, tools));
+        let said = messages
+            .iter()
+            .filter(|message| message.role != MessageRole::System);
+        let said: Vec<_> = said.map(Message::text).collect();
+        self.heard.lock().expect("a lock").push(said.join("\n"));
 
         let told = messages
             .iter()
@@ -85,6 +115,10 @@ impl LLMClient for Model {
                     .with_usage(usage)
             }
             (Some("wait"), ..) => std::future::pending().await,
+            (Some("held"), ..) => {
+                self.gate.acquire().await.expect("it stays open").forget();
+                LLMClientResponse::new(format!("Done: {words}"), StopReason::EndTurn)
+            }
             (Some("call"), Some(tool), Some(arguments)) => {
                 calls(tool, serde_json::from_str(arguments).expect("JSON"))
             }
@@ -105,6 +139,51 @@ impl LLMClient for Model {
 pub struct Machine {
     pub dir: tempfile::TempDir,
     pub model: Arc<Model>,
+    /// Has who looks for the agents wait.
+    pub slow: Option<Arc<Slow>>,
+}
+
+/// How long a look for the agents takes.
+#[derive(Debug)]
+pub struct Slow {
+    /// One for each look that began.
+    pub asked: Semaphore,
+    /// Each ends when there is a permit for it.
+    pub gate: Semaphore,
+}
+
+impl Default for Slow {
+    fn default() -> Self {
+        let (asked, gate) = (Semaphore::new(0), Semaphore::new(0));
+        Self { asked, gate }
+    }
+}
+
+/// Stands before the keeper of the agents.
+#[acton_actor]
+struct SlowKeeper {
+    keeper: Option<ActorHandle>,
+    slow: Option<Arc<Slow>>,
+}
+
+async fn slowed(runtime: &mut ActorRuntime, keeper: ActorHandle, slow: Arc<Slow>) -> ActorHandle {
+    let mut before = runtime.new_actor::<SlowKeeper>();
+    before.model.keeper = Some(keeper);
+    before.model.slow = Some(slow);
+    before.act_on::<LookAtAgents>(|actor, ctx| {
+        let asker = ctx.reply_envelope();
+        let (keeper, slow) = (actor.model.keeper.clone(), actor.model.slow.clone());
+        Reply::pending(async move {
+            let (Some(keeper), Some(slow)) = (keeper, slow) else {
+                return;
+            };
+            slow.asked.add_permits(1);
+            slow.gate.acquire().await.expect("it stays open").forget();
+            let looked = keeper.ask(LookAtAgents).await.expect("it answers");
+            asker.send(looked).await;
+        })
+    });
+    before.start().await
 }
 
 /// A program of theirs, with the project open.
@@ -112,6 +191,7 @@ pub struct App {
     pub ai: ActonAI,
     pub store: ActorHandle,
     pub projects: ActorHandle,
+    pub agents: ActorHandle,
     pub work: ActorHandle,
     pub config: WorkConfig,
 }
@@ -146,6 +226,7 @@ impl Machine {
         let this = Self {
             dir: tempfile::tempdir().expect("a folder"),
             model: Arc::default(),
+            slow: None,
         };
         std::fs::create_dir(this.shop()).expect("made");
         std::fs::write(this.shop().join("shop.txt"), "tea\n").expect("written");
@@ -226,6 +307,10 @@ impl Machine {
             }),
             ..ActonAIConfig::default()
         };
+        let agents = match self.slow.clone() {
+            Some(slow) => slowed(&mut runtime, agents, slow).await,
+            None => agents,
+        };
         let (tasks, worktrees) = (root.join("tasks"), root.join("worktrees"));
         let config = WorkConfig::new(&ai, config, &store, &agents, tasks, worktrees);
         let answers = Agreements::spawn(&mut runtime, root.join("agreed.jsonl")).await;
@@ -236,6 +321,7 @@ impl Machine {
             ai,
             store,
             projects,
+            agents,
             work,
             config,
         }

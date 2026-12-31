@@ -32,6 +32,8 @@ use crate::input::Waiting;
 use crate::memory::note::{self as said_note, Noted};
 use crate::memory::MemoryChanges;
 use crate::messages::{Content, Image, Message, MessageRole};
+use crate::projects::work::reports::GO_ON;
+use crate::projects::work::TasksReported;
 use crate::prompt::ImagesLeftOut;
 use crate::shell::{self, OutputLine, RanCommand};
 use crate::skills::SkillsTold;
@@ -132,8 +134,23 @@ pub enum What {
     /// Which skills changed while the chat was open, as the model was told
     /// it. The person did not say it. It stands where news of memory does.
     SkillsChanged(SkillsTold),
+    /// What became of a project's tasks, as its coordinator was told it. The
+    /// person did not say it. It stands where news of memory does.
+    Reported(TasksReported),
     /// Any other note the application added to the conversation, whole.
     Noted(Arc<str>),
+}
+
+/// Who had a turn begin.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum AskedBy {
+    /// The person, with a message of theirs.
+    #[default]
+    ThePerson,
+    /// News of the tasks that a project's coordinator handed out. The person
+    /// said nothing: the question has no text. The news is the row before it.
+    TheirTasks,
 }
 
 /// What the person asked.
@@ -147,6 +164,8 @@ pub struct Question {
     /// The skill their words started. The model is given its text behind
     /// them.
     pub skill: Option<Arc<StartedSkill>>,
+    /// Who asked. Show nothing for one that the person did not send.
+    pub by: AskedBy,
 }
 
 impl Question {
@@ -157,6 +176,16 @@ impl Question {
             text: text.into(),
             images: Arc::default(),
             skill: None,
+            by: AskedBy::ThePerson,
+        }
+    }
+
+    /// What a turn begins with when tasks have news and the person has not
+    /// written.
+    pub(crate) fn of_their_tasks() -> Self {
+        Self {
+            by: AskedBy::TheirTasks,
+            ..Self::default()
         }
     }
 
@@ -203,6 +232,9 @@ impl Question {
     /// text of the skill they started.
     #[must_use]
     pub fn sent(&self) -> Cow<'_, str> {
+        if self.by == AskedBy::TheirTasks {
+            return Cow::Borrowed(GO_ON);
+        }
         self.skill.as_ref().map_or_else(
             || Cow::Borrowed(&*self.text),
             |skill| Cow::Owned(skill.message(&self.text)),
@@ -211,6 +243,9 @@ impl Question {
 
     /// The question whose text was [`sent`](Self::sent) so.
     fn read(sent: &str, images: Arc<[Image]>) -> Self {
+        if sent == GO_ON {
+            return Self::of_their_tasks();
+        }
         let (text, skill) = match StartedSkill::read(sent) {
             Some((typed, skill)) => (typed, Some(Arc::new(skill))),
             None => (sent, None),
@@ -219,6 +254,7 @@ impl Question {
             text: Arc::from(text),
             images,
             skill,
+            by: AskedBy::ThePerson,
         }
     }
 
@@ -261,6 +297,7 @@ impl<I> From<Waiting<I>> for Question {
             text: waiting.text,
             images: waiting.images,
             skill: waiting.skill,
+            by: AskedBy::ThePerson,
         }
     }
 }
@@ -727,6 +764,7 @@ fn join(rows: &mut Vec<What>, message: &Message, question: Option<bool>) {
             Noted::Command(ran) => What::Command(Command::from(&ran)),
             Noted::MemoryChanged(changes) => What::MemoryChanged(changes),
             Noted::SkillsChanged(changes) => What::SkillsChanged(changes),
+            Noted::TasksReported(news) => What::Reported(news),
             Noted::Other(note) => What::Noted(Arc::from(note)),
             Noted::BrokeOff(_) => {
                 belongs_to_its_answer(rows);

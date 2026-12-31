@@ -6,6 +6,7 @@
 //! folder's lock just before it is written. A file that has something in it
 //! this version doesn't know, as a newer one writes it, is never written.
 
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -13,7 +14,7 @@ use std::sync::Arc;
 
 use acton_reactive::prelude::*;
 
-use super::task::{Task, TaskStage};
+use super::task::{Task, TaskStage, COORDINATOR};
 use super::TaskError;
 use crate::accounting::{Allowance, SpendCarried};
 use crate::owner_only;
@@ -41,6 +42,9 @@ pub struct UnreadableTask {
 pub(super) struct TaskList {
     pub(super) tasks: Vec<Task>,
     pub(super) unreadable: Vec<UnreadableTask>,
+    /// What is kept of the project's coordinator, when it has one that this
+    /// version can read.
+    pub(super) coordinator: Option<Task>,
 }
 
 /// The tasks of a project that something is still to become of: each is
@@ -93,9 +97,10 @@ pub(in crate::projects) fn unless_unfinished<T>(
     })
 }
 
-/// Whether tasks are kept in `folder`, finished ones too.
+/// Whether tasks are kept in `folder`, finished ones too, or the chat of a
+/// coordinator.
 pub(in crate::projects) fn has_tasks(folder: &Path) -> io::Result<bool> {
-    Ok(!numbered(folder)?.is_empty())
+    Ok(!numbered(folder)?.is_empty() || file_of(folder, COORDINATOR).try_exists()?)
 }
 
 /// To the [`TaskFiles`]: read them all.
@@ -114,6 +119,11 @@ impl Request for ReadTasks {
 /// To the [`TaskFiles`]: keep this one. It gets its number.
 #[acton_message]
 pub(super) struct AddTask(pub(super) Task);
+
+/// To the [`TaskFiles`]: this is the project's coordinator, unless there is
+/// one. The answer is the one there is.
+#[acton_message]
+pub(super) struct KeepCoordinator(pub(super) Task);
 
 /// To the [`TaskFiles`]: this is different about a task.
 #[acton_message]
@@ -141,6 +151,10 @@ pub(super) enum Changed {
     Budget(Option<Allowance>),
     /// It used this as well.
     Spent(SpendCarried),
+    /// This one answers from now on, on this provider.
+    AnsweredBy(Option<String>, String),
+    /// The coordinator was told this of the tasks.
+    Knows(BTreeMap<u32, String>),
 }
 
 /// The task as its file says from now on.
@@ -150,6 +164,10 @@ pub(super) struct TaskKept {
 }
 
 impl Request for AddTask {
+    type Response = TaskKept;
+}
+
+impl Request for KeepCoordinator {
     type Response = TaskKept;
 }
 
@@ -180,6 +198,17 @@ impl TaskFiles {
                 let asker = ctx.reply_envelope();
                 let task = ctx.message().0.clone();
                 let work = actor.model.beside(move |folder| add(folder, task));
+                Reply::pending(async move {
+                    let result = work.await;
+                    tell::the_asker(&asker, TaskKept { result }).await;
+                })
+            })
+            .mutate_on::<KeepCoordinator>(|actor, ctx| {
+                let asker = ctx.reply_envelope();
+                let task = ctx.message().0.clone();
+                let work = actor
+                    .model
+                    .beside(move |folder| keep_coordinator(folder, task));
                 Reply::pending(async move {
                     let result = work.await;
                     tell::the_asker(&asker, TaskKept { result }).await;
@@ -219,6 +248,9 @@ fn not_kept(error: &io::Error) -> TaskError {
 }
 
 fn file_of(folder: &Path, number: u32) -> PathBuf {
+    if number == COORDINATOR {
+        return folder.join(format!("coordinator.{ENDING}"));
+    }
     folder.join(format!("{number:04}.{ENDING}"))
 }
 
@@ -273,6 +305,14 @@ fn read_all(folder: &Path) -> Result<TaskList, TaskError> {
             }),
         }
     }
+    list.coordinator = match read(&file_of(folder, COORDINATOR)) {
+        Ok(task) => Some(task),
+        Err(TaskError::NoSuchTask) => None,
+        Err(why) => {
+            tracing::warn!(%why, "the project's coordinator can't be read");
+            None
+        }
+    };
     Ok(list)
 }
 
@@ -310,6 +350,17 @@ fn numbered_anew(folder: &Path, mut task: Task) -> io::Result<Task> {
     Ok(task)
 }
 
+fn keep_coordinator(folder: &Path, task: Task) -> Result<Task, TaskError> {
+    let _held = lock(folder).map_err(|error| not_kept(&error))?;
+    match read(&file_of(folder, COORDINATOR)) {
+        Err(TaskError::NoSuchTask) => {
+            save(folder, &task).map_err(|error| not_kept(&error))?;
+            Ok(task)
+        }
+        known => known,
+    }
+}
+
 fn save(folder: &Path, task: &Task) -> io::Result<()> {
     write_whole(
         &file_of(folder, task.number),
@@ -337,6 +388,11 @@ fn make_change(folder: &Path, number: u32, change: Changed) -> Result<Task, Task
             }
         }
         Changed::Budget(budget) => task.budget = budget,
+        Changed::AnsweredBy(agent, provider) => {
+            task.agent = agent;
+            task.provider = provider;
+        }
+        Changed::Knows(knows) => task.knows = knows,
         Changed::Worktree(worktree) => task.worktree = Some(worktree),
         Changed::Begins(conversation) => {
             task.conversation = Some(conversation);
@@ -364,6 +420,7 @@ pub(super) mod tests {
             words: words.to_string(),
             agent: None,
             by: HandedOutBy::default(),
+            knows: BTreeMap::new(),
             provider: "local".to_string(),
             writes: true,
             folder: PathBuf::from("/work/shop"),

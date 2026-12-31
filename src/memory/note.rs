@@ -45,6 +45,7 @@ pub use broke_off::BrokeOff;
 
 use super::project_memory::{changes_noted, MemoryChanges};
 use crate::messages::{Message, MessageRole};
+use crate::projects::work::TasksReported;
 use crate::shell::RanCommand;
 use crate::skills::{skills_noted, SkillsTold};
 
@@ -281,6 +282,9 @@ pub enum Noted {
     /// Which skills changed while the chat was open, as the model was told
     /// it. The person did not say it.
     SkillsChanged(SkillsTold),
+    /// What became of a project's tasks, as its coordinator was told it. The
+    /// person did not say it.
+    TasksReported(TasksReported),
     /// That the answer before it did not finish, and why. What was written
     /// of it by then is the assistant message ahead of the note. The person
     /// saw how the answer ended, so there is nothing more to show.
@@ -301,6 +305,9 @@ impl Noted {
         }
         if let Some(changes) = skills_noted(body) {
             return Self::SkillsChanged(SkillsTold::read(changes));
+        }
+        if let Some(news) = TasksReported::read(body) {
+            return Self::TasksReported(news);
         }
         match changes_noted(body) {
             Some(changes) => Self::MemoryChanged(MemoryChanges::read(changes)),

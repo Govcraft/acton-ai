@@ -2990,6 +2990,9 @@ fn history_lines(rows: &[Row], messages: &[Message]) -> Vec<Line> {
                 Some(Noted::SkillsChanged(changes)) => {
                     ("skills".to_string(), changes.text.to_string())
                 }
+                Some(Noted::TasksReported(news)) => {
+                    ("tasks".to_string(), super::task_news::told(&news))
+                }
                 Some(Noted::BrokeOff(cause)) => {
                     let why = match cause {
                         BrokeOff::Stopped => "you stopped the answer above",

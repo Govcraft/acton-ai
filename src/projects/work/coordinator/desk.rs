@@ -100,8 +100,11 @@ struct Way {
 }
 
 impl CoordinatorDesk {
-    pub(super) async fn start(how: &WorkConfig, work: &ActorHandle) -> ActorHandle {
-        let mut runtime = how.ai.runtime().clone();
+    pub(super) async fn start(
+        runtime: &mut ActorRuntime,
+        how: &WorkConfig,
+        work: &ActorHandle,
+    ) -> ActorHandle {
         let mut desk = runtime.new_actor_with_name::<Self>("coordinator_desk".to_string());
         desk.model.way = Some(Way {
             how: Arc::new(how.clone()),

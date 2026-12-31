@@ -26,6 +26,7 @@ use crate::config::tool::ProposeSetting;
 use crate::input::{Goes, MessageQueue, Waiting};
 use crate::memory::MemoryChanges;
 use crate::policy::Refused;
+use crate::projects::work::TasksReported;
 use crate::prompt::ImagesLeftOut;
 use crate::shell::command_in;
 use crate::skills::SkillsTold;
@@ -39,6 +40,15 @@ use std::time::Duration;
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub enum Event {
+    /// Tasks of the project have news for its coordinator, and it is to go
+    /// on by itself. Nothing comes of it unless the chat is at rest: with
+    /// the next question the news comes anyway.
+    TasksHaveNews {
+        /// The row it will be.
+        row: RowId,
+        /// When.
+        at: EventTime,
+    },
     /// The person sent a question, or a command of their own: words that
     /// begin with [`MARK`](crate::shell::MARK).
     Submitted {
@@ -192,6 +202,9 @@ pub enum Event {
         /// Which skills changed, as the model is told it. It is a row of its
         /// own behind that one.
         skills: Option<SkillsTold>,
+        /// What became of the project's tasks, in the chat of its
+        /// coordinator. It is the last row before the question.
+        reports: Option<TasksReported>,
         /// What it goes without.
         without: Vec<Without>,
     },
@@ -541,6 +554,9 @@ pub struct Rules {
     /// the store is at work: the row it would be if it is asked as a new
     /// one.
     tries_again: Option<RowId>,
+    /// Tasks have news, which came while the store was at work: the row of
+    /// the question that this will be.
+    has_news: Option<RowId>,
     /// Whether nothing the person sends is a command.
     questions_only: bool,
     asked: Vec<AskedCall>,
@@ -997,6 +1013,16 @@ impl Rules {
                 goes,
                 at,
             } => return self.submitted(row, said, goes, at),
+            Event::TasksHaveNews { row, at } => {
+                let may_ask = !self.queue.is_paused() && !self.has_nobody_to_ask();
+                if self.is_at_rest() && may_ask {
+                    if self.is_only_saving() {
+                        self.has_news = Some(row);
+                    } else {
+                        return self.ask(row, Question::of_their_tasks(), at);
+                    }
+                }
+            }
             Event::WentIn { turn, rows } => {
                 if self.live(&turn).is_some() {
                     let gone = self.queue.went_in(&rows);
@@ -1111,6 +1137,7 @@ impl Rules {
                 turn,
                 memory,
                 skills,
+                reports,
                 without,
             } => {
                 if self.live(&turn).is_some() {
@@ -1121,6 +1148,9 @@ impl Rules {
                     }
                     if let Some(changes) = skills {
                         self.told(What::SkillsChanged(changes));
+                    }
+                    if let Some(news) = reports {
+                        self.told(What::Reported(news));
                     }
                 }
             }
@@ -1629,6 +1659,11 @@ impl Rules {
             return Vec::new();
         }
         let next = self.queue.pop();
+        // With a message of the person's the news comes anyway.
+        let has_news = self.has_news.take();
+        if let Some(row) = has_news.filter(|_| next.is_none() && !self.queue.is_paused()) {
+            return self.ask(row, Question::of_their_tasks(), at);
+        }
         self.send_waiting(next, at)
     }
 
@@ -1650,6 +1685,7 @@ impl Rules {
         // before.
         self.rows = Arc::default();
         self.tries_again = None;
+        self.has_news = None;
         vec![Effect::Clear]
     }
 

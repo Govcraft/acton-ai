@@ -1,0 +1,432 @@
+//! The chat in which a person talks with their project's coordinator: what it
+//! hears of the tasks, when it goes on by itself, and when it doesn't.
+
+#[path = "project_tasks/shop.rs"]
+mod shop;
+
+use acton_ai::agents::{AgentFile, AgentSource, SaveAgent, SaveAgentTo};
+use acton_ai::prelude::*;
+use acton_ai::projects::work::coordinator::{OpenCoordinator, StopAll};
+use acton_ai::projects::work::{ProjectView, ReportedState, Settle, TaskError, TaskNow, TaskRuns};
+use acton_ai::session::chat::{Stop, Submit};
+use acton_ai::session::row::{AskedBy, Question, What};
+use acton_ai::session::view::View;
+use serde_json::json;
+use shop::*;
+use std::time::Duration;
+use tokio::time::{sleep, timeout};
+
+/// Longer than the coordinator waits before it goes on by itself.
+const QUIET: Duration = Duration::from_millis(1_600);
+
+/// The person's side of the chat.
+struct Talk(TaskRuns);
+
+impl App {
+    async fn opens(&self, agreed: bool) -> Result<Talk, TaskError> {
+        let opened = self.work.ask(OpenCoordinator { agreed }).await;
+        opened.expect("it answers").result.map(Talk)
+    }
+
+    async fn talks(&self) -> Talk {
+        let opened = timeout(PATIENCE, self.opens(false)).await;
+        opened.expect("in time").expect("it opens")
+    }
+}
+
+impl Talk {
+    /// The view, once it is as `wanted`.
+    async fn once(&self, wanted: impl Fn(&View) -> bool + Sync) -> View {
+        let mut view = self.0.session.watch();
+        let seen = timeout(PATIENCE, view.wait_for(|view| wanted(view))).await;
+        let seen = seen.map(|seen| seen.expect("the chat is open").clone());
+        seen.unwrap_or_else(|_| {
+            let view = view.borrow();
+            let (rows, turn) = (told(&view), &view.turn);
+            panic!(
+                "it did not come to that: {rows:#?} {turn:#?} {:#?}",
+                view.asked_calls
+            )
+        })
+    }
+
+    async fn sends(&self, words: &str) {
+        let chat = self.0.session.running().await.expect("it runs");
+        let sent = chat.ask(Submit::new(Question::new(words))).await;
+        assert!(sent.expect("it answers").refused.is_none());
+    }
+
+    /// What it answered.
+    async fn says(&self, words: &str) -> String {
+        let before = answers(&self.0.session.view());
+        self.sends(words).await;
+        let view = self.once(|view| answers(view) > before && view.turn.is_none());
+        told(&view.await).last().expect("an answer").clone()
+    }
+
+    async fn starts(&self, words: &str) -> String {
+        let task = json!({ "agent": "builder", "words": words, "changes_files": true });
+        self.says(&format!("call start_task {task}")).await
+    }
+}
+
+fn answers(view: &View) -> usize {
+    let rows = view.rows.iter();
+    rows.filter(|row| matches!(row.what, What::Answer(_)))
+        .count()
+}
+
+/// The chat, one line for each row.
+fn told(view: &View) -> Vec<String> {
+    let line = |row: &acton_ai::session::row::Row| match &row.what {
+        What::Question(asked) if asked.by == AskedBy::TheirTasks => "by itself".to_string(),
+        What::Question(asked) => format!("person: {}", asked.text),
+        What::Answer(answer) => format!("{:?}: {}", answer.ending, answer.text),
+        What::Reported(news) => {
+            let tasks = news.reports.iter();
+            let tasks = tasks.map(|one| match &one.state {
+                ReportedState::Answered { said } => format!("{} {said}", one.task),
+                state => format!("{} {state:?}", one.task),
+            });
+            format!("news: {}", tasks.collect::<Vec<_>>().join(", "))
+        }
+        other => format!("{other:?}"),
+    };
+    view.rows.iter().map(line).collect()
+}
+
+fn is_at(view: &ProjectView, number: u32, now: &TaskNow) -> bool {
+    view.task(number).is_some_and(|one| one.now == *now)
+}
+
+#[tokio::test]
+async fn it_goes_on_once_when_its_agents_have_answered() {
+    let machine = Machine::new();
+    let app = machine
+        .app(|project| project.budget = tokens(1_000_000))
+        .await;
+    assert!(app.look().await.coordinator.is_none());
+    let talk = app.talks().await;
+    for words in ["held one", "held two"] {
+        let said = talk.starts(words).await;
+        assert!(said.contains(r#""task":"#), "{said}");
+    }
+    // Two answers that come together are one turn.
+    machine.model.gate.add_permits(2);
+    let view = talk.once(|view| answers(view) == 3 && view.turn.is_none());
+    let rows = told(&view.await);
+    assert_eq!(
+        rows[4..7],
+        [
+            "news: 1 Done: held one, 2 Done: held two".to_string(),
+            "by itself".to_string(),
+            rows[6].clone(),
+        ],
+        "{rows:#?}"
+    );
+    assert!(rows[6].starts_with("Complete: "), "{rows:#?}");
+    let heard = machine.model.heard_last("News of the project's tasks.");
+    let heard = heard.expect("the model hears it");
+    assert!(heard.contains(r#""task":1,"title":"held one""#), "{heard}");
+
+    // That was all, and a task of the person's is only told.
+    let own = app.hands_out("three").await;
+    app.answered(own).await;
+    sleep(QUIET).await;
+    assert_eq!(told(&talk.0.session.view()), rows);
+    talk.says("hello").await;
+    let rows = told(&talk.0.session.view());
+    assert_eq!(rows[7..9], ["news: 3 Done: three", "person: hello"]);
+    // Nothing is told twice.
+    talk.says("again").await;
+    let rows = told(&talk.0.session.view());
+    assert_eq!(rows[10], "person: again", "{rows:#?}");
+
+    // It is run like a task, and is none.
+    let view = app.look().await;
+    let own = view.coordinator.as_ref().expect("there is one");
+    assert_eq!((&own.now, own.provider.as_str()), (&TaskNow::Open, "mine"));
+    assert_eq!(view.tasks.len(), 3);
+    let closed = app.settle(0, Settle::Close).await;
+    assert_eq!(closed, Err(TaskError::NoSuchTask));
+    let stopped = app.stop(0).await;
+    assert_eq!(stopped, Err(TaskError::NoSuchTask));
+    app.ends().await;
+
+    // Another program shows the same, and nothing begins because it does.
+    let app = machine.app(|_| {}).await;
+    let talk = app.talks().await;
+    assert_eq!(told(&talk.0.session.view()), rows);
+    sleep(QUIET).await;
+    assert_eq!(told(&talk.0.session.view()), rows);
+    app.ends().await;
+}
+
+#[tokio::test]
+async fn it_has_these_tools_and_no_other() {
+    let machine = Machine::new();
+    let app = machine.app(|_| {}).await;
+    let talk = app.talks().await;
+    let team = talk.says("call list_team {}").await;
+    assert!(team.contains(r#""agent":"builder""#), "{team}");
+    let read = talk.says(r#"call read_file {"path":"shop.txt"}"#).await;
+    assert!(read.contains("tea"), "{read}");
+    let said = talk
+        .says(r#"call write_file {"path":"shop.txt","content":"gone"}"#)
+        .await;
+    assert!(said.contains("not on this agent's allowlist"), "{said}");
+    let text = std::fs::read_to_string(machine.shop().join("shop.txt"));
+    assert_eq!(text.expect("it is there"), "tea\n");
+
+    let (system, mut tools) = {
+        let asked = machine.model.asked.lock().expect("a lock");
+        asked.last().expect("it was asked").clone()
+    };
+    tools.sort();
+    assert_eq!(
+        tools,
+        [
+            "calculate",
+            "get_context_remaining",
+            "glob",
+            "grep",
+            "list_directory",
+            "list_tasks",
+            "list_team",
+            "read_file",
+            "read_task",
+            "start_task",
+            "tell_task",
+            "update_plan",
+        ]
+    );
+    for part in ["Sell tea.", "Be kind to customers.", "Only the user merges"] {
+        assert!(system.contains(part), "{part}: {system}");
+    }
+    app.ends().await;
+}
+
+#[tokio::test]
+async fn it_stays_quiet_when_the_person_wants_that() {
+    let machine = Machine::new();
+    let app = machine
+        .app(|project| project.budget = tokens(1_000_000))
+        .await;
+    let talk = app.talks().await;
+    talk.starts("held one").await;
+
+    // They stop its answer: what its agents say waits for them.
+    talk.sends("wait").await;
+    let turn = talk.once(|view| view.turn.is_some()).await.turn;
+    let row = turn.expect("it runs").row;
+    let chat = talk.0.session.running().await.expect("it runs");
+    chat.send(Stop { row }).await;
+    talk.once(|view| view.turn.is_none()).await;
+    machine.model.gate.add_permits(1);
+    app.answered(1).await;
+    sleep(QUIET).await;
+    let before = answers(&talk.0.session.view());
+    talk.says("go on").await;
+    let view = talk.0.session.view();
+    assert_eq!(answers(&view), before + 1);
+    assert!(told(&view).contains(&"news: 1 Done: held one".to_string()));
+
+    // The same when they stop everything, its answer too.
+    talk.starts("held two").await;
+    talk.sends("wait").await;
+    talk.once(|view| view.turn.is_some()).await;
+    app.work.ask(StopAll).await.expect("it answers");
+    let view = talk.0.session.view();
+    assert!(view.turn.is_none(), "it stopped with the others");
+    app.follow_up(1, "more").await.expect("it is told");
+    app.answered(1).await;
+    sleep(QUIET).await;
+    assert_eq!(answers(&talk.0.session.view()), answers(&view));
+    // Once they write, it may start tasks again.
+    let said = talk.starts("four").await;
+    assert!(said.contains(r#""task":3"#), "{said}");
+    talk.once(|view| told(view).contains(&"by itself".to_string()))
+        .await;
+
+    // It can't be asked any more when nothing is left to use.
+    let view = talk.once(|view| view.turn.is_none()).await;
+    app.changes(|project| project.budget = tokens(1)).await;
+    app.once(|view| view.spending.is_used_up()).await;
+    app.follow_up(3, "more").await.expect("it is told");
+    app.failed(3).await;
+    sleep(QUIET).await;
+    assert_eq!(answers(&talk.0.session.view()), answers(&view));
+    app.ends().await;
+}
+
+#[tokio::test]
+async fn its_agent_is_the_one_that_the_project_names_now() {
+    let machine = Machine::new();
+    let app = machine
+        .app(|project| {
+            project.budget = tokens(1_000_000);
+            project.coordinator = Some("builder".to_string());
+            // It needn't be on the team.
+            project.team = Some(Vec::new());
+        })
+        .await;
+    let talk = app.talks().await;
+    talk.says("hello").await;
+    let is_builder = || {
+        let asked = machine.model.asked.lock().expect("a lock");
+        let system = &asked.last().expect("it was asked").0;
+        system.contains("You are the builder.")
+    };
+    assert!(is_builder());
+    let view = app.look().await;
+    let own = view.coordinator.as_ref().expect("there is one");
+    assert_eq!(
+        (own.agent.as_deref(), own.provider.as_str()),
+        (Some("builder"), "near")
+    );
+    let own = own.spending.tokens;
+    assert!(own > 0 && view.spending.tokens == own, "it is on the books");
+    app.ends().await;
+
+    // The chat stays, and goes to another place only with their yes.
+    let app = machine.app(|_| {}).await;
+    app.changes(|project| project.coordinator = None).await;
+    let is_none = |view: &ProjectView| {
+        let project = view.project.as_ref();
+        project.is_some_and(|found| found.project.coordinator.is_none())
+    };
+    app.once(is_none).await;
+    for _ in 0..2 {
+        let opened = app.opens(false).await;
+        assert!(
+            matches!(opened.err(), Some(TaskError::NewPlace(_))),
+            "it asks"
+        );
+    }
+    let talk = app.opens(true).await.expect("they agreed");
+    assert!(told(&talk.0.session.view())[0].contains("hello"));
+    talk.says("hello again").await;
+    assert!(!is_builder());
+    let view = app.look().await;
+    let own = view.coordinator.as_ref().expect("there is one");
+    assert_eq!(
+        (own.agent.as_deref(), own.provider.as_str()),
+        (None, "mine")
+    );
+    app.ends().await;
+}
+
+#[tokio::test]
+async fn one_program_at_a_time_has_it() {
+    let machine = Machine::new();
+    let app = machine.app(|_| {}).await;
+    let talk = app.talks().await;
+    talk.says("hello").await;
+    let other = machine.app(|_| {}).await;
+    let opened = other.opens(false).await;
+    assert_eq!(opened.err(), Some(TaskError::OpenElsewhere));
+    let view = other.look().await;
+    let own = view.coordinator.as_ref().expect("there is one");
+    assert_eq!(own.now, TaskNow::Elsewhere);
+    app.ends().await;
+    let talk = other.talks().await;
+    assert_eq!(told(&talk.0.session.view())[0], "person: hello");
+    other.ends().await;
+}
+
+#[tokio::test]
+async fn reports_that_a_small_window_has_no_room_for_come_next() {
+    let machine = Machine::new();
+    let app = machine
+        .app(|project| {
+            project.budget = tokens(1_000_000);
+            project.tasks_at_once = Some(10);
+        })
+        .await;
+    let talk = app.talks().await;
+    let long = format!("held {}", "many words ".repeat(400));
+    for number in 0..10 {
+        if number == 5 {
+            // Eight for each message of theirs, and this counts anew.
+            talk.says("go on").await;
+        }
+        talk.starts(&long).await;
+    }
+    let at_work = |view: &ProjectView| (1..=10).all(|one| is_at(view, one, &TaskNow::Working));
+    app.once(at_work).await;
+    machine.model.gate.add_permits(10);
+    // The model's window is small, so a note has no room for all of them. What
+    // waits is told in the next one, by itself too.
+    let of_ten = |view: &View| {
+        let rows = view.rows.iter();
+        let news = rows.filter_map(|row| match &row.what {
+            What::Reported(news) => Some(news.reports.len()),
+            _ => None,
+        });
+        let news: Vec<_> = news.collect();
+        view.turn.is_none() && news.iter().sum::<usize>() == 10 && news.len() <= 3
+    };
+    talk.once(of_ten).await;
+    for task in 1..=10 {
+        let its = format!(r#""task":{task},"title":"#);
+        assert!(machine.model.heard_last(&its).is_some(), "{task}");
+    }
+    app.ends().await;
+}
+
+#[tokio::test]
+async fn a_task_that_is_told_and_waits_shows_as_that() {
+    let machine = Machine::new();
+    let app = machine
+        .app(|project| project.budget = tokens(1_000_000))
+        .await;
+    let talk = app.talks().await;
+    talk.starts("run touch made.txt").await;
+    let asks = |view: &ProjectView| {
+        let now = view.task(1).map(|one| &one.now);
+        matches!(now, Some(TaskNow::Asks(_)))
+    };
+    app.once(asks).await;
+    // The person sees it on the project's page. The coordinator is told, and
+    // does not go on for it.
+    sleep(QUIET).await;
+    assert_eq!(answers(&talk.0.session.view()), 1);
+    talk.says("how is it").await;
+    let rows = told(&talk.0.session.view());
+    assert_eq!(rows[2], "news: 1 WaitsForTheUser", "{rows:#?}");
+    app.stop(1).await.expect("it stops");
+    app.once(|view| is_at(view, 1, &TaskNow::AtRest)).await;
+    app.ends().await;
+}
+
+#[tokio::test]
+async fn an_agent_with_few_tools_can_coordinate() {
+    let machine = Machine::new();
+    let app = machine
+        .app(|project| project.coordinator = Some("planner".to_string()))
+        .await;
+    let opened = app.opens(false).await;
+    let nobody = TaskError::NoAgent {
+        name: "planner".to_string(),
+    };
+    assert_eq!(opened.err(), Some(nobody));
+
+    let mut planner = AgentFile::new("planner", "Plans");
+    planner.tools = Some(vec!["glob".to_string(), "bash".to_string()]);
+    let text = planner.to_text().expect("it can be written");
+    let to = SaveAgentTo::New(AgentSource::Own);
+    let saved = app.agents.ask(SaveAgent { to, text }).await;
+    saved.expect("it answers").result.expect("it is saved");
+    let talk = app.talks().await;
+    let said = talk.starts("one").await;
+    assert!(said.contains(r#""task":1"#), "{said}");
+    let tools = {
+        let asked = machine.model.asked.lock().expect("a lock");
+        let mut each = asked.iter().map(|(_, tools)| tools);
+        let its = each.find(|tools| tools.iter().any(|tool| tool == "start_task"));
+        its.expect("it was asked").clone()
+    };
+    assert_eq!(tools.len(), 6, "{tools:?}");
+    assert!(tools.contains(&"glob".to_string()), "{tools:?}");
+    app.ends().await;
+}

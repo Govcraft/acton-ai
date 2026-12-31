@@ -38,7 +38,9 @@ struct OpenAsk {
     asked: AskedStart,
     ready: Ready,
     asker: OutboundEnvelope,
-    /// Waits until nobody waits for the answer any more.
+    /// Closes when nobody waits for the answer any more.
+    leash: watch::Receiver<()>,
+    /// Waits until then.
     _watching: BackgroundTurn,
 }
 
@@ -62,6 +64,10 @@ pub(super) struct ToTell {
 struct DoerKnown {
     asked: HandOut,
     doer: Result<Doer, TaskError>,
+    /// The provider that the person said yes to.
+    agreed_on: Option<String>,
+    /// How often everything had been stopped when it was looked for.
+    stops: usize,
     asker: OutboundEnvelope,
     leash: watch::Receiver<()>,
 }
@@ -110,6 +116,11 @@ impl ProjectWork {
         project.map_or_else(Allowance::default, |project| project.project.budget)
     }
 
+    /// Whether what the project may use is used up.
+    pub(super) fn is_used_up(&self) -> bool {
+        Spending::new(&self.all_used(), self.budget()).is_used_up()
+    }
+
     /// What nobody can say yes to.
     fn refuses(&self, ready: Option<&Ready>) -> Option<TaskError> {
         if !self.leaving.is_empty() {
@@ -118,7 +129,7 @@ impl ProjectWork {
         if self.lead.is_stopped {
             return Some(TaskError::AllStopped);
         }
-        if Spending::new(&self.all_used(), self.budget()).is_used_up() {
+        if self.is_used_up() {
             return Some(TaskError::UsedUp);
         }
         let Some(Ready::Tell { number, .. }) = ready else {
@@ -246,38 +257,44 @@ pub(super) fn handlers(work: &mut ManagedActor<Idle, ProjectWork, Supervising>) 
                 return looks_at(actor, Ready::Tell { number, words }, asker, leash);
             }
         };
-        let (Some(how), Some(project)) = (actor.model.how.clone(), actor.model.project.clone())
-        else {
-            return;
-        };
         let asked = HandOut {
             agent,
             words,
             writes,
             budget: None,
         };
-        let me = actor.handle().clone();
-        actor.handle().tracker().spawn(async move {
-            let doer = who_does(&how, &project.project, &asked).await;
-            let known = DoerKnown {
-                asked,
-                doer,
-                asker,
-                leash,
-            };
-            tell::while_running(&me, known).await;
-        });
+        finds_who(actor, asked, None, asker, leash);
     });
     work.mutate_on_sync::<DoerKnown>(|actor, ctx| {
         let DoerKnown {
             asked,
             doer,
+            agreed_on,
+            stops,
             asker,
             leash,
         } = ctx.message().clone();
-        match doer {
-            Ok(doer) => looks_at(actor, Ready::Start(Box::new((asked, doer))), asker, leash),
-            Err(why) => handed(actor, asker, Err(why)),
+        // The turn that wanted it was cancelled.
+        if leash.has_changed().is_err() {
+            return;
+        }
+        // The person may have written since, which opens the gate again, but
+        // not for what was on its way when they stopped everything.
+        if stops != actor.model.stops {
+            return handed(actor, asker, Err(TaskError::AllStopped));
+        }
+        let doer = match doer {
+            Ok(doer) => doer,
+            Err(why) => return handed(actor, asker, Err(why)),
+        };
+        let is_agreed = agreed_on.as_ref() == Some(&doer.provider);
+        let ready = Ready::Start(Box::new((asked, doer)));
+        if !is_agreed {
+            return looks_at(actor, ready, asker, leash);
+        }
+        match actor.model.refuses(Some(&ready)) {
+            Some(why) => handed(actor, asker, Err(why)),
+            None => starts(actor, ready, asker),
         }
     });
     work.mutate_on_sync::<AskLetGo>(|actor, ctx| {
@@ -302,12 +319,14 @@ pub(super) fn handlers(work: &mut ManagedActor<Idle, ProjectWork, Supervising>) 
         let open = open.map(|at| asks.remove(at));
         let taken = open.is_some();
         answer(actor, ctx.reply_envelope(), StartAnswered { taken });
-        if let Some(OpenAsk { ready, asker, .. }) = open {
+        if let Some(open) = open {
+            let OpenAsk { ready, asker, .. } = &open;
+            let asker = asker.clone();
             match said {
                 // Something else may have changed while they thought.
-                StartAnswer::Yes => match actor.model.refuses(Some(&ready)) {
+                StartAnswer::Yes => match actor.model.refuses(Some(ready)) {
                     Some(why) => handed(actor, asker, Err(why)),
-                    None => starts(actor, ready, asker),
+                    None => is_let(actor, open, true),
                 },
                 StartAnswer::No(words) => {
                     actor.model.lead.noes.push(ready.named());
@@ -344,6 +363,7 @@ pub(super) fn handlers(work: &mut ManagedActor<Idle, ProjectWork, Supervising>) 
         for number in at_work {
             stop(actor, number, TaskStage::Stopped);
         }
+        super::lead::stops_answering(actor);
         go_on(actor);
         have_stopped(actor);
     });
@@ -365,7 +385,7 @@ pub(super) fn nobody_answers(actor: &mut Work, why: &TaskError) {
 /// Answers who stopped everything, once nothing is at work.
 pub(super) fn have_stopped(actor: &mut Work) {
     let is_busy = |entry: &Entry| entry.now.is_at_work() || entry.now == TaskNow::Stopping;
-    if actor.model.adding > 0 || actor.model.tasks.values().any(is_busy) {
+    if actor.model.adding > 0 || actor.model.tasks.all().any(is_busy) {
         return;
     }
     for asker in std::mem::take(&mut actor.model.lead.stopping) {
@@ -382,7 +402,7 @@ pub(super) fn has_a_budget(actor: &mut Work) {
             && actor.model.asks_because(&open.ready).is_none()
             && actor.model.refuses(Some(&open.ready)).is_none();
         match is_free {
-            true => starts(actor, open.ready, open.asker),
+            true => is_let(actor, open, false),
             false => actor.model.lead.asks.push(open),
         }
     }
@@ -390,6 +410,54 @@ pub(super) fn has_a_budget(actor: &mut Work) {
 
 fn handed(actor: &Work, asker: OutboundEnvelope, result: Result<Task, TaskError>) {
     answer(actor, asker, HandedOut { result });
+}
+
+/// Finds who would do a task, beside the mailbox.
+fn finds_who(
+    actor: &Work,
+    asked: HandOut,
+    agreed_on: Option<String>,
+    asker: OutboundEnvelope,
+    leash: watch::Receiver<()>,
+) {
+    let (Some(how), Some(project)) = (actor.model.how.clone(), actor.model.project.clone()) else {
+        return;
+    };
+    let stops = actor.model.stops;
+    let me = actor.handle().clone();
+    actor.handle().tracker().spawn(async move {
+        let doer = who_does(&how, &project.project, &asked).await;
+        let known = DoerKnown {
+            asked,
+            doer,
+            agreed_on,
+            stops,
+            asker,
+            leash,
+        };
+        tell::while_running(&me, known).await;
+    });
+}
+
+/// Goes on with what waited for the person. While it did, they can have
+/// changed the team, the providers or the budget, so who does a new task is
+/// looked up again. With their yes it starts, unless it would go to another
+/// provider than they were told.
+fn is_let(actor: &mut Work, open: OpenAsk, said_yes: bool) {
+    let OpenAsk {
+        ready,
+        asker,
+        leash,
+        ..
+    } = open;
+    match ready {
+        Ready::Start(start) => {
+            let (asked, doer) = *start;
+            let agreed_on = said_yes.then_some(doer.provider);
+            finds_who(actor, asked, agreed_on, asker, leash);
+        }
+        Ready::Tell { .. } => starts(actor, ready, asker),
+    }
 }
 
 /// Starts it, asks the person, or refuses it.
@@ -417,6 +485,7 @@ fn looks_at(
         return handed(actor, asker, Err(TaskError::NobodyToAsk { why }));
     };
     let id = asked.id.clone();
+    let held = leash.clone();
     let gone = async move {
         // It says nothing by its value, only by closing.
         while leash.changed().await.is_ok() {}
@@ -426,6 +495,7 @@ fn looks_at(
         asked,
         ready,
         asker,
+        leash: held,
         _watching: BackgroundTurn::start(actor.handle(), gone),
     };
     actor.model.lead.asks.push(open);

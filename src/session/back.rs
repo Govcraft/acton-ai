@@ -20,7 +20,7 @@ pub use going::{
 };
 pub use told::{Did, Done, PutFile};
 
-use super::row::{Answer, Question, Row, RowId, What};
+use super::row::{Answer, AskedBy, Question, Row, RowId, What};
 use crate::kept_files::{FileChange, FileNow, TurnChanges};
 use crate::memory::{MEMORY_FORGET_TOOL, MEMORY_SAVE_TOOL, MEMORY_UPDATE_TOOL};
 use crate::types::TurnId;
@@ -127,6 +127,10 @@ pub fn points(rows: &[Row], changes: &[TurnChanges]) -> Vec<Point> {
             };
             let next = asked.get(nth + 1).copied().unwrap_or(rows.len());
             let its_own = &rows[place..next];
+            // Nobody wrote it, so nobody can change it.
+            if message.by != AskedBy::ThePerson {
+                return None;
+            }
             Some(Point {
                 at: rows[place].id.clone(),
                 message: message.clone(),

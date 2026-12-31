@@ -38,6 +38,7 @@ pub mod slash;
 mod sources;
 pub mod spinner;
 pub mod style;
+pub(crate) mod task_news;
 #[cfg(all(unix, feature = "pictures"))]
 mod terminal_clipboard;
 pub(crate) mod text;

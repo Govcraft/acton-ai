@@ -48,6 +48,8 @@ use crate::kept_files::LetGoOfFiles;
 use crate::llm::StoodIn;
 use crate::memory::{ConversationCleared, MemoryNews, NewsTold, ReleaseSession};
 use crate::messages::{Content, Message, TurnLifecycle};
+use crate::projects::work::coordinator::PersonWrote;
+use crate::projects::work::reports::ReportsTold;
 use crate::prompt::BackgroundTurn;
 use crate::providers::ProviderInfo;
 use crate::record::{HistoryRoom, LetGo, Recorded, TurnEnding, TurnOver};
@@ -165,6 +167,11 @@ pub struct Submitted {
 impl Request for Submit {
     type Response = Submitted;
 }
+
+/// To the session of a project's coordinator, from the project: tasks have
+/// news. It goes on by itself when nothing runs or waits.
+#[acton_message]
+pub(crate) struct TasksHaveNews;
 
 /// To the session: stop the turn or the command that will be this row.
 ///
@@ -950,7 +957,10 @@ fn from_a_front_end(chat: &mut ManagedActor<Idle, ChatSession>) {
             goes,
             at,
         };
-        let (mut doing, heard) = apply(actor, submitted);
+        // Before the message, so that the coordinator may start tasks for it.
+        let mut doing = the_person_wrote(actor);
+        let (more, heard) = apply(actor, submitted);
+        doing.extend(more);
         if heard.refused.is_some() {
             actor.model.printers.remove(&row);
         } else if let Some(proposals) = actor.model.setup().proposals.clone() {
@@ -960,6 +970,10 @@ fn from_a_front_end(chat: &mut ManagedActor<Idle, ChatSession>) {
         let (asker, refused) = (ctx.reply_envelope(), heard.refused);
         doing.then(async move { asker.send(Submitted { row, refused }).await });
         doing.all()
+    });
+    chat.mutate_on::<TasksHaveNews>(|actor, _| {
+        let row = RowId::new();
+        apply(actor, |at| Event::TasksHaveNews { row, at }).0.all()
     });
     chat.mutate_on::<Errand>(|actor, ctx| {
         let errand = ctx.message().clone();
@@ -996,7 +1010,9 @@ fn from_a_front_end(chat: &mut ManagedActor<Idle, ChatSession>) {
     chat.mutate_on::<SendNext>(|actor, _| apply(actor, |at| Event::NextSent { at }).0.all());
     chat.mutate_on::<TryAgain>(|actor, _| {
         let row = RowId::new();
-        apply(actor, |at| Event::Retried { row, at }).0.all()
+        let mut doing = the_person_wrote(actor);
+        doing.extend(apply(actor, |at| Event::Retried { row, at }).0);
+        doing.all()
     });
     chat.mutate_on::<Pause>(|actor, _| apply(actor, |_| Event::Paused).0.all());
     chat.mutate_on::<Hold>(|actor, _| apply(actor, |_| Event::Held).0.all());
@@ -1340,6 +1356,7 @@ fn from_the_rest(chat: &mut ManagedActor<Idle, ChatSession>) {
                     Some(now) => told.compared_with(now),
                     None => told,
                 }),
+            reports: prepared.reports.clone(),
             without: prepared.without,
         };
         let mut doing = apply(actor, |_| heard).0;
@@ -1360,6 +1377,13 @@ fn from_the_rest(chat: &mut ManagedActor<Idle, ChatSession>) {
         if let Some(news) = skills_news {
             let conversation = setup.conversation.clone();
             doing.then(async move { conversation.note(news).await });
+        }
+        if let (Some(news), Some(work)) = (prepared.reports, setup.companions.reports.clone()) {
+            let conversation = setup.conversation.clone();
+            doing.then(async move {
+                conversation.note(news.note()).await;
+                work.send(ReportsTold { news }).await;
+            });
         }
         // The person may have moved the chat while it was prepared.
         actor.model.carried.asked_of = actor.model.choices.answers(&setup);
@@ -1653,6 +1677,20 @@ fn went_in(actor: &mut Chat, turn: &TurnId, ids: &[MessageId]) {
     actor.model.rules.apply(Event::WentIn { turn, rows });
 }
 
+/// Tells the project whose coordinator this chat is with, if it is one, that
+/// the person did something.
+fn the_person_wrote(actor: &Chat) -> Doing {
+    let mut doing = Doing::default();
+    if let Some(work) = actor.model.setup().companions.reports.clone() {
+        doing.then(async move {
+            if let Err(error) = work.ask(PersonWrote).await {
+                tracing::warn!(%error, "the project did not hear that the person wrote");
+            }
+        });
+    }
+    doing
+}
+
 /// Puts a question to the model.
 fn ask(actor: &mut Chat, turn: TurnId, said: &Question, again: bool, doing: &mut Doing) {
     let setup = actor.model.setup();
@@ -1719,7 +1757,15 @@ fn ask(actor: &mut Chat, turn: TurnId, said: &Question, again: bool, doing: &mut
     }
     actor.model.asking = Some(asking);
     let asked_of = actor.model.carried.asked_of.as_ref();
+    let window = match asked_of {
+        Some(by) => setup.ai.context_window_for(&by.provider),
+        None => setup.ai.context_window(),
+    };
+    let window = window
+        .as_ref()
+        .map(crate::memory::ContextWindow::available_tokens);
     let about = About {
+        note_holds: crate::memory::note::cap_for(window),
         conversation: setup.conversation.id().clone(),
         turn,
         message: Arc::clone(&said.text),

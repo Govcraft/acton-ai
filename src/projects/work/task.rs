@@ -1,5 +1,6 @@
 //! What is known of a task: the part that is kept in its file.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
@@ -10,6 +11,10 @@ use crate::types::{ConversationId, ProjectTaskId, WorktreeId};
 
 /// The most characters of a title that is made of what was asked.
 const MOST_IN_A_TITLE: usize = 80;
+
+/// What the project's coordinator has for a number. It is kept like a task,
+/// and is none: tasks are counted from 1.
+pub(super) const COORDINATOR: u32 = 0;
 
 /// Work in a project that was handed to an agent.
 ///
@@ -60,6 +65,10 @@ pub struct Task {
     /// between that and the note that it was.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) ends_as: Option<TaskStage>,
+    /// What the project's coordinator was told last of each task, by number.
+    /// Only the coordinator's own file has this.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) knows: BTreeMap<u32, String>,
     /// How often its file was changed.
     pub(super) revision: u32,
 }
