@@ -141,6 +141,21 @@ pub(crate) fn view(args: &Value, success: bool, summary: &str, output: Option<&V
             None => status.to_string(),
         }),
         Outcome::Calculated { answer, .. } => View::of_note(format!("= {answer}")),
+        // Their words, if any, are under the question.
+        Outcome::Declined => View::of_note("you said no"),
+        Outcome::Tasks { tasks: 0, .. } => View::of_note("no task yet"),
+        Outcome::Tasks { tasks, .. } => View::of_note(plural(tasks, "task")),
+        Outcome::Team { agents, .. } => View::of_note(plural(agents, "agent")),
+        Outcome::Task {
+            number,
+            agent,
+            state,
+            ..
+        } => {
+            let beside = state.or(agent);
+            let beside = beside.map_or_else(String::new, |beside| format!(" · {beside}"));
+            View::of_note(format!("task {number}{beside}"))
+        }
         Outcome::Recalled { facts: 0, .. } => View::of_note("nothing found"),
         Outcome::Recalled { facts, .. } => View::of_note(plural(facts, "fact")),
         // Which fact, and what it says now, since that is what later chats

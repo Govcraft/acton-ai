@@ -7,6 +7,7 @@ use crate::messages::StopReason;
 use crate::stream::CollectedResponse;
 use serde::Serialize;
 use std::io::{self, IsTerminal, Write};
+use std::sync::{Arc, Mutex, PoisonError};
 
 /// Said after an answer that the token limit ended.
 const CUT_OFF: &str =
@@ -70,13 +71,50 @@ pub enum OutputMode {
 pub struct OutputWriter {
     mode: OutputMode,
     quiet: bool,
+    /// Where everything goes instead, for a command that is done inside a
+    /// chat.
+    kept: Option<Arc<Mutex<String>>>,
 }
 
 impl OutputWriter {
     /// Creates a new output writer with the given mode. Non-quiet by default.
     #[must_use]
     pub fn new(mode: OutputMode) -> Self {
-        Self { mode, quiet: false }
+        Self {
+            mode,
+            quiet: false,
+            kept: None,
+        }
+    }
+
+    /// A writer whose plain text is kept, and not written anywhere, for a
+    /// chat that has the terminal.
+    pub(super) fn keeping() -> Self {
+        Self {
+            kept: Some(Arc::default()),
+            ..Self::new(OutputMode::Plain)
+        }
+    }
+
+    /// What was written to a [keeping](Self::keeping) writer.
+    pub(super) fn into_kept(self) -> String {
+        let kept = self.kept.as_ref().map(|kept| kept.lock());
+        let mut kept = match kept {
+            Some(kept) => kept.unwrap_or_else(PoisonError::into_inner),
+            None => return String::new(),
+        };
+        std::mem::take(&mut *kept)
+    }
+
+    /// Takes `text` where it is kept. Returns whether it is.
+    fn keeps(&self, text: &str, end: &str) -> bool {
+        let Some(kept) = &self.kept else {
+            return false;
+        };
+        let mut kept = kept.lock().unwrap_or_else(PoisonError::into_inner);
+        kept.push_str(text);
+        kept.push_str(end);
+        true
     }
 
     /// Returns the output mode.
@@ -143,6 +181,9 @@ impl OutputWriter {
     /// In JSON mode, serializes the value as a JSON line.
     /// In plain mode, writes the text directly.
     pub fn write_response(&self, text: &str) -> io::Result<()> {
+        if self.keeps(text, "") {
+            return Ok(());
+        }
         let mut stdout = io::stdout().lock();
         match self.mode {
             OutputMode::Plain => {
@@ -160,6 +201,9 @@ impl OutputWriter {
 
     /// Write a complete line to stdout (adds newline).
     pub fn write_line(&self, text: &str) -> io::Result<()> {
+        if self.keeps(text, "\n") {
+            return Ok(());
+        }
         let mut stdout = io::stdout().lock();
         writeln!(stdout, "{text}")?;
         stdout.flush()
@@ -177,6 +221,9 @@ impl OutputWriter {
     /// Write a status/diagnostic message to stderr. On a terminal a long line
     /// is broken between words.
     pub fn status(&self, msg: &str) -> io::Result<()> {
+        if self.keeps(msg, "\n") {
+            return Ok(());
+        }
         let mut stderr = io::stderr().lock();
         writeln!(stderr, "{}", fitted(msg, room_on(&stderr), 0))?;
         stderr.flush()

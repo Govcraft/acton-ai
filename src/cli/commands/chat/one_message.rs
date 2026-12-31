@@ -302,7 +302,7 @@ fn not_saved(why: &str) -> CliError {
     }
 }
 
-fn not_taken(refused: &Refusal) -> CliError {
+pub(in crate::cli) fn not_taken(refused: &Refusal) -> CliError {
     CliError::request(match refused {
         Refusal::Empty => "there is no message to send".to_string(),
         Refusal::Image(why) => why.to_string(),

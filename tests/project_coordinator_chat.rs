@@ -5,6 +5,7 @@
 mod shop;
 
 use acton_ai::agents::{AgentFile, AgentSource, SaveAgent, SaveAgentTo};
+use acton_ai::memory::DeleteSession;
 use acton_ai::prelude::*;
 use acton_ai::projects::work::coordinator::{OpenCoordinator, StopAll};
 use acton_ai::projects::work::{ProjectView, ReportedState, Settle, TaskError, TaskNow, TaskRuns};
@@ -428,5 +429,53 @@ async fn an_agent_with_few_tools_can_coordinate() {
     };
     assert_eq!(tools.len(), 6, "{tools:?}");
     assert!(tools.contains(&"glob".to_string()), "{tools:?}");
+    app.ends().await;
+}
+
+#[tokio::test]
+async fn a_front_end_without_a_person_sees_when_it_is_over() {
+    let machine = Machine::new();
+    let app = machine
+        .app(|project| project.budget = tokens(1_000_000))
+        .await;
+    let talk = app.talks().await;
+    assert!(!app.look().await.is_under_way());
+    talk.starts("held one").await;
+    assert!(app.look().await.is_under_way());
+    machine.model.gate.add_permits(1);
+    // Not between the agent's answer and the turn that hears of it.
+    app.once(|view| !view.is_under_way()).await;
+    let rows = told(&talk.0.session.view());
+    assert_eq!(rows.len(), 5, "{rows:#?}");
+    assert_eq!(rows[2..4], ["news: 1 Done: held one", "by itself"]);
+    app.ends().await;
+}
+
+#[tokio::test]
+async fn a_chat_that_was_deleted_begins_anew() {
+    let machine = Machine::new();
+    let app = machine
+        .app(|project| project.budget = tokens(1_000_000))
+        .await;
+    let talk = app.talks().await;
+    talk.says("hello").await;
+    let own = app.hands_out("one").await;
+    app.answered(own).await;
+    let name = talk.0.session.name().expect("it is saved").to_string();
+    app.ends().await;
+
+    let app = machine.app(|_| {}).await;
+    let deleted = app.store.ask(DeleteSession { name }).await;
+    deleted.expect("it answers").result.expect("it is deleted");
+    // What there was before it is not news to it, and what comes is.
+    let talk = app.talks().await;
+    talk.says("hello").await;
+    let rows = told(&talk.0.session.view());
+    assert_eq!((rows.len(), rows[0].as_str()), (2, "person: hello"));
+    let own = app.hands_out("two").await;
+    app.answered(own).await;
+    talk.says("again").await;
+    let rows = told(&talk.0.session.view());
+    assert_eq!(rows[2..4], ["news: 2 Done: two", "person: again"]);
     app.ends().await;
 }

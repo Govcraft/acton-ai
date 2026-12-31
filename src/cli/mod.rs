@@ -308,7 +308,7 @@ pub enum Commands {
     Agent(commands::agent::AgentArgs),
 
     /// List, make, change and remove projects: a goal, a folder, and who
-    /// works on it.
+    /// works on it. Or talk with a project's coordinator.
     #[command(
         long_about = "A project is what you work on: a goal, the folder it is about, the \
                             agents that work on it, the providers that may see it, what its tasks \
@@ -320,7 +320,12 @@ pub enum Commands {
                                 --team builder,reviewer --budget-usd 20\n  \
                               acton-ai project list\n  \
                               acton-ai project edit stats-lib-1-0 --task-budget-usd 2.50\n  \
-                              acton-ai project edit stats-lib-1-0\n\n\
+                              acton-ai project edit stats-lib-1-0\n  \
+                              acton-ai project chat\n  \
+                              acton-ai project chat -m \"Add streaming percentiles.\"\n\n\
+                            `project chat` talks with the project's coordinator, a model that \
+                            hands out tasks within the project's limit and tells you how they \
+                            stand. \
                             Without options, `project edit` opens the file in your $VISUAL or \
                             $EDITOR. A change that somebody else made to the file meanwhile is \
                             never overwritten."
@@ -483,7 +488,7 @@ pub async fn run(mut cli: Cli) -> i32 {
             on_heap(|| commands::agent::execute(args, &output, source, provider, &cli.trust)).await
         }
         Commands::Project(args) => {
-            on_heap(|| commands::project::execute(args, &output, source, provider)).await
+            on_heap(|| commands::project::execute(args, &output, source, provider, &cli.trust)).await
         }
         Commands::Task(args) => {
             on_heap(|| commands::task::execute(args, &output, source, provider, &cli.trust)).await

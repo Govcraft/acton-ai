@@ -56,7 +56,7 @@ pub(super) fn row(view: &TaskView) -> (&'static str, Option<String>) {
 }
 
 /// What was used and what may be, as in `used $0.21 of $2.50, 14,000 tokens`.
-pub(super) fn amount(spending: &Spending) -> String {
+pub(in crate::cli::commands) fn amount(spending: &Spending) -> String {
     let most = spending.budget;
     if spending.microusd == 0 && spending.tokens == 0 && most == Allowance::default() {
         return "used nothing yet".to_string();
@@ -77,7 +77,7 @@ pub(super) fn amount(spending: &Spending) -> String {
 }
 
 /// The tasks, a line for each.
-pub(super) fn listed(tasks: &[&TaskView]) -> Vec<String> {
+pub(in crate::cli::commands) fn listed(tasks: &[&TaskView]) -> Vec<String> {
     let agent = |view: &TaskView| {
         let agent = view.task.agent.as_deref();
         agent.map_or_else(|| "-".to_string(), line_of)
@@ -252,7 +252,11 @@ pub(super) fn settled(task: &Task) -> String {
 }
 
 /// Why nothing was done, and what the person can do about it.
-pub(super) fn not_done(project: &FoundProject, number: Option<u32>, why: &TaskError) -> String {
+pub(in crate::cli::commands) fn not_done(
+    project: &FoundProject,
+    number: Option<u32>,
+    why: &TaskError,
+) -> String {
     let program = program_name();
     let key = &project.key;
     let number = number.map_or_else(|| "NUMBER".to_string(), |number| number.to_string());

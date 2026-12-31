@@ -167,6 +167,9 @@ pub struct CoordinatorView {
     pub provider: String,
     /// What it used itself. It is a part of what the project used.
     pub spending: Spending,
+    /// Whether an agent of its own has answered, and it goes on by itself in
+    /// a moment to hear of that.
+    pub goes_on: bool,
 }
 
 /// Something that the coordinator wants to start and the person decides

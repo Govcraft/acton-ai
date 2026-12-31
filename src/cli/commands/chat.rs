@@ -13,7 +13,7 @@ mod place;
 pub(super) use self::arriving::Arriving;
 pub(crate) use self::making::Going;
 use self::making::{Before, Making, Open, Word};
-pub(super) use self::one_message::{answer_in, until_answered};
+pub(super) use self::one_message::{answer_in, not_taken, until_answered};
 pub(super) use self::place::may_go;
 use super::sampling::SamplingArgs;
 use crate::approval::make_safe;
@@ -610,7 +610,7 @@ pub async fn execute<'a>(
                             allowlist,
                         ),
                         workspace: Some(trust.workspace.clone()),
-                        task: None,
+                        place: crate::cli::chat_ui::Place::Own,
                     },
                     cases: crate::cli::chat_ui::CaseDesk {
                         // Named as the person would type it, when the chat was
@@ -637,6 +637,7 @@ pub async fn execute<'a>(
                         going: making.going.clone(),
                     }),
                     trouble: std::mem::take(&mut trouble),
+                    project: None,
                 };
                 let recorded_by = run_options
                     .records

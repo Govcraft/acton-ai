@@ -16,7 +16,7 @@ use super::super::{
     Task, TaskError, TaskNow, TaskStage, TaskView, WatchTasks, WorkConfig,
 };
 use crate::agents::{AgentsLooked, LookAtAgents};
-use crate::approval::refusal::declined_saying;
+use crate::approval::refusal::{declined_saying, NOT_STARTED};
 use crate::config::tool::PERSON_REPLY;
 use crate::projects::work::runs::GIT_LIMIT;
 use crate::tell;
@@ -229,9 +229,7 @@ impl Way {
             Err(TaskError::SaidNo { words: Some(words) }) => {
                 Ok(Value::from(declined_saying(tool, &words)))
             }
-            Err(TaskError::SaidNo { words: None }) => Ok(Value::from(
-                "The user said no to this, so nothing was started. Don't ask for the same again.",
-            )),
+            Err(TaskError::SaidNo { words: None }) => Ok(Value::from(NOT_STARTED)),
             Err(why) => Err(why.to_string()),
         }
     }

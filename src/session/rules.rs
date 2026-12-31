@@ -49,6 +49,9 @@ pub enum Event {
         /// When.
         at: EventTime,
     },
+    /// The person stopped every task. The turn that runs stops too, and no
+    /// news begins another until they send something.
+    TasksStopped,
     /// The person sent a question, or a command of their own: words that
     /// begin with [`MARK`](crate::shell::MARK).
     Submitted {
@@ -557,6 +560,9 @@ pub struct Rules {
     /// Tasks have news, which came while the store was at work: the row of
     /// the question that this will be.
     has_news: Option<RowId>,
+    /// Whether the person stopped the tasks, so that their news waits for
+    /// what they send next.
+    tasks_stopped: bool,
     /// Whether nothing the person sends is a command.
     questions_only: bool,
     asked: Vec<AskedCall>,
@@ -1012,9 +1018,13 @@ impl Rules {
                 said,
                 goes,
                 at,
-            } => return self.submitted(row, said, goes, at),
+            } => {
+                self.tasks_stopped = false;
+                return self.submitted(row, said, goes, at);
+            }
             Event::TasksHaveNews { row, at } => {
-                let may_ask = !self.queue.is_paused() && !self.has_nobody_to_ask();
+                let may_ask =
+                    !self.tasks_stopped && !self.queue.is_paused() && !self.has_nobody_to_ask();
                 if self.is_at_rest() && may_ask {
                     if self.is_only_saving() {
                         self.has_news = Some(row);
@@ -1066,7 +1076,18 @@ impl Rules {
                     }
                 }
             }
-            Event::Retried { row, at } => return self.retried(row, at),
+            Event::TasksStopped => {
+                self.tasks_stopped = true;
+                self.has_news = None;
+                if let Some(Running::Turn(live)) = &self.running {
+                    let row = live.row.clone();
+                    return self.stop(Some(&row));
+                }
+            }
+            Event::Retried { row, at } => {
+                self.tasks_stopped = false;
+                return self.retried(row, at);
+            }
             Event::StopRequested { row } => return self.stop(Some(&row)),
             Event::Paused => self.queue.pause(),
             Event::Held => self.queue.hold(),

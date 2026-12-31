@@ -700,6 +700,9 @@ fn from_the_tasks(work: &mut ManagedActor<Idle, ProjectWork, Supervising>) {
                 }
                 let askers = std::mem::take(&mut entry.opening);
                 hear(actor, askers, &result);
+                if number == COORDINATOR {
+                    lead::is_open(actor);
+                }
                 go_on(actor);
                 return;
             }

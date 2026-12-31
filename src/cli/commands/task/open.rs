@@ -9,7 +9,9 @@ use std::sync::Arc;
 use super::words::shown;
 use super::{Command, LOST_FILES};
 use crate::cli::chat_ui::style::Theme;
-use crate::cli::chat_ui::{self, AgentsDesk, CaseDesk, Facts, Leave, Left, RunOptions, TheChat};
+use crate::cli::chat_ui::{
+    self, AgentsDesk, CaseDesk, Facts, Leave, Left, Place, RunOptions, TheChat,
+};
 use crate::cli::commands::chat::{may_go, say_where_the_log_is};
 use crate::cli::error::CliError;
 use crate::cli::program_name;
@@ -96,7 +98,7 @@ impl Command<'_> {
                 session: Box::new(runs.session.clone()),
                 leave: Leave {
                     work: self.desk.work().clone(),
-                    task: task.number,
+                    task: Some(task.number),
                 },
             },
             typed: self.desk.typed(&task.chat, runs).await,
@@ -109,7 +111,7 @@ impl Command<'_> {
                 safety,
                 safety_short,
                 workspace: Some(runs.folder.clone()),
-                task: Some(task.number),
+                place: Place::Task(task.number),
             },
             settings: None,
             agents: runs
@@ -125,6 +127,7 @@ impl Command<'_> {
             went_back: None,
             others: None,
             trouble: Vec::new(),
+            project: None,
         };
         Ok(chat_ui::run(&runs.conversation, &runs.ai, options).await?)
     }

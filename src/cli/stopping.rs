@@ -47,6 +47,7 @@ pub async fn run(cli: Cli) -> i32 {
         let has_runs = match &cli.command {
             Commands::RunJob(_) | Commands::Eval(_) => true,
             Commands::Task(args) => args.runs(),
+            Commands::Project(args) => args.runs(),
             _ => false,
         };
         let is_message = !is_chat && matches!(cli.command, Commands::Chat(_));
@@ -101,6 +102,7 @@ fn is_interactive_chat(command: &Commands, stdin_is_tty: bool) -> bool {
     let is_chat = match command {
         Commands::Chat(args) => args.message.is_none(),
         Commands::Task(args) => args.opens_a_chat(),
+        Commands::Project(args) => args.opens_a_chat(),
         _ => false,
     };
     is_chat && stdin_is_tty

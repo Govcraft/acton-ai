@@ -16,6 +16,7 @@
 //! [`ChatSession`]: crate::session::chat::ChatSession
 
 mod outbox;
+mod project;
 mod telling;
 
 use std::collections::{HashMap, VecDeque};
@@ -85,6 +86,7 @@ use super::chats::{
 use super::clipboard::{Clipboard, CopiedRead, NoPicture, ReadCopied};
 use super::keyboard::{read_terminal, Wanted};
 use super::painter::Painter;
+use super::project::ForProject;
 use super::receipt::{Plans, Spends};
 use super::screen::{
     Effect, Ended, Facts, ForChats, Happened as InChat, Latest, Screen, FILES_SHOWN, TICK,
@@ -94,7 +96,7 @@ use super::skills::Skills;
 use super::text::{Line, Tone};
 use super::{
     agents_md::{FileQuestion, Said, NOT_USED, NO_FILES},
-    question, slash, Left, RunOptions, SettingsDesk,
+    question, slash, Left, Place, ProjectSide, RunOptions, SettingsDesk,
 };
 use crate::cli::settings::keeper::{
     AttachChat, Confirm, FileNews, Look, Outcome, SettingChanged, Withdraw,
@@ -105,6 +107,7 @@ use crate::clock::EventTime;
 use crate::config::ConfigFileInvalid;
 use crate::facade::{ListProviderModels, ProviderModels};
 use outbox::{Entered, Outbox};
+use project::ProjectIs;
 use telling::{tell, Sources};
 
 /// How long a change to the text waits to be kept while pictures are beside
@@ -226,6 +229,11 @@ struct LiveScreen {
     calling: Option<(ActorHandle, Calling)>,
     /// What happened that the first of them has not been told yet.
     happened: Vec<Happened>,
+    /// The project, in the chat with its coordinator, the chats of its tasks
+    /// that are open, and what there is for them that is not sent yet.
+    project: Option<ProjectSide>,
+    of_tasks: HashMap<u32, Session>,
+    for_project: Vec<ForProject>,
 }
 
 /// What the shell says of a command of the person's own.
@@ -429,6 +437,9 @@ impl Default for LiveScreen {
             files_asked: 0,
             calling: None,
             happened: Vec::new(),
+            project: None,
+            of_tasks: HashMap::new(),
+            for_project: Vec::new(),
         }
     }
 }
@@ -480,6 +491,11 @@ struct Mail {
     /// What happened, for the actor that decides when to call the person
     /// back.
     happened: Option<(ActorHandle, Vec<Happened>)>,
+    /// What the person does about the project, and this actor, which says
+    /// what came of it.
+    project: Option<(ProjectSide, ActorHandle, Vec<ForProject>)>,
+    /// What they said to calls of the project's tasks, for their chats.
+    to_tasks: Vec<(Session, AnswerCall)>,
 }
 
 impl Mail {
@@ -508,6 +524,17 @@ impl Mail {
                         ForChat::AnswerSetting(answer) => chat.send(answer).await,
                     }
                 }
+            }
+        }
+        for (chat, answer) in self.to_tasks {
+            // Nobody waits for it any more when the chat is gone.
+            if let Some(chat) = chat.running().await {
+                chat.send(answer).await;
+            }
+        }
+        if let Some((side, own, all)) = self.project {
+            for one in all {
+                project::does(&side, &own, one).await;
             }
         }
         if let Some((chat, own, back)) = self.going_back {
@@ -687,6 +714,8 @@ impl LiveScreen {
                 Effect::Guard(guard) => self.for_chat.push(ForChat::Guard(guard)),
                 Effect::Search(asked) => self.to_search = Some(asked),
                 Effect::UndoGoingBack(turn) => self.to_go_back = Some(GoBack::undoing(turn)),
+                Effect::Project(wanted) => self.for_project.push(wanted),
+                Effect::Heard(ticket) => self.happened.push(Happened::Answered(ticket)),
                 Effect::Files(looking) => self.to_find = Some(looking),
                 Effect::ReadPaste(paste) => self.to_read.push(paste),
             }
@@ -776,8 +805,30 @@ impl LiveScreen {
         let for_chat = std::mem::take(&mut self.for_chat);
         let entered = std::mem::take(&mut self.entered);
         let going_back = self.chat.clone().zip(self.to_go_back.take());
+        let (mut for_project, mut to_tasks) = (Vec::new(), Vec::new());
+        for wanted in std::mem::take(&mut self.for_project) {
+            match wanted {
+                ForProject::AnswerCall {
+                    task,
+                    ticket,
+                    answer,
+                    words,
+                } => {
+                    let mut answer = AnswerCall::new(ticket, answer);
+                    if let Some(words) = words {
+                        answer = answer.saying(words);
+                    }
+                    let chat = self.of_tasks.get(&task).cloned();
+                    to_tasks.extend(chat.map(|chat| (chat, answer)));
+                }
+                wanted => for_project.push(wanted),
+            }
+        }
+        let project = self.project.clone().filter(|_| !for_project.is_empty());
         Mail {
             own: Some(own.clone()),
+            project: project.map(|side| (side, own.clone(), for_project)),
+            to_tasks,
             going_back: going_back.map(|(chat, back)| (chat, own.clone(), back)),
             chat: self
                 .chat
@@ -1144,6 +1195,7 @@ pub(super) async fn run(
         went_back,
         others,
         mut trouble,
+        project,
     } = options;
 
     // A terminal that reports no size is taken to be the usual one.
@@ -1165,7 +1217,7 @@ pub(super) async fn run(
 
     let mut runtime = ai.runtime().clone();
     let mut screen = runtime.new_actor::<LiveScreen>();
-    let (workspace, task) = (facts.workspace.clone(), facts.task);
+    let (workspace, place) = (facts.workspace.clone(), facts.place);
     screen.model.screen = Screen::new(usize::from(width), usize::from(height), facts, history)
         .below_other_output()
         .with_plain_answers(!crate::cli::output::OutputWriter::use_colors_on_stdout())
@@ -1209,6 +1261,7 @@ pub(super) async fn run(
     screen.model.outbox = Some(outbox.clone());
     let others = OtherChats::start(&mut runtime, others, writer.clone()).await;
     screen.model.others = Some(others.clone());
+    screen.model.project = project.clone();
     handle_messages(&mut screen);
     let attention = if notify {
         let attention = Attention::start(&mut runtime).await;
@@ -1305,7 +1358,7 @@ pub(super) async fn run(
         memory: memory.is_some(),
         agents,
         runs_as,
-        task,
+        place,
         keeper,
         asking: tokio::sync::Mutex::new(()),
     });
@@ -1317,6 +1370,9 @@ pub(super) async fn run(
         })
         .await;
     let (leaving, left) = watch::channel(());
+    let watching = project
+        .map(|side| project::watch(Arc::clone(&sources), side, left.clone()))
+        .map(|watching| screen.tracker().spawn(watching));
     let telling = screen.tracker().spawn(tell(Arc::clone(&sources), left));
     let chat = Chat {
         conv,
@@ -1340,6 +1396,11 @@ pub(super) async fn run(
     let last = on_screen.close(is_cut_off).await;
     drop(presence);
     drop(leaving);
+    if let Some(watching) = watching {
+        if let Err(error) = watching.await {
+            tracing::warn!(%error, "how the project was left was not drawn");
+        }
+    }
     if let Err(error) = telling.await {
         tracing::warn!(%error, "how the chat was left was not all drawn");
     }
@@ -1778,6 +1839,23 @@ fn handle_messages(screen: &mut ManagedActor<Idle, LiveScreen>) {
         Reply::pending(actor.model.mail(&own).send())
     });
 
+    screen.mutate_on::<ProjectIs>(|actor, ctx| {
+        let own = actor.handle().clone();
+        let now = actor.model.clock.now();
+        let project = ctx.message().0.clone();
+        let tasks = project.view.tasks.iter();
+        let chats = tasks.filter_map(|one| {
+            let runs = one.runs.as_ref()?;
+            Some((one.task.number, runs.session.clone()))
+        });
+        actor.model.of_tasks = chats.collect();
+        for ticket in actor.model.screen.project_is(project, now) {
+            actor.model.throw_away_typed();
+            actor.model.happened.push(Happened::Asked(ticket));
+        }
+        Reply::pending(actor.model.mail(&own).send())
+    });
+
     // The person is wanted, or the chat stands differently. Neither moves
     // the cursor or changes a row.
     screen.mutate_on_sync::<Notice>(|actor, ctx| {
@@ -2018,7 +2096,7 @@ impl Chat<'_> {
         let lines = match slash::parse(text.trim()) {
             slash::SlashAction::Retry => self.retry().await,
             slash::SlashAction::Back => self.back().await,
-            slash::SlashAction::Help => help(&Skills::of(self.ai), self.sources.task),
+            slash::SlashAction::Help => help(&Skills::of(self.ai), self.sources.place),
             slash::SlashAction::Clear => vec![self.clear().await],
             slash::SlashAction::History => {
                 history_lines(&self.sources.chat.view().rows, &self.conv.history())
@@ -2073,6 +2151,8 @@ impl Chat<'_> {
             | slash::SlashAction::Sessions(_)
             | slash::SlashAction::Plan(_)
             | slash::SlashAction::Paste(_)
+            | slash::SlashAction::Tasks(_)
+            | slash::SlashAction::Stop(_)
             | slash::SlashAction::New => Vec::new(),
         };
         if !lines.is_empty() {
@@ -2833,11 +2913,11 @@ fn room_for_output() -> (u16, u16) {
 
 /// Why a turn failed, in the words the same failure gets when it ends a
 /// one-shot run, and how to send the message again.
-fn failure_lines(failure: &ActonAIError, task: Option<u32>) -> Vec<Line> {
+fn failure_lines(failure: &ActonAIError, place: Place) -> Vec<Line> {
     let steps = failure.remedies();
     let steps = steps.iter().filter_map(step_here);
     let is_here =
-        |(command, _): &(&str, &str)| slash::not_in_a_task(&slash::parse(command), task).is_none();
+        |(command, _): &(&str, &str)| slash::not_here(&slash::parse(command), place).is_none();
     let steps: Vec<_> = steps.filter(is_here).collect();
     let sent_nothing = failure.sent_nothing();
     let failure = CliError::from(failure.clone());
@@ -2878,9 +2958,9 @@ fn step_here(remedy: &Remedy) -> Option<(&'static str, &'static str)> {
     }
 }
 
-fn help(skills: &Skills, task: Option<u32>) -> Vec<Line> {
+fn help(skills: &Skills, place: Place) -> Vec<Line> {
     let mut lines = vec![Line::of(Tone::Strong, "  Commands")];
-    for (name, what) in slash::commands(task) {
+    for (name, what) in slash::commands(place) {
         lines.push(
             Line::plain("    ")
                 .with(Tone::Accent, format!("{name:<20}"))
@@ -2909,11 +2989,11 @@ fn help(skills: &Skills, task: Option<u32>) -> Vec<Line> {
     }
     lines.push(Line::new());
     lines.push(Line::of(Tone::Strong, "  Keys"));
-    let search = match task {
-        None => {
+    let search = match place {
+        Place::Own => {
             "find an earlier message, in the project's other chats too; Enter takes it into the box"
         }
-        Some(_) => "find an earlier message; Enter takes it into the box",
+        _ => "find an earlier message; Enter takes it into the box",
     };
     let keys = [
         (
@@ -2943,8 +3023,8 @@ fn help(skills: &Skills, task: Option<u32>) -> Vec<Line> {
         ("Tab", "complete a command"),
         ("Ctrl+D", "leave"),
     ];
-    // A task's chat does not go back.
-    let there = |(key, _): &(&str, &str)| task.is_none() || *key != "Esc Esc";
+    // The chat of a task or a project does not go back.
+    let there = |(key, _): &(&str, &str)| place == Place::Own || *key != "Esc Esc";
     for (key, what) in keys.into_iter().filter(there) {
         lines.push(
             Line::plain("    ")
@@ -3051,7 +3131,7 @@ mod tests {
         use crate::error::ProviderFault;
 
         let shown = |failure: ActonAIError| -> Vec<String> {
-            failure_lines(&failure, None)
+            failure_lines(&failure, Place::Own)
                 .iter()
                 .map(Line::text)
                 .collect()

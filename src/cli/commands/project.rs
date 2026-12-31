@@ -5,6 +5,8 @@
 //! changes them, as it does for any front end, so what this command saves is
 //! what the tasks and an application find.
 
+mod chat;
+
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
@@ -15,8 +17,9 @@ use crate::accounting::{dollars_to_microusd, Allowance};
 use crate::approval::make_safe;
 use crate::cli::error::CliError;
 use crate::cli::output::{OutputMode, OutputWriter};
-use crate::cli::projects::{folders, limit, missing, ProjectDesk};
+use crate::cli::projects::{folders, limit, missing, not_saved, parse_dollars, ProjectDesk};
 use crate::cli::settings::tilde;
+use crate::cli::trust::TrustArgs;
 use crate::cli::{editor, program_name, ConfigSource};
 use crate::prelude::ActorHost;
 use crate::projects::work::UnfinishedTasks;
@@ -29,6 +32,25 @@ use crate::projects::{
 pub struct ProjectArgs {
     #[command(subcommand)]
     pub command: ProjectCommand,
+}
+
+impl ProjectArgs {
+    /// Whether the command shows a chat, for the person to stay in.
+    pub(crate) const fn opens_a_chat(&self) -> bool {
+        matches!(self.command, ProjectCommand::Chat { message: None, .. })
+    }
+
+    /// Whether agents work while the command runs, and have to be stopped
+    /// when the command is.
+    pub(crate) const fn runs(&self) -> bool {
+        matches!(
+            self.command,
+            ProjectCommand::Chat {
+                message: Some(_),
+                ..
+            }
+        )
+    }
 }
 
 /// What to do with the projects.
@@ -70,8 +92,28 @@ pub enum ProjectCommand {
         /// Limit neither the dollars nor the tokens of each task.
         #[arg(long, conflicts_with_all = ["task_budget_usd", "task_budget_tokens"])]
         no_task_budget: bool,
+        /// Have no agent hand out its tasks: the coordinator is one without
+        /// a role, on your default provider.
+        #[arg(long, conflicts_with = "coordinator")]
+        no_coordinator: bool,
         #[command(flatten)]
         parts: ProjectParts,
+    },
+    /// Talk with the coordinator of a project: it hands out the work to your
+    /// agents, tells you how it stands, and starts nothing past the project's
+    /// limit. Leaving the chat stops them.
+    Chat {
+        /// The project, as `list` names it. Without this it is the one about
+        /// the folder you are in.
+        project: Option<String>,
+        /// Say this, and write what the coordinator answers until all of its
+        /// agents are done. Nobody is asked anything: a task that you would
+        /// have to say yes to is not started.
+        #[arg(long, short, value_name = "TEXT")]
+        message: Option<String>,
+        /// Send the chat to a provider that has not seen it.
+        #[arg(long, requires = "message")]
+        elsewhere: bool,
     },
     /// Delete a project's file. This cannot be undone. Its folder stays as
     /// it is.
@@ -119,19 +161,18 @@ pub struct ProjectParts {
     /// The most tokens each task may use.
     #[arg(long, value_name = "NUMBER")]
     pub task_budget_tokens: Option<u64>,
+    /// The agent that hands out its tasks. Its model and its instructions
+    /// are what you talk with in `project chat`.
+    #[arg(long, value_name = "NAME")]
+    pub coordinator: Option<String>,
+    /// Whether you are asked about each task that the coordinator starts.
+    /// Otherwise it starts them by itself, within the project's limit.
+    #[arg(long, value_name = "true|false")]
+    pub coordinator_asks: Option<bool>,
     /// What everybody who works on it is told. `-` reads it from standard
     /// input.
     #[arg(long, value_name = "TEXT", allow_hyphen_values = true)]
     pub instructions: Option<String>,
-}
-
-/// Reads an amount such as `2.50`.
-pub(super) fn parse_dollars(typed: &str) -> Result<f64, String> {
-    let amount = typed.strip_prefix('$').unwrap_or(typed).parse::<f64>();
-    let amount = amount.ok().filter(|dollars| dollars.is_finite());
-    amount
-        .filter(|dollars| *dollars > 0.0)
-        .ok_or_else(|| "expected an amount in dollars above zero, such as 5 or 2.50".to_string())
 }
 
 fn names(typed: &str) -> Vec<String> {
@@ -152,6 +193,8 @@ impl ProjectParts {
             && self.budget_tokens.is_none()
             && self.task_budget_usd.is_none()
             && self.task_budget_tokens.is_none()
+            && self.coordinator.is_none()
+            && self.coordinator_asks.is_none()
             && self.instructions.is_none()
     }
 
@@ -174,6 +217,12 @@ impl ProjectParts {
         }
         if let Some(worktrees) = self.worktrees {
             project.worktrees = worktrees;
+        }
+        if self.coordinator.is_some() {
+            project.coordinator.clone_from(&self.coordinator);
+        }
+        if let Some(asks) = self.coordinator_asks {
+            project.coordinator_asks = asks;
         }
         let limits = [
             (&mut project.budget, self.budget_usd, self.budget_tokens),
@@ -219,7 +268,18 @@ pub async fn execute<'a>(
     output: &OutputWriter,
     config_path: impl Into<ConfigSource<'a>>,
     provider: Option<&str>,
+    trust: &TrustArgs,
 ) -> Result<(), CliError> {
+    if let ProjectCommand::Chat {
+        project,
+        message,
+        elsewhere,
+    } = &args.command
+    {
+        let desk = (config_path.into(), provider, trust);
+        let said = message.as_deref().map(|words| (words, *elsewhere));
+        return chat::execute(project.as_deref(), said, output, desk).await;
+    }
     if provider.is_some() {
         return Err(CliError::request(
             "a project has no provider of its own. `--providers` says which may see it, and each \
@@ -275,10 +335,15 @@ impl Command<'_> {
                 every_provider,
                 no_budget,
                 no_task_budget,
+                no_coordinator,
                 parts,
             } => {
-                let takes_away =
-                    *no_goal || *every_agent || *every_provider || *no_budget || *no_task_budget;
+                let takes_away = *no_goal
+                    || *every_agent
+                    || *every_provider
+                    || *no_budget
+                    || *no_task_budget
+                    || *no_coordinator;
                 if rename.is_none() && !takes_away && parts.is_empty() {
                     return self.in_editor(project).await;
                 }
@@ -302,13 +367,15 @@ impl Command<'_> {
                 if *no_task_budget {
                     changed.task_budget = Allowance::default();
                 }
+                if *no_coordinator {
+                    changed.coordinator = None;
+                }
                 parts.put_into(&mut changed)?;
-                let text = changed
-                    .written_into(&found.text)
-                    .map_err(|error| CliError::request(error.to_string()))?;
-                self.save(SaveProjectTo::Over(found.shown), text).await
+                self.say_saved(&self.desk.change(found, &changed).await?)
             }
             ProjectCommand::Remove { project, force } => self.remove(project, *force).await,
+            // It needs a model, and is done before this.
+            ProjectCommand::Chat { .. } => Ok(()),
         }
     }
 
@@ -405,7 +472,7 @@ impl Command<'_> {
 
     async fn save(&self, to: SaveProjectTo, text: String) -> Result<(), CliError> {
         let found = self.desk.ask(SaveProject { to, text }).await?.result;
-        self.say_saved(&found.map_err(|why| refused(&why))?)
+        self.say_saved(&found.map_err(|why| not_saved(&why))?)
     }
 
     fn say_saved(&self, found: &FoundProject) -> Result<(), CliError> {
@@ -446,7 +513,7 @@ impl Command<'_> {
         let why = match self.desk.ask(SaveProject { to, text }).await {
             Ok(saved) => match saved.result {
                 Ok(found) => return self.say_saved(&found),
-                Err(why) => refused(&why).to_string(),
+                Err(why) => not_saved(&why).to_string(),
             },
             Err(why) => why.to_string(),
         };
@@ -517,13 +584,6 @@ fn has_tasks(key: &str, tasks: &UnfinishedTasks) -> CliError {
     ))
 }
 
-fn refused(why: &ProjectChangeError) -> CliError {
-    CliError::request(format!(
-        "nothing was saved: {}",
-        make_safe(&why.to_string())
-    ))
-}
-
 /// A project as `--json` prints it, with the settings called as in its file.
 fn told(found: &FoundProject) -> Value {
     let project = &found.project;
@@ -542,20 +602,8 @@ fn told(found: &FoundProject) -> Value {
         "budget_tokens": project.budget.tokens,
         "task_budget_usd": dollars(project.task_budget),
         "task_budget_tokens": project.task_budget.tokens,
+        "coordinator": project.coordinator,
+        "coordinator_asks": project.coordinator_asks,
         "instructions": project.instructions,
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn an_amount_is_above_zero() {
-        assert_eq!(parse_dollars("2.50"), Ok(2.5));
-        assert_eq!(parse_dollars("$5"), Ok(5.0));
-        for wrong in ["", "0", "-1", "2,50", "NaN", "inf", "five"] {
-            assert!(parse_dollars(wrong).is_err(), "{wrong}");
-        }
-    }
 }

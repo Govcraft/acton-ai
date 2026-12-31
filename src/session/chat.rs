@@ -173,6 +173,12 @@ impl Request for Submit {
 #[acton_message]
 pub(crate) struct TasksHaveNews;
 
+/// To the same session, from the project: the person stopped everything. The
+/// turn that runs stops, and no [news](TasksHaveNews) begins another until
+/// they send something, also where it was on its way already.
+#[acton_message]
+pub(crate) struct TasksStopped;
+
 /// To the session: stop the turn or the command that will be this row.
 ///
 /// It does nothing to a later one. The view shows that it stops.
@@ -975,6 +981,7 @@ fn from_a_front_end(chat: &mut ManagedActor<Idle, ChatSession>) {
         let row = RowId::new();
         apply(actor, |at| Event::TasksHaveNews { row, at }).0.all()
     });
+    chat.mutate_on::<TasksStopped>(|actor, _| apply(actor, |_| Event::TasksStopped).0.all());
     chat.mutate_on::<Errand>(|actor, ctx| {
         let errand = ctx.message().clone();
         let row = errand.row.clone();

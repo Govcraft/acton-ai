@@ -169,6 +169,18 @@ async fn a_project_is_made_changed_and_removed() {
     }
     assert_eq!(shown["worktrees"], json!(false));
 
+    let leads = ["--coordinator", "reviewer", "--coordinator-asks", "true"];
+    let edit = ["project", "edit", "tea-shop-1-0"];
+    place.run(&[&edit[..], &leads[..]].concat()).await;
+    let shown = place.json(&["project", "show", "tea-shop-1-0"]).await;
+    assert_eq!(shown["coordinator"], "reviewer");
+    assert_eq!(shown["coordinator_asks"], json!(true));
+    place
+        .run(&[&edit[..], &["--no-coordinator"][..]].concat())
+        .await;
+    let shown = place.json(&["project", "show", "tea-shop-1-0"]).await;
+    assert_eq!(shown["coordinator"], Value::Null);
+
     let kept = place.refused(&["project", "remove", "tea-shop-1-0"]).await;
     assert!(kept.contains("--force") && file.exists(), "{kept}");
     place
