@@ -598,7 +598,6 @@ async fn a_case_that_checks_nothing_is_refused_before_any_model_is_called() {
     assert_eq!(server.request_count(), 0);
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn a_grader_alone_is_enough_to_judge_a_case_with_no_checks() {
     let server = MockServer::start(vec![Round::text("It takes 5 days.")]).await;
@@ -625,7 +624,6 @@ async fn a_grader_alone_is_enough_to_judge_a_case_with_no_checks() {
     assert_eq!(results_on_stdout(&output)["summary"]["passed"], 1);
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn a_grader_judges_answers_the_checks_cannot() {
     let server = MockServer::start(vec![
@@ -662,16 +660,15 @@ async fn a_grader_judges_answers_the_checks_cannot() {
 
 #[tokio::test]
 async fn a_grader_that_cannot_judge_leaves_the_evaluation_undecided_with_exit_5() {
-    for (grader, why) in [
-        (
-            "echo 'the judge is down'; exit 75",
-            "the grader could not judge it: the judge is down",
-        ),
+    let down = "the grader could not judge it: the judge is down";
+    let graders = [
+        ("echo 'the judge is down'; exit 75", down),
         (
             "no-such-judge-here 2>/dev/null",
             "the grader could not be run: exit code 127",
         ),
-    ] {
+    ];
+    for (grader, why) in graders {
         let server = MockServer::start(vec![
             Round::text("Your refund arrives in 5 days."),
             Round::text("Your plan is cancelled."),
@@ -1131,7 +1128,8 @@ async fn results_that_could_not_be_put_in_place_are_named_whatever_the_verdict()
     let stderr = String::from_utf8_lossy(&second.stderr);
     assert_eq!(second.status.code(), Some(8), "{stderr}");
     assert!(stderr.contains("0001-a-t1.json"), "{stderr}");
-    let beside = format!("{}", Path::new("out/unfinished/results.json").display());
-    assert!(stderr.contains(&beside), "{stderr}");
+    let beside = Path::new("out").join("unfinished").join("results.json");
+    let named = format!("They are in '{}'", beside.display());
+    assert!(stderr.contains(&named), "{stderr}");
     assert!(dir.path().join(beside).exists());
 }

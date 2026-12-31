@@ -2,6 +2,8 @@
 
 use std::io;
 use std::path::Path;
+#[cfg(windows)]
+use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -26,12 +28,10 @@ const SILENCE: Duration = Duration::from_millis(100);
 const REST: usize = 1024 * 1024;
 
 /// The programs asked for paging, which wait for keys the front end keeps.
-#[cfg(unix)]
 const PAGERS: [&str; 4] = ["PAGER", "GIT_PAGER", "MANPAGER", "SYSTEMD_PAGER"];
 
 /// Where the person's command is handed to a shell that is told to set the
 /// pagers first.
-#[cfg(unix)]
 const COMMAND_VARIABLE: &str = "ACTON_AI_COMMAND";
 
 /// What such a shell is asked to run: the pagers set to `cat`, then the
@@ -45,13 +45,11 @@ const COMMAND_VARIABLE: &str = "ACTON_AI_COMMAND";
 /// shell reads it from [`COMMAND_VARIABLE`], takes that out of the
 /// environment so that nothing the command starts is handed it, and runs
 /// it whole.
-#[cfg(unix)]
 const SETS_PAGERS_THEN_RUNS: &str = "export PAGER=cat GIT_PAGER=cat MANPAGER=cat \
      SYSTEMD_PAGER=cat; __acton_ai_command=$ACTON_AI_COMMAND; unset ACTON_AI_COMMAND; \
      eval \"$__acton_ai_command\"";
 
 /// The same in fish, which sets and unsets variables in its own words.
-#[cfg(unix)]
 const SETS_PAGERS_THEN_RUNS_IN_FISH: &str = "export PAGER=cat GIT_PAGER=cat MANPAGER=cat \
      SYSTEMD_PAGER=cat; set -l __acton_ai_command $ACTON_AI_COMMAND; set -e ACTON_AI_COMMAND; \
      eval $__acton_ai_command";
@@ -59,27 +57,36 @@ const SETS_PAGERS_THEN_RUNS_IN_FISH: &str = "export PAGER=cat GIT_PAGER=cat MANP
 /// The shells that read [`SETS_PAGERS_THEN_RUNS`] as meant. Any other but
 /// fish is given the command alone, with the pagers set only in what it
 /// starts with.
-#[cfg(unix)]
 const READS_THAT: [&str; 7] = ["sh", "bash", "zsh", "dash", "ksh", "mksh", "ash"];
 
 /// The program that runs the person's commands.
 #[derive(Debug, Clone, Default)]
 pub(super) struct Interpreter {
-    /// The program. The person's own shell when there is none.
+    /// The program. When there is none, the person's own shell, and on Windows
+    /// the bash that the `bash` tool uses, or `cmd` where that is missing.
     pub(super) program: Option<std::ffi::OsString>,
     /// Variables it starts with, besides this process's own.
     pub(super) vars: Vec<(String, String)>,
 }
 
 impl Interpreter {
-    fn program(&self) -> std::ffi::OsString {
+    /// The program, for a command that runs in `dir`.
+    fn program(&self, dir: Option<&Path>) -> std::ffi::OsString {
         let (named, usual) = if cfg!(unix) {
             ("SHELL", "/bin/sh")
         } else {
             ("COMSPEC", "cmd.exe")
         };
+        #[cfg(windows)]
+        let bash = || crate::git_bash::here(dir).map(PathBuf::into_os_string);
+        #[cfg(not(windows))]
+        let bash = || {
+            let _ = dir;
+            None
+        };
         self.program
             .clone()
+            .or_else(bash)
             .or_else(|| std::env::var_os(named).filter(|shell| !shell.is_empty()))
             .unwrap_or_else(|| usual.into())
     }
@@ -256,20 +263,22 @@ pub(super) fn launch(
     dir: Option<&Path>,
     room: (u16, u16),
 ) -> io::Result<(RunningCommand, Output)> {
-    let mut shell = shell_running(command, interpreter);
+    let mut shell = shell_running(command, interpreter.program(dir));
     shell.envs(interpreter.vars.iter().map(|(name, value)| (name, value)));
     // Nobody can type to it: the keys are the front end's.
     shell.stdin(Stdio::null());
     if let Some(dir) = dir {
+        #[cfg(windows)]
+        let dir = crate::git_bash::plain(dir);
         shell.current_dir(dir);
+    }
+    // For what the shell's startup files run, and for a shell that is not
+    // asked to set them itself.
+    for pager in PAGERS {
+        shell.env(pager, "cat");
     }
     #[cfg(unix)]
     {
-        // For what the shell's startup files run, and for a shell that is
-        // not asked to set them itself.
-        for pager in PAGERS {
-            shell.env(pager, "cat");
-        }
         if let Ok((reading, held)) = terminal_for(&mut shell, room) {
             let running = RunningCommand::spawn(&mut shell)?;
             // `shell` holds the command's end of the terminal as well.
@@ -290,14 +299,24 @@ pub(super) fn launch(
     Ok((running, output))
 }
 
-/// The person's own shell, asked to run `command`.
-#[cfg(unix)]
-fn shell_running(command: &str, interpreter: &Interpreter) -> Command {
-    let program = interpreter.program();
-    let asked = match Path::new(&program)
+/// `program`, a shell, asked to run `command`.
+fn shell_running(command: &str, program: std::ffi::OsString) -> Command {
+    let name = Path::new(&program)
         .file_name()
-        .and_then(|name| name.to_str())
-    {
+        .and_then(|name| name.to_str());
+    #[cfg(windows)]
+    let name = name.map(|name| name.to_ascii_lowercase());
+    #[cfg(windows)]
+    let name = name.as_deref().map(|name| name.trim_end_matches(".exe"));
+    #[cfg(windows)]
+    if name == Some("cmd") {
+        let mut shell = Command::new(program);
+        // Passed as written. The usual quoting of arguments is not the
+        // interpreter's own, and would change what the person typed.
+        shell.raw_arg("/D /S /C").raw_arg(format!("\"{command}\""));
+        return shell;
+    }
+    let asked = match name {
         Some("fish") => Some(SETS_PAGERS_THEN_RUNS_IN_FISH),
         Some(name) if READS_THAT.contains(&name) => Some(SETS_PAGERS_THEN_RUNS),
         _ => None,
@@ -307,16 +326,6 @@ fn shell_running(command: &str, interpreter: &Interpreter) -> Command {
         Some(asked) => shell.arg("-c").arg(asked).env(COMMAND_VARIABLE, command),
         None => shell.arg("-c").arg(command),
     };
-    shell
-}
-
-/// The command interpreter, asked to run `command` as it was typed.
-#[cfg(windows)]
-fn shell_running(command: &str, interpreter: &Interpreter) -> Command {
-    let mut shell = Command::new(interpreter.program());
-    // Passed as written. The usual quoting of arguments is not the
-    // interpreter's own, and would change what the person typed.
-    shell.raw_arg("/D /S /C").raw_arg(format!("\"{command}\""));
     shell
 }
 
@@ -349,4 +358,30 @@ fn terminal_for(
         .stdout(Stdio::from(pair.slave.try_clone()?))
         .stderr(Stdio::from(pair.slave));
     Ok((reading, held))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// On Windows this needs Git for Windows, as the `bash` tool does.
+    #[tokio::test]
+    async fn a_command_of_several_lines_runs_whole_and_in_its_folder() {
+        let folder = tempfile::tempdir().expect("a folder");
+        let dir = folder.path().canonicalize().expect("it is there");
+        let command = "echo \"one  1\" > said\necho 'two'; echo $PAGER >> said";
+        // On Unix this would be the shell of whoever runs the tests.
+        let interpreter = Interpreter {
+            program: cfg!(unix).then(|| "/bin/sh".into()),
+            vars: Vec::new(),
+        };
+
+        let (running, _output) =
+            launch(command, &interpreter, Some(&dir), (80, 24)).expect("it starts");
+        let status = running.finish().await.expect("it ends");
+
+        assert!(status.success(), "{status}");
+        let said = std::fs::read_to_string(dir.join("said")).expect("it wrote there");
+        assert_eq!(said, "one  1\ncat\n");
+    }
 }

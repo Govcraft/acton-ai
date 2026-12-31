@@ -219,7 +219,8 @@ impl fmt::Display for GraderFailure {
 }
 
 impl Grader {
-    /// A shell command that judges each answer.
+    /// A shell command that judges each answer. It runs in `sh`, and on Windows
+    /// in the bash of Git for Windows, as the `bash` tool does.
     ///
     /// It reads the answer on standard input and finds the case as JSON in
     /// `ACTON_EVAL_CASE`, its ID in `ACTON_EVAL_CASE_ID`, the trial's number
@@ -318,7 +319,9 @@ impl fmt::Debug for Grader {
 
 /// Hands an answer to a command and reads its exit code.
 async fn by_command(line: &str, folder: Option<&Path>, graded: &Graded) -> Judgement {
-    let running = match RunningCommand::spawn(&mut command(line, folder, graded)) {
+    let started =
+        command(line, folder, graded).and_then(|mut command| RunningCommand::spawn(&mut command));
+    let running = match started {
         Ok(running) => running,
         Err(error) => {
             return Judgement::CouldNotJudge(format!("the grader could not be started: {error}"))
@@ -334,8 +337,12 @@ async fn by_command(line: &str, folder: Option<&Path>, graded: &Graded) -> Judge
 }
 
 /// The command, ready to start.
-fn command(line: &str, folder: Option<&Path>, graded: &Graded) -> tokio::process::Command {
-    let mut command = shell(line);
+fn command(
+    line: &str,
+    folder: Option<&Path>,
+    graded: &Graded,
+) -> io::Result<tokio::process::Command> {
+    let mut command = shell(line, folder)?;
     command
         .env("ACTON_EVAL_CASE", graded.case.written().to_string())
         .env("ACTON_EVAL_CASE_ID", &graded.case.id)
@@ -350,10 +357,7 @@ fn command(line: &str, folder: Option<&Path>, graded: &Graded) -> tokio::process
     if let Some(workspace) = &graded.workspace {
         command.env("ACTON_EVAL_WORKSPACE", workspace);
     }
-    if let Some(folder) = folder {
-        command.current_dir(folder);
-    }
-    command
+    Ok(command)
 }
 
 /// Gives the command its input and waits for its end. The first line it
@@ -407,15 +411,26 @@ fn judgement(status: ExitStatus, said: Option<String>) -> Judgement {
     }
 }
 
-/// A command line handed to the platform's shell.
-fn shell(command_line: &str) -> tokio::process::Command {
-    #[cfg(windows)]
-    let (program, flag) = ("cmd", "/C");
-    #[cfg(not(windows))]
-    let (program, flag) = ("sh", "-c");
-    let mut command = tokio::process::Command::new(program);
-    command.arg(flag).arg(command_line);
-    command
+/// A command line for the shell that the `bash` tool uses, which runs in
+/// `folder`.
+#[cfg(not(windows))]
+#[allow(clippy::unnecessary_wraps)]
+fn shell(line: &str, folder: Option<&Path>) -> io::Result<tokio::process::Command> {
+    let mut command = tokio::process::Command::new("sh");
+    command.arg("-c").arg(line);
+    if let Some(folder) = folder {
+        command.current_dir(folder);
+    }
+    Ok(command)
+}
+
+/// A command line for the shell that the `bash` tool uses, which runs in
+/// `folder`.
+#[cfg(windows)]
+fn shell(line: &str, folder: Option<&Path>) -> io::Result<tokio::process::Command> {
+    let bash = crate::git_bash::here(folder)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, crate::git_bash::MISSING))?;
+    Ok(crate::git_bash::running(&bash, line, folder))
 }
 
 #[cfg(test)]

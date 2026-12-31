@@ -99,6 +99,8 @@ pub mod extract;
 pub mod facade;
 pub mod fips;
 pub mod first_model;
+#[cfg(any(windows, test))]
+mod git_bash;
 mod heap;
 pub mod input;
 pub mod instructions;

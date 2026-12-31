@@ -350,7 +350,9 @@ pub(super) fn beside(file: &Path, name: &str) -> Option<PathBuf> {
     let inside = name
         .components()
         .all(|part| matches!(part, Component::Normal(_) | Component::CurDir));
-    inside.then(|| file.with_file_name(name))
+    // Put together again with the system's own separator, for the person who
+    // reads the path.
+    inside.then(|| file.with_file_name(name.components().collect::<PathBuf>()))
 }
 
 /// A finished trial and the case it belongs to, by position in the dataset.

@@ -1,6 +1,7 @@
 //! Bash command execution built-in tool.
 //!
-//! Executes shell commands with timeout and output capture.
+//! Executes shell commands with timeout and output capture. On Windows the
+//! shell is the bash that Git for Windows brings.
 
 use crate::tools::{ToolConfig, ToolError, ToolExecutionFuture, ToolExecutorTrait};
 use acton_sandbox::RunningCommand;
@@ -193,6 +194,27 @@ impl BashTool {
     }
 }
 
+/// The bash of this system, asked to run `command` in `folder`.
+#[cfg(not(windows))]
+#[allow(clippy::unnecessary_wraps)]
+fn bash_running(command: &str, folder: Option<&Path>) -> Result<Command, ToolError> {
+    let mut bash = Command::new("bash");
+    bash.arg("-c").arg(command);
+    if let Some(folder) = folder {
+        bash.current_dir(folder);
+    }
+    Ok(bash)
+}
+
+/// Git's bash, asked to run `command` in `folder`.
+#[cfg(windows)]
+fn bash_running(command: &str, folder: Option<&Path>) -> Result<Command, ToolError> {
+    use crate::git_bash;
+    let bash = git_bash::here(folder)
+        .ok_or_else(|| ToolError::execution_failed("bash", git_bash::MISSING))?;
+    Ok(git_bash::running(&bash, command, folder))
+}
+
 /// Whether a command's errors say the system refused it something.
 fn was_refused(stderr: &str) -> bool {
     stderr.contains("Permission denied") || stderr.contains("Operation not permitted")
@@ -257,16 +279,10 @@ impl ToolExecutorTrait for BashTool {
             };
 
             // Build the command
-            let mut cmd = Command::new("bash");
-            cmd.arg("-c")
-                .arg(&args.command)
-                .stdout(Stdio::piped())
+            let mut cmd = bash_running(&args.command, working_dir.as_deref())?;
+            cmd.stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .stdin(Stdio::null());
-
-            if let Some(ref cwd) = working_dir {
-                cmd.current_dir(cwd);
-            }
             for name in &withheld_env {
                 cmd.env_remove(name);
             }
@@ -371,9 +387,7 @@ impl ToolExecutorTrait for BashTool {
 mod tests {
     use super::*;
 
-    // The spawning tests need a real POSIX bash on PATH, which Windows
-    // does not guarantee (System32 carries a WSL stub named bash.exe).
-    #[cfg(unix)]
+    // On Windows these need Git for Windows, as the tool does.
     #[tokio::test]
     async fn bash_simple_command() {
         let tool = BashTool::new();
@@ -410,7 +424,6 @@ mod tests {
         assert!(stdout.contains("home=set"), "{stdout}");
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn bash_with_stderr() {
         let tool = BashTool::new();
@@ -425,7 +438,6 @@ mod tests {
         assert!(result["stderr"].as_str().unwrap().contains("error"));
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn bash_exit_code() {
         let tool = BashTool::new();
@@ -440,7 +452,6 @@ mod tests {
         assert_eq!(result["exit_code"], 42);
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn bash_with_cwd() {
         let dir = tempfile::TempDir::new().unwrap();
@@ -460,7 +471,6 @@ mod tests {
         assert!(stdout.contains(dir.path().file_name().unwrap().to_str().unwrap()));
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn bash_timeout() {
         let tool = BashTool::with_timeouts(1, 5); // 1 second timeout
@@ -473,6 +483,20 @@ mod tests {
 
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("timed out"));
+    }
+
+    #[tokio::test]
+    async fn a_command_reaches_bash_as_it_was_written() {
+        let folder = tempfile::tempdir().unwrap();
+        // A resolved path, which on Windows begins in a way of its own.
+        let root = folder.path().canonicalize().unwrap();
+        let tool = BashTool::new().with_root(root);
+        let command =
+            "# \"both\" 'kinds'\nprintf '%s|' \"a  b\" 'c\\d' \"e\\\"f\" *.none > said\ncat said";
+        let result = tool.execute(json!({ "command": command })).await.unwrap();
+
+        assert_eq!(result["stdout"], "a  b|c\\d|e\"f|*.none|", "{result}");
+        assert!(folder.path().join("said").is_file());
     }
 
     #[cfg(unix)]
