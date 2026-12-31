@@ -21,6 +21,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::time::Duration;
 
+use acton_ai::prelude::*;
 use acton_ai::tools::sandbox::{
     HardeningMode, ProcessSandbox, ProcessSandboxConfig, ProcessSandboxFactory, Sandbox,
     SandboxFactory,
@@ -127,6 +128,63 @@ async fn a_directory_outside_the_ruleset_is_unwritable_until_it_is_declared() {
         "declaring the directory must make the write land: {allowed}"
     );
     assert!(target.exists(), "the file the child touched must be there");
+}
+
+/// The sandbox a runtime makes for its tools has the folders they also read.
+#[tokio::test]
+async fn a_command_reads_a_folder_the_tools_also_read_and_does_not_write_there() {
+    // Returns at once here. A program says with it that it can be a child.
+    acton_ai::tools::sandbox::process::runner::run_if_sandbox_child();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let base = dir.path().canonicalize().expect("canonical");
+    let (shop, client) = (base.join("shop"), base.join("client"));
+    for folder in [&shop, &client] {
+        fs::create_dir(folder).expect("a folder");
+    }
+    let page = client.join("page.ts");
+    fs::write(&page, "words").expect("a page");
+    let ai = ActonAI::builder()
+        .app_name("also-reads")
+        .provider(ProviderConfig::openai_compatible(
+            "http://127.0.0.1:9",
+            "unused",
+        ))
+        .workspace(&shop)
+        .with_builtins()
+        .with_process_sandbox_config(
+            ProcessSandboxConfig::new().with_hardening(HardeningMode::BestEffort),
+        )
+        .tools_also_read(&client)
+        .launch()
+        .await
+        .expect("it launches");
+    let config = ai.sandbox_config().expect("a sandbox").clone();
+    let sandbox = ProcessSandboxFactory::with_exe(acton_ai_binary(), config)
+        .expect("the binary is there")
+        .create()
+        .await
+        .expect("sandbox create");
+
+    let probe = base.join("page.ts");
+    fs::write(&probe, "beside").expect("a file beside them");
+    if succeeded(&run(sandbox.as_ref(), &format!("cat {}", probe.display())).await) {
+        eprintln!("skipping: this kernel does not enforce landlock, so nothing is confined");
+        return;
+    }
+    let read = run(sandbox.as_ref(), &format!("cat {}", page.display())).await;
+    assert_eq!(stdout(&read), "words");
+    let new = client.join("new.ts");
+    for command in [
+        format!("touch {}", new.display()),
+        format!("echo other > {}", page.display()),
+        format!("rm {}", page.display()),
+    ] {
+        let refused = run(sandbox.as_ref(), &command).await;
+        assert!(!succeeded(&refused), "{command}: {refused}");
+    }
+    assert!(!new.exists());
+    assert_eq!(fs::read_to_string(&page).expect("still there"), "words");
+    ai.shutdown().await.expect("it stops");
 }
 
 /// A path list the operator got wrong should fail as a configuration error

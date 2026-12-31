@@ -364,12 +364,14 @@ for notice in runtime.safeguards().notices {
 | ChatGPT sign-ins: the ones `sign_in_folders()` lists and each `sign_in` | Closed | Closed by the sandbox on Linux. Elsewhere, or with the sandbox off, each command is asked about when the folder is inside the one the tools work in. |
 | What the person agreed to, and each `own_files` | Closed | Can be read. Can be changed where the sandbox lets a command write. |
 | The `config.toml` of `acton-ai` and its desktop app, and each `settings_file` | Can be read, can't be changed | The same |
+| Each folder of `also_reads` | Can be read, can't be changed | The sandbox on Linux keeps them from changing it. Elsewhere, or with the sandbox off, only the question before a command does. |
 
 - **Keep keys in the environment.** The model can read a configuration file, so name a key's variable with `api_key_env` instead of writing the key there.
 - **`approval = "auto"`** in the file doesn't count unless you call `follow_auto()`. Until then the desk asks.
 - **A job, an evaluation or a service** adds `unattended()`. The same folders are closed. With a person there, a sign-in that could still be made during the chat counts as if it were there already, because an "always" given now would outlive it. `unattended()` leaves that out.
 - **A chat without tools** starts with `SafeStart::without_tools()`. It leaves out the file's sandbox, tool rules, MCP servers and skills.
 - **`own_files` never closes the folder the tools work in.** A folder of yours that holds it stays open, and `safeguards().left_open` names it. The sign-ins, the answers and the settings in it stay closed to the file tools. Only the sign-ins are closed to a shell command, which can change the others there.
+- **`also_reads(folder)`** lets the tools read a second folder, such as the repository of the client while the work is on the server. They take whole paths there. The model isn't told of the folder, so name it in your prompt. What is closed stays closed in it too: `.env` files, sign-ins and your `own_files`. A folder that isn't there at the launch is left out, and `safeguards().also_read` names the others.
 - **`runtime.safeguards()`** says what came of it: what keeps a command in, whether every command is asked about, and which paths are closed. With a hook of your own from `ask`, look at `shell_each_time` and don't offer an "always" for the shell when it is set. The desk is told by itself.
 - **`WorkFolder::of(folder)`** says whether a folder is the home folder, the root, or one a sign-in is kept in, so that you can ask before you give a model tools there.
 

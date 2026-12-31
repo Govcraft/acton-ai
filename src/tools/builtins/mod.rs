@@ -165,6 +165,17 @@ pub(crate) fn scoped_validator(root: Option<&std::path::PathBuf>) -> PathValidat
     })
 }
 
+/// The [`scoped_validator`] of a tool that only reads, and does so in the
+/// folders of `also_read` too. A tool that writes is never given those, so
+/// it refuses them as it refuses every other place.
+pub(crate) fn reading_validator(
+    root: Option<&std::path::PathBuf>,
+    also_read: &[std::path::PathBuf],
+) -> PathValidator {
+    let folders = also_read.iter().cloned();
+    folders.fold(scoped_validator(root), PathValidator::with_allowed_root)
+}
+
 /// What to tell the model when a command or a write is refused in a session
 /// whose folder holds a kept-out one, such as a home folder with a sign-in in it.
 ///
@@ -309,19 +320,54 @@ pub fn confined_executor(
     root: Option<&std::path::Path>,
     kept_out: &[std::path::PathBuf],
 ) -> Option<BoxedToolExecutor> {
-    shielded_executor(name, root, kept_out, &[], &[])
+    let reach = Reach {
+        kept_out,
+        ..Reach::default()
+    };
+    reaching_executor(name, root, reach)
 }
 
-/// What [`confined_executor`] gives, with a file tool that refuses the
-/// `shielded` folders too, and changes nothing in the `unwritable` ones.
-/// The shell is given nothing of those: it can reach them.
-pub(crate) fn shielded_executor(
+/// What the file tools of a runtime may touch beside the folder they work
+/// in, and what they may not.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Reach<'a> {
+    /// Folders that no tool may read or change.
+    pub(crate) kept_out: &'a [std::path::PathBuf],
+    /// The same for the file tools alone. The shell can reach them.
+    pub(crate) shielded: &'a [std::path::PathBuf],
+    /// What the file tools may read and not change, where they can reach it.
+    pub(crate) unwritable: &'a [std::path::PathBuf],
+    /// Folders that the file tools read too, wherever they lie.
+    pub(crate) also_read: &'a [std::path::PathBuf],
+}
+
+impl Reach<'_> {
+    /// Whether there is nothing to it but the folder the tools work in.
+    pub(crate) fn is_plain(&self) -> bool {
+        let all = [
+            self.kept_out,
+            self.shielded,
+            self.unwritable,
+            self.also_read,
+        ];
+        all.iter().all(|paths| paths.is_empty())
+    }
+}
+
+/// What [`confined_executor`] gives, with file tools that hold to all of
+/// `reach`.
+pub(crate) fn reaching_executor(
     name: &str,
     root: Option<&std::path::Path>,
-    kept_out: &[std::path::PathBuf],
-    shielded: &[std::path::PathBuf],
-    unwritable: &[std::path::PathBuf],
+    reach: Reach<'_>,
 ) -> Option<BoxedToolExecutor> {
+    let Reach {
+        kept_out,
+        shielded,
+        unwritable,
+        also_read,
+    } = reach;
+    let also_read = also_read.to_vec();
     let kept = kept_out.to_vec();
     let both = [kept_out, shielded].concat();
     /// Builds one tool with its root and the folders it is kept out of.
@@ -335,7 +381,9 @@ pub(crate) fn shielded_executor(
         }};
     }
     match name {
-        "read_file" => confined!(ReadFileTool::new().with_kept_out(both)),
+        "read_file" => confined!(ReadFileTool::new()
+            .with_kept_out(both)
+            .with_also_read(also_read)),
         "write_file" => confined!(WriteFileTool::new()
             .with_kept_out(kept)
             .with_shielded(shielded.to_vec())
@@ -344,9 +392,15 @@ pub(crate) fn shielded_executor(
             .with_kept_out(kept)
             .with_shielded(shielded.to_vec())
             .with_unwritable(unwritable.to_vec())),
-        "list_directory" => confined!(ListDirectoryTool::new().with_kept_out(both)),
-        "glob" => confined!(GlobTool::new().with_kept_out(both)),
-        "grep" => confined!(GrepTool::new().with_kept_out(both)),
+        "list_directory" => confined!(ListDirectoryTool::new()
+            .with_kept_out(both)
+            .with_also_read(also_read)),
+        "glob" => confined!(GlobTool::new()
+            .with_kept_out(both)
+            .with_also_read(also_read)),
+        "grep" => confined!(GrepTool::new()
+            .with_kept_out(both)
+            .with_also_read(also_read)),
         "bash" => confined!(BashTool::new().with_kept_out(kept)),
         _ => None,
     }

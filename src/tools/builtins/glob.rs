@@ -24,6 +24,8 @@ pub struct GlobTool {
     root: Option<PathBuf>,
     /// Folders this tool is kept out of, wherever they lie.
     kept_out: Vec<PathBuf>,
+    /// Folders it reads beside its root.
+    also_read: Vec<PathBuf>,
 }
 
 /// Arguments for the glob tool.
@@ -64,6 +66,14 @@ impl GlobTool {
         self
     }
 
+    /// Has this tool read in `folders` too. A relative path still means one
+    /// in its root.
+    #[must_use]
+    pub fn with_also_read(mut self, folders: Vec<PathBuf>) -> Self {
+        self.also_read = folders;
+        self
+    }
+
     /// The directory this tool is confined to, if any.
     #[must_use]
     pub fn root(&self) -> Option<&Path> {
@@ -72,7 +82,8 @@ impl GlobTool {
 
     /// The validator this tool's calls are checked against.
     fn validator(&self) -> PathValidator {
-        super::scoped_validator(self.root.as_ref()).with_kept_out(self.kept_out.clone())
+        super::reading_validator(self.root.as_ref(), &self.also_read)
+            .with_kept_out(self.kept_out.clone())
     }
 
     /// Returns the tool configuration for registration.

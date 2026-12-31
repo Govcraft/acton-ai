@@ -314,6 +314,9 @@ impl Launch {
         for path in &parent.inner.unwritable {
             builder = builder.keep_tools_from_changing(path);
         }
+        for folder in &parent.inner.also_read {
+            builder = builder.tools_also_read(folder);
+        }
         // A shell command that is refused reads nothing. One that runs
         // unasked is held back by the sandbox or not at all.
         builder = builder.shell_asked_each_time(!unasked && !self.has_allowlist());

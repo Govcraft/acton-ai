@@ -113,6 +113,69 @@ async fn the_file_tools_keep_to_what_is_left_open() {
     ai.shutdown().await.unwrap();
 }
 
+/// A second repository, say. What is closed in the workspace is closed
+/// there too.
+#[tokio::test]
+async fn the_tools_read_another_folder_and_change_nothing_in_it() {
+    let (_home, home, sign_in) = home();
+    let (shop, client) = (home.join("shop"), home.join("client"));
+    for folder in [&shop, &client.join("src"), &client.join("own"), &sign_in] {
+        std::fs::create_dir_all(folder).unwrap();
+    }
+    let (page, secret) = (client.join("src/page.ts"), client.join(".env"));
+    let (own, token) = (client.join("own/chats.db"), sign_in.join("account.json"));
+    let beside = home.join("beside.txt");
+    for file in [&page, &secret, &own, &token, &beside] {
+        std::fs::write(file, "words").unwrap();
+    }
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&beside, client.join("link.txt")).unwrap();
+    let start = SafeStart::new(&shop)
+        .ask(yes)
+        .sign_in(&sign_in)
+        .own_files(client.join("own"))
+        .also_reads(&client)
+        .also_reads(home.join("moved-away"));
+    let ai = started(unsandboxed(""), start).await.expect("it starts");
+    assert_eq!(ai.safeguards().also_read, std::slice::from_ref(&client));
+
+    let read = call(&ai, "read_file", json!({"path": page})).await;
+    assert!(read.expect("it reads")["content"]
+        .to_string()
+        .contains("words"));
+    for (tool, asked) in [
+        ("list_directory", json!({"path": client})),
+        ("glob", json!({"pattern": "**/*.ts", "path": client})),
+        ("grep", json!({"pattern": "words", "path": client})),
+    ] {
+        let found = call(&ai, tool, asked).await.expect("it looks").to_string();
+        assert!(found.contains(if tool == "list_directory" {
+            "src"
+        } else {
+            "page.ts"
+        }));
+        assert!(
+            !found.contains("chats.db") && !found.contains("beside"),
+            "{found}"
+        );
+    }
+    for file in [&secret, &own, &token, &beside, &client.join("link.txt")] {
+        let read = call(&ai, "read_file", json!({"path": file})).await;
+        assert!(read.is_err(), "{}: {read:?}", file.display());
+    }
+
+    let new = client.join("new.ts");
+    let refused = call(&ai, "write_file", json!({"path": new, "content": "new"})).await;
+    let refused = refused.unwrap_err();
+    // It says where the tool may write.
+    assert!(refused.contains(&shop.display().to_string()), "{refused}");
+    let edit = json!({"path": page, "old_string": "words", "new_string": "others"});
+    assert!(call(&ai, "edit_file", edit).await.is_err());
+    assert!(!new.exists());
+    assert_eq!(std::fs::read_to_string(&page).unwrap(), "words");
+    ai.shutdown().await.unwrap();
+}
+
 /// Also where an application says itself which folder the skills are in.
 #[tokio::test]
 async fn the_file_tools_leave_the_skills_a_runtime_reads_as_they_are() {

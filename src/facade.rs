@@ -214,6 +214,8 @@ pub(crate) struct ActonAIInner {
     pub(crate) shielded: Vec<PathBuf>,
     /// Files and folders the file tools may read and not change.
     pub(crate) unwritable: Vec<PathBuf>,
+    /// Folders the file tools read beside the workspace.
+    pub(crate) also_read: Vec<PathBuf>,
     /// The application's own folders that hold the workspace, and so could
     /// not be shielded.
     pub(crate) left_open: Vec<PathBuf>,
@@ -354,6 +356,18 @@ pub(crate) struct ActonAIInner {
     pub(crate) audit_config: Option<crate::audit::AuditConfig>,
     /// Whether the runtime has been shut down
     pub(crate) is_shutdown: AtomicBool,
+}
+
+impl ActonAIInner {
+    /// What the file tools may touch beside the folder they work in.
+    fn reach(&self) -> crate::tools::builtins::Reach<'_> {
+        crate::tools::builtins::Reach {
+            kept_out: &self.kept_out,
+            shielded: &self.shielded,
+            unwritable: &self.unwritable,
+            also_read: &self.also_read,
+        }
+    }
 }
 
 /// The checkpoint store a launched runtime owns, or shares with the one it
@@ -2054,15 +2068,10 @@ impl ActonAI {
     pub fn builtin_executor(&self, name: &str) -> Option<crate::tools::builtins::BuiltinExecutor> {
         let builtins = self.inner.builtins.as_ref()?;
         let config = builtins.get_config(name)?;
-        let (kept_out, shielded) = (&self.inner.kept_out, &self.inner.shielded);
-        let unwritable = &self.inner.unwritable;
-        let confined = if [kept_out, shielded, unwritable]
-            .iter()
-            .all(|paths| paths.is_empty())
-        {
-            None
-        } else {
-            crate::tools::builtins::shielded_executor(name, None, kept_out, shielded, unwritable)
+        let reach = self.inner.reach();
+        let confined = match reach.is_plain() {
+            true => None,
+            false => crate::tools::builtins::reaching_executor(name, None, reach),
         };
         let executor = match self.shell_without_keys(name, None).or(confined) {
             Some(shell) => Arc::new(shell),
@@ -2092,6 +2101,10 @@ impl ActonAI {
     /// against `root`, and a sandboxed tool carries `root` into the child, so
     /// the two cannot enforce different boundaries.
     ///
+    /// The tools that only read reach the folders of
+    /// [`tools_also_read`](ActonAIBuilder::tools_also_read) as well, whatever
+    /// `root` is.
+    ///
     /// Tools with no filesystem reach (`calculate`, `web_fetch`, …) are
     /// returned unchanged.
     ///
@@ -2106,13 +2119,7 @@ impl ActonAI {
         let builtins = self.inner.builtins.as_ref()?;
         let config = builtins.get_config(name)?;
         let executor = match self.shell_without_keys(name, Some(root)).or_else(|| {
-            crate::tools::builtins::shielded_executor(
-                name,
-                Some(root),
-                &self.inner.kept_out,
-                &self.inner.shielded,
-                &self.inner.unwritable,
-            )
+            crate::tools::builtins::reaching_executor(name, Some(root), self.inner.reach())
         }) {
             Some(scoped) => Arc::new(scoped),
             None => builtins.get_executor(name)?,
@@ -3051,6 +3058,8 @@ pub struct ActonAIBuilder {
     shielded: Vec<PathBuf>,
     /// Files and folders the file tools may read and not change.
     unwritable: Vec<PathBuf>,
+    /// Folders the file tools read beside the workspace.
+    also_read: Vec<PathBuf>,
     /// What [`safe_start`](Self::safe_start) leaves for launch.
     pub(crate) start: crate::safe_defaults::AtLaunch,
     /// Audit settings set programmatically with [`audit`](Self::audit).
@@ -4001,6 +4010,32 @@ impl ActonAIBuilder {
     #[must_use]
     pub fn keep_tools_from_changing(mut self, path: impl Into<PathBuf>) -> Self {
         self.unwritable.push(path.into());
+        self
+    }
+
+    /// Has the built-in tools read in `folder` too, and change nothing
+    /// there: a second repository that the work in the
+    /// [`workspace`](Self::workspace) depends on, say.
+    ///
+    /// `read_file`, `list_directory`, `glob` and `grep` take a whole path in
+    /// it. `write_file` and `edit_file` refuse one, as they refuse every
+    /// path outside the workspace. The sandbox lets a command read there and
+    /// not write. Without the sandbox, or on a system where it can't hold a
+    /// command back, only the question before each command keeps it from
+    /// writing there.
+    ///
+    /// A folder inside the workspace is one the tools can change anyway.
+    ///
+    /// It opens nothing that is closed in the workspace: a file such as
+    /// `.env`, a sign-in, the application's own files. The model isn't told
+    /// of the folder, so say in the prompt where it is and what it holds.
+    ///
+    /// A folder that isn't there at the launch is left out.
+    /// [`Safeguards::also_read`](crate::safe_defaults::Safeguards::also_read)
+    /// names those that count.
+    #[must_use]
+    pub fn tools_also_read(mut self, folder: impl Into<PathBuf>) -> Self {
+        self.also_read.push(folder.into());
         self
     }
 
@@ -5854,6 +5889,15 @@ impl ActonAIBuilder {
             }
         }
 
+        // Resolved once, as the workspace is.
+        let mut also_read: Vec<PathBuf> = std::mem::take(&mut self.also_read)
+            .iter()
+            .filter_map(|folder| folder.canonicalize().ok())
+            .filter(|folder| folder.is_dir())
+            .collect();
+        also_read.sort();
+        also_read.dedup();
+
         // No tool may read the folder a sign-in is kept in. The file tools
         // refuse it by name, and the sandbox grants its child everything
         // around it. Whether that holds here is checked below, once there
@@ -5863,7 +5907,8 @@ impl ActonAIBuilder {
         kept_out.sort();
         kept_out.dedup();
         let within_reach = {
-            let reach = tool_reach(workspace.as_deref());
+            let mut reach = tool_reach(workspace.as_deref());
+            reach.extend(also_read.iter().cloned());
             // One that does not exist holds nothing a command could read.
             kept_out
                 .iter()
@@ -5889,6 +5934,7 @@ impl ActonAIBuilder {
             cfg.kept_out_paths.extend(kept_out.iter().cloned());
             cfg.shielded_paths.extend(shielded.iter().cloned());
             cfg.unwritable_paths.extend(unwritable.iter().cloned());
+            cfg.read_exec_paths.extend(also_read.iter().cloned());
         }
 
         // Initialize sandbox if configured.
@@ -6560,6 +6606,7 @@ impl ActonAIBuilder {
                 kept_out,
                 shielded,
                 unwritable,
+                also_read,
                 left_open,
                 confinement,
                 safeguard_notices,
