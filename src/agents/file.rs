@@ -6,17 +6,16 @@
 //! Comments, blank lines and settings that are not known here stay.
 
 use std::fmt;
-use std::ops::Range;
 
 use serde::{Deserialize, Serialize};
-use serde_yaml::{Mapping, Value};
+use serde_yaml::Value;
 
 use crate::config::conversation::{ConversationSettings, Finds};
+use crate::front_matter::{self, is_line, is_same_text, scalar, NoSettings, Parts};
 use crate::llm::ReasoningEffort;
 use crate::providers::ProviderInfo;
 use crate::types::AgentFileId;
 
-const FENCE: &str = "---";
 const NAME: &str = "name";
 const DESCRIPTION: &str = "description";
 const PROVIDER: &str = "provider";
@@ -140,13 +139,7 @@ impl AgentFile {
                 (None, _) => None,
             },
             instructions: parts.instructions().to_string(),
-            unknown: settings
-                .iter()
-                .map(|(name, _)| match name {
-                    Value::String(name) => name.clone(),
-                    other => format!("{other:?}"),
-                })
-                .collect(),
+            unknown: front_matter::names_in(&settings),
         };
         agent.check().map_err(|kind| {
             let line = kind.setting().and_then(|name| parts.line_of(name));
@@ -161,12 +154,8 @@ impl AgentFile {
     ///
     /// When something in it can't be, such as a name with a space.
     pub fn to_text(&self) -> Result<String, AgentFileError> {
-        let settings: String = KNOWN
-            .into_iter()
-            .filter_map(|name| Some(format!("{name}: {}\n", self.written(name)?)))
-            .collect();
-        let text = format!("{FENCE}\n{settings}{FENCE}\n{}", self.body("\n"));
-        self.read_back(text)
+        let settings = KNOWN.map(|name| (name, self.written(name)));
+        self.read_back(front_matter::new_file(settings, &self.instructions))
     }
 
     /// `text` with this agent in it: what a form saves over the file that it
@@ -182,20 +171,12 @@ impl AgentFile {
         // One that sets no name is called after its file, which is renamed.
         let was = Self::parse(text, &self.name)?;
         let parts = Parts::of(text)?;
-        let line_end = if text.contains("\r\n") { "\r\n" } else { "\n" };
-        let mut settings = parts.settings.to_string();
-        for name in KNOWN {
-            let now = self.written(name);
-            if now != was.written(name) {
-                set(&mut settings, name, now.as_deref(), line_end);
-            }
-        }
-        let body = if self.instructions.trim() == was.instructions {
-            parts.body.to_string()
-        } else {
-            self.body(line_end)
-        };
-        self.read_back(format!("{}{settings}{}{body}", parts.open, parts.close))
+        let changed = KNOWN.map(|name| (name, self.written(name)));
+        let changed = changed.into_iter();
+        let changed = changed.filter(|(name, now)| *now != was.written(name));
+        let has_others = self.instructions.trim() != was.instructions;
+        let body = has_others.then_some(self.instructions.as_str());
+        self.read_back(parts.with(&KNOWN, changed, body))
     }
 
     /// Names this version of the agent. It is made of all that the file says
@@ -255,8 +236,7 @@ impl AgentFile {
         self.check().map_err(AgentFileError::from)?;
         let same = Self::parse(&text, &self.name).is_ok_and(|read| {
             // A line ends as the others in the file do.
-            let instructions =
-                lines(&read.instructions, "\n") == lines(self.instructions.trim(), "\n");
+            let instructions = is_same_text(&read.instructions, &self.instructions);
             // What is not known stays, whatever the form made of it.
             let agent = Self {
                 instructions: read.instructions.clone(),
@@ -279,18 +259,8 @@ impl AgentFile {
             DESCRIPTION => Some(scalar(&self.description)),
             PROVIDER => self.provider.as_deref().map(scalar),
             EFFORT => self.effort.map(|effort| scalar(effort.as_str())),
-            TOOLS => self.tools.as_ref().map(|tools| {
-                let tools: Vec<_> = tools.iter().map(|tool| scalar(tool)).collect();
-                format!("[{}]", tools.join(", "))
-            }),
+            TOOLS => self.tools.as_deref().map(front_matter::list),
             _ => None,
-        }
-    }
-
-    fn body(&self, line_end: &str) -> String {
-        match self.instructions.trim() {
-            "" => String::new(),
-            instructions => format!("{}{line_end}", lines(instructions, line_end)),
         }
     }
 
@@ -347,29 +317,6 @@ fn is_tool(name: &str) -> bool {
     !name.is_empty() && name.chars().all(fits)
 }
 
-fn is_line(text: &str) -> bool {
-    !text.chars().any(char::is_control)
-}
-
-/// `text` with `line_end` after every line but the last.
-fn lines(text: &str, line_end: &str) -> String {
-    text.lines().collect::<Vec<_>>().join(line_end)
-}
-
-/// Text as YAML writes it in a line, in quotes only where it needs them.
-fn scalar(text: &str) -> String {
-    let plain = serde_yaml::to_string(text).unwrap_or_default();
-    let plain = plain.trim_end();
-    // In a list, and beside a comment, these end a text without quotes.
-    let is_safe = !plain.contains(['\n', ',', '[', ']', '{', '}', '#']);
-    if is_safe || plain.starts_with(['"', '\'']) && !plain.contains('\n') {
-        plain.to_string()
-    } else {
-        // JSON's strings are YAML's as well.
-        serde_json::Value::from(text).to_string()
-    }
-}
-
 // =============================================================================
 // Reading a setting
 // =============================================================================
@@ -386,12 +333,7 @@ fn one_line(
     value: &Value,
     line: Option<usize>,
 ) -> Result<String, AgentFileError> {
-    match value {
-        // A folded text ends with a line break.
-        Value::String(text) => Ok(text.trim().to_string()),
-        Value::Number(number) => Ok(number.to_string()),
-        _ => Err(wrong(setting, Expects::Line, line)),
-    }
+    front_matter::line_in(value).ok_or_else(|| wrong(setting, Expects::Line, line))
 }
 
 fn effort(value: &Value, line: Option<usize>) -> Result<ReasoningEffort, AgentFileError> {
@@ -402,189 +344,11 @@ fn effort(value: &Value, line: Option<usize>) -> Result<ReasoningEffort, AgentFi
     level.ok_or_else(|| wrong(EFFORT, Expects::Effort, line))
 }
 
-/// A list, or names in one line with commas between them, as other programs
-/// write it.
 fn tools(value: &Value, line: Option<usize>) -> Result<Vec<String>, AgentFileError> {
-    let refused = || wrong(TOOLS, Expects::Tools, line);
-    let names: Vec<String> = match value {
-        Value::String(names) => names
-            .split(',')
-            .map(|name| name.trim().to_string())
-            .collect(),
-        Value::Sequence(names) => names
-            .iter()
-            .map(|name| name.as_str().map(|name| name.trim().to_string()))
-            .collect::<Option<_>>()
-            .ok_or_else(refused)?,
-        _ => return Err(refused()),
-    };
-    if names.iter().all(|name| is_tool(name)) {
-        Ok(names)
-    } else {
-        Err(refused())
-    }
-}
-
-// =============================================================================
-// The file's lines
-// =============================================================================
-
-/// The parts of a file, which joined together are the file.
-struct Parts<'a> {
-    /// The first `---` with its line end.
-    open: &'a str,
-    /// The lines between.
-    settings: &'a str,
-    /// The second `---` with its line end.
-    close: &'a str,
-    /// Everything after it.
-    body: &'a str,
-}
-
-impl<'a> Parts<'a> {
-    fn of(text: &'a str) -> Result<Self, AgentFileError> {
-        let is_fence = |line: &str| line.trim_end() == FENCE;
-        let mark = text.len() - text.trim_start_matches('\u{feff}').len();
-        let first = text[mark..].split_inclusive('\n').next().unwrap_or("");
-        if !is_fence(first) {
-            return Err(AgentFileError {
-                line: Some(1),
-                kind: AgentFileErrorKind::NoSettings,
-            });
-        }
-        let start = mark + first.len();
-        let mut at = start;
-        for line in text[start..].split_inclusive('\n') {
-            let end = at + line.len();
-            if is_fence(line) {
-                return Ok(Self {
-                    open: &text[..start],
-                    settings: &text[start..at],
-                    close: &text[at..end],
-                    body: &text[end..],
-                });
-            }
-            at = end;
-        }
-        Err(AgentFileErrorKind::NotClosed.into())
-    }
-
-    fn instructions(&self) -> &'a str {
-        self.body.trim()
-    }
-
-    fn settings(&self) -> Result<Mapping, AgentFileError> {
-        let read: Result<Option<Mapping>, _> = serde_yaml::from_str(self.settings);
-        read.map(Option::unwrap_or_default).map_err(|error| {
-            // The first line of the settings is the second of the file.
-            let reason = error.to_string();
-            let line = error.location().map(|at| at.line());
-            let line = opened_in(&reason).or(line).map(|line| line + 1);
-            // It counts from where the settings begin, which nobody sees.
-            let reason = reason.split(" at line ").next().unwrap_or("").to_string();
-            AgentFileError {
-                line,
-                kind: AgentFileErrorKind::NotReadable { reason },
-            }
-        })
-    }
-
-    /// Which line of the file sets `name`, counted from 1.
-    fn line_of(&self, name: &str) -> Option<usize> {
-        let block = Self::block_in(self.settings, name)?;
-        Some(self.settings[..block.start].lines().count() + 2)
-    }
-
-    /// The lines that set `name`: the one it is in, and those that go on
-    /// with its value.
-    fn block_in(settings: &str, name: &str) -> Option<Range<usize>> {
-        let mut at = 0;
-        let mut found: Option<Range<usize>> = None;
-        for line in settings.split_inclusive('\n') {
-            let end = at + line.len();
-            match &mut found {
-                None => {
-                    let rest = line.strip_prefix(name).map(str::trim_start);
-                    if rest.is_some_and(|rest| rest.starts_with(':')) {
-                        found = Some(at..end);
-                    }
-                }
-                // A list may stand as far out as the name of its setting.
-                Some(block) if line.starts_with([' ', '\t']) || line.starts_with("- ") => {
-                    block.end = end;
-                }
-                // What comes after a blank line or a comment may still
-                // belong to the value, and they do then too.
-                Some(_) if line.trim().is_empty() || line.starts_with('#') => {}
-                Some(_) => break,
-            }
-            at = end;
-        }
-        found
-    }
-}
-
-/// The line in which something was opened that has no end, such as a list
-/// without its `]`. The reader notices that further down, and says both.
-fn opened_in(reason: &str) -> Option<usize> {
-    let (what, opened) = reason.split_once(", while ")?;
-    // Anything else is wrong where it was noticed.
-    let (_, at) = opened.rsplit_once(" at line ")?;
-    let number = at.split_whitespace().next()?;
-    what.contains("expected").then(|| number.parse().ok())?
-}
-
-/// Writes `value` for `name` in the lines `settings`, or takes the setting
-/// out.
-fn set(settings: &mut String, name: &str, value: Option<&str>, line_end: &str) {
-    let block = Parts::block_in(settings, name);
-    let line = |note: &str| match value {
-        Some(value) => format!("{name}: {value}{note}{line_end}"),
-        None => String::new(),
-    };
-    match block {
-        Some(block) => {
-            let was = &settings[block.clone()];
-            let note = if was.trim_end().contains('\n') {
-                ""
-            } else {
-                note_in(was)
-            };
-            let line = line(note);
-            settings.replace_range(block, &line);
-        }
-        None => {
-            // After the settings that come before it in a new file.
-            let before = KNOWN.iter().take_while(|known| **known != name);
-            let after = before
-                .filter_map(|known| Parts::block_in(settings, known))
-                .map(|block| block.end)
-                .max();
-            settings.insert_str(after.unwrap_or(0), &line(""));
-        }
-    }
-}
-
-/// The comment at the end of a line, with the space before it.
-fn note_in(line: &str) -> &str {
-    let line = line.trim_end();
-    let mut quote = None;
-    let mut before = None;
-    for (at, c) in line.char_indices() {
-        match (quote, c) {
-            (None, '#') if before.is_some_and(char::is_whitespace) => {
-                return &line[line[..at].trim_end().len()..];
-            }
-            // A quote opens a text only where the text begins.
-            (None, '"' | '\'') if before.is_none_or(|b| b.is_whitespace() || b == '[') => {
-                quote = Some(c);
-            }
-            (Some(open), _) if c == open && before != Some('\\') => quote = None,
-            _ => {}
-        }
-        before = Some(c);
-    }
-    ""
+    let names = front_matter::list_in(value);
+    names
+        .filter(|names| names.iter().all(|name| is_tool(name)))
+        .ok_or_else(|| wrong(TOOLS, Expects::Tools, line))
 }
 
 // =============================================================================
@@ -659,6 +423,22 @@ impl AgentFileErrorKind {
 impl From<AgentFileErrorKind> for AgentFileError {
     fn from(kind: AgentFileErrorKind) -> Self {
         Self { line: None, kind }
+    }
+}
+
+impl From<NoSettings> for AgentFileError {
+    fn from(why: NoSettings) -> Self {
+        match why {
+            NoSettings::NoBeginning => Self {
+                line: Some(1),
+                kind: AgentFileErrorKind::NoSettings,
+            },
+            NoSettings::NoEnd => AgentFileErrorKind::NotClosed.into(),
+            NoSettings::NotReadable { line, reason } => Self {
+                line,
+                kind: AgentFileErrorKind::NotReadable { reason },
+            },
+        }
     }
 }
 

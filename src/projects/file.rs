@@ -1,0 +1,573 @@
+//! What a project's file says, and how to change it without losing the rest.
+
+use std::fmt;
+use std::path::{Path, PathBuf};
+
+use serde_yaml::Value;
+
+use crate::agents::is_name;
+use crate::front_matter::{self, is_line, is_same_text, scalar, NoSettings, Parts};
+
+const NAME: &str = "name";
+const GOAL: &str = "goal";
+const FOLDERS: &str = "folders";
+const TEAM: &str = "team";
+const PROVIDERS: &str = "providers";
+const TASKS_AT_ONCE: &str = "tasks_at_once";
+const WORKTREES: &str = "worktrees";
+/// Every setting that is known here, in the order a new file gets them.
+const KNOWN: [&str; 7] = [
+    NAME,
+    GOAL,
+    FOLDERS,
+    TEAM,
+    PROVIDERS,
+    TASKS_AT_ONCE,
+    WORKTREES,
+];
+
+/// The most characters of a name, which stands in lists.
+const MOST_IN_A_NAME: usize = 100;
+/// The most characters of a goal, which every agent is told.
+const MOST_IN_A_GOAL: usize = 1024;
+/// The most tasks that one project may have at work.
+const MOST_AT_ONCE: u8 = 16;
+
+/// What a project is, as its file says.
+///
+/// ```
+/// use acton_ai::projects::ProjectFile;
+///
+/// let text = "---
+/// name: stats-lib 1.0
+/// folders: [~/code/stats-lib]
+/// providers: [local] # nothing leaves this machine
+/// ---
+/// One change for each pull request.
+/// ";
+/// let mut project = ProjectFile::parse(text, "stats-lib")?;
+/// assert!(project.may_be_seen_by("local"));
+/// assert!(!project.may_be_seen_by("chatgpt"));
+///
+/// project.goal = Some("Ship 1.0.".to_string());
+/// let changed = project.written_into(text)?;
+/// assert!(changed.contains("name: stats-lib 1.0\ngoal: Ship 1.0.\n"));
+/// assert!(changed.contains("# nothing leaves this machine\n"));
+/// # Ok::<(), acton_ai::projects::ProjectFileError>(())
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ProjectFile {
+    /// What the person calls it.
+    pub name: String,
+    /// What it is for, in a line. Whoever works on it is told.
+    pub goal: Option<String>,
+    /// The folders it is about, as they are written, with `~` for the home
+    /// folder. See [`folders_at`](Self::folders_at). The first is the one
+    /// that work begins in.
+    pub folders: Vec<PathBuf>,
+    /// The agents that work on it, by name. `None` for all that there are.
+    pub team: Option<Vec<String>>,
+    /// The providers that may see it, by their names in the configuration.
+    /// `None` for all that there are. See
+    /// [`may_be_seen_by`](Self::may_be_seen_by).
+    pub providers: Option<Vec<String>>,
+    /// How many tasks may be at work at the same time, from 1 to 16. `None`
+    /// leaves it to the application.
+    pub tasks_at_once: Option<u8>,
+    /// Whether each task that changes files gets a
+    /// [worktree](crate::worktrees) of its own. It does unless the file says
+    /// `worktrees: false`.
+    pub worktrees: bool,
+    /// What everybody who works on it is told.
+    pub instructions: String,
+    /// The settings in the file that mean nothing here, by name. They stay
+    /// in the file. A front end says that they have no effect, since
+    /// somebody wrote them to have one.
+    pub unknown: Vec<String>,
+}
+
+impl ProjectFile {
+    /// A project that has nothing but a name yet.
+    #[must_use]
+    pub fn new(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            goal: None,
+            folders: Vec::new(),
+            team: None,
+            providers: None,
+            tasks_at_once: None,
+            worktrees: true,
+            instructions: String::new(),
+            unknown: Vec::new(),
+        }
+    }
+
+    /// Reads the text of a file. `called` is the name of a project whose
+    /// file sets none: the file's own, without `.md`.
+    ///
+    /// # Errors
+    ///
+    /// Says what is wrong, and in which line when that is known.
+    pub fn parse(text: &str, called: &str) -> Result<Self, ProjectFileError> {
+        let parts = Parts::of(text)?;
+        let mut settings = parts.settings()?;
+        let wrong = |setting: &'static str| ProjectFileError {
+            line: parts.line_of(setting),
+            kind: ProjectFileErrorKind::Wrong {
+                setting,
+                takes: takes(setting),
+            },
+        };
+        let mut project = Self::new(called);
+        for setting in KNOWN {
+            let value = settings.remove(setting).filter(|value| !value.is_null());
+            let Some(value) = value else { continue };
+            project
+                .read(setting, &value)
+                .ok_or_else(|| wrong(setting))?;
+        }
+        project.instructions = parts.instructions().to_string();
+        project.unknown = front_matter::names_in(&settings);
+        match project.first_wrong() {
+            Some(setting) => Err(wrong(setting)),
+            None => Ok(project),
+        }
+    }
+
+    /// The text of a new file.
+    ///
+    /// # Errors
+    ///
+    /// When something in it can't be, such as a folder that is no whole path.
+    pub fn to_text(&self) -> Result<String, ProjectFileError> {
+        let settings = KNOWN.map(|name| (name, self.written(name)));
+        self.read_back(front_matter::new_file(settings, &self.instructions))
+    }
+
+    /// `text` with this project in it: what a form saves over the file that
+    /// it was filled from. Only the lines of settings that are different, and
+    /// the instructions when they are, are written anew.
+    ///
+    /// # Errors
+    ///
+    /// When `text` is no project's file, when something in the project can't
+    /// be, or when the settings are laid out in a way that can't be changed
+    /// line by line. The person then changes the text itself.
+    pub fn written_into(&self, text: &str) -> Result<String, ProjectFileError> {
+        // One that sets no name is called after its file, and gets one here
+        // when the person gives it another.
+        let was = Self::parse(text, &self.name)?;
+        let changed = KNOWN.map(|name| (name, self.written(name)));
+        let changed = changed.into_iter();
+        let changed = changed.filter(|(name, now)| *now != was.written(name));
+        let has_others = self.instructions.trim() != was.instructions;
+        let body = has_others.then_some(self.instructions.as_str());
+        self.read_back(Parts::of(text)?.with(&KNOWN, changed, body))
+    }
+
+    /// The folders as whole paths, for a person whose home folder is `home`.
+    #[must_use]
+    pub fn folders_at(&self, home: &Path) -> Vec<PathBuf> {
+        let folders = self.folders.iter();
+        folders
+            .map(|folder| match folder.strip_prefix("~") {
+                Ok(inside) => home.join(inside),
+                Err(_) => folder.clone(),
+            })
+            .collect()
+    }
+
+    /// Whether what is in the project may be sent to `provider`, by its name
+    /// in the configuration. A further model of a provider, as
+    /// `chatgpt/gpt-6-luna` names one, is that provider's.
+    #[must_use]
+    pub fn may_be_seen_by(&self, provider: &str) -> bool {
+        let entry = provider
+            .split_once('/')
+            .map_or(provider, |(entry, _)| entry);
+        let named = self.providers.as_ref();
+        named.is_none_or(|named| named.iter().any(|it| it == entry || it == provider))
+    }
+
+    /// Whether the agent `name` works on it.
+    #[must_use]
+    pub fn has_on_its_team(&self, name: &str) -> bool {
+        let team = self.team.as_ref();
+        team.is_none_or(|team| team.iter().any(|agent| agent == name))
+    }
+
+    /// Takes over what the file says for `setting`. `None` when that is no
+    /// value of its kind.
+    fn read(&mut self, setting: &str, value: &Value) -> Option<()> {
+        match setting {
+            NAME => self.name = front_matter::line_in(value)?,
+            GOAL => self.goal = Some(front_matter::line_in(value)?),
+            FOLDERS => {
+                // A folder's name can have a comma in it.
+                let folders = match value {
+                    Value::String(one) => vec![one.trim().to_string()],
+                    several => front_matter::list_in(several)?,
+                };
+                self.folders = folders.into_iter().map(PathBuf::from).collect();
+            }
+            TEAM => self.team = Some(front_matter::list_in(value)?),
+            PROVIDERS => self.providers = Some(front_matter::list_in(value)?),
+            TASKS_AT_ONCE => self.tasks_at_once = Some(value.as_u64()?.try_into().ok()?),
+            WORKTREES => self.worktrees = value.as_bool()?,
+            _ => return None,
+        }
+        Some(())
+    }
+
+    /// What the file says for a setting, as it is written there.
+    fn written(&self, setting: &str) -> Option<String> {
+        match setting {
+            NAME => Some(scalar(&self.name)),
+            GOAL => self.goal.as_deref().map(scalar),
+            FOLDERS => {
+                let folders = self.folders.iter().map(|folder| folder.to_string_lossy());
+                let folders: Vec<_> = folders.collect();
+                (!folders.is_empty()).then(|| front_matter::list(&folders))
+            }
+            TEAM => self.team.as_deref().map(front_matter::list),
+            PROVIDERS => self.providers.as_deref().map(front_matter::list),
+            TASKS_AT_ONCE => self.tasks_at_once.map(|most| most.to_string()),
+            WORKTREES => (!self.worktrees).then(|| false.to_string()),
+            _ => None,
+        }
+    }
+
+    /// The first setting that has a value it can't have.
+    fn first_wrong(&self) -> Option<&'static str> {
+        let is_text = |text: &str, most: usize| {
+            !text.trim().is_empty() && text.chars().count() <= most && is_line(text)
+        };
+        let is_folder = |folder: &PathBuf| {
+            let is_whole = folder.is_absolute() || folder.starts_with("~");
+            is_whole && folder.to_str().is_some_and(is_line)
+        };
+        // A name and never an address: where that is, the configuration says.
+        let is_provider = |name: &String| is_text(name, usize::MAX) && !name.contains("://");
+        let agents = self.team.iter().flatten();
+        let providers = self.providers.iter().flatten();
+        let checks = [
+            (NAME, is_text(&self.name, MOST_IN_A_NAME)),
+            (
+                GOAL,
+                (self.goal.as_ref()).is_none_or(|goal| is_text(goal, MOST_IN_A_GOAL)),
+            ),
+            (FOLDERS, self.folders.iter().all(is_folder)),
+            (TEAM, agents.clone().all(|name| is_name(name))),
+            (PROVIDERS, providers.clone().all(is_provider)),
+            (
+                TASKS_AT_ONCE,
+                (self.tasks_at_once).is_none_or(|most| (1..=MOST_AT_ONCE).contains(&most)),
+            ),
+        ];
+        let wrong = checks.into_iter().find(|(_, is_right)| !is_right);
+        wrong.map(|(setting, _)| setting)
+    }
+
+    /// `text`, when it reads as this project.
+    fn read_back(&self, text: String) -> Result<String, ProjectFileError> {
+        if let Some(setting) = self.first_wrong() {
+            let takes = takes(setting);
+            return Err(ProjectFileErrorKind::Wrong { setting, takes }.into());
+        }
+        let is_same = Self::parse(&text, &self.name).is_ok_and(|read| {
+            // A line ends as the others in the file do, and what is not known
+            // stays, whatever the form made of it.
+            is_same_text(&read.instructions, &self.instructions) && {
+                let project = Self {
+                    instructions: read.instructions.clone(),
+                    unknown: read.unknown.clone(),
+                    ..self.clone()
+                };
+                read == project
+            }
+        });
+        match is_same {
+            true => Ok(text),
+            false => Err(ProjectFileErrorKind::LaidOutOtherwise.into()),
+        }
+    }
+}
+
+const fn takes(setting: &str) -> ProjectTakes {
+    match setting.as_bytes() {
+        b"folders" => ProjectTakes::Folders,
+        b"team" => ProjectTakes::Agents,
+        b"providers" => ProjectTakes::Providers,
+        b"tasks_at_once" => ProjectTakes::Number { most: MOST_AT_ONCE },
+        b"worktrees" => ProjectTakes::YesOrNo,
+        _ => ProjectTakes::Line,
+    }
+}
+
+/// Why a text is not a project's file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ProjectFileError {
+    /// The line it is in, counted from 1, when that is known.
+    pub line: Option<usize>,
+    /// What is wrong.
+    pub kind: ProjectFileErrorKind,
+}
+
+/// What is wrong with a project's file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ProjectFileErrorKind {
+    /// It does not begin with a line `---`, so it has no settings.
+    NoSettings,
+    /// The settings do not end: there is no second line `---`.
+    NotClosed,
+    /// The settings can't be read as YAML.
+    NotReadable {
+        /// What the reader said.
+        reason: String,
+    },
+    /// A setting has a value it can't have.
+    Wrong {
+        /// Which one.
+        setting: &'static str,
+        /// What it takes.
+        takes: ProjectTakes,
+    },
+    /// The file can be read, and its settings are laid out in a way that
+    /// can't be changed one by one. The text itself can.
+    LaidOutOtherwise,
+}
+
+/// What a setting of a project takes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ProjectTakes {
+    /// Text in one line, and not too long.
+    Line,
+    /// Whole paths of folders, or paths that begin with `~`.
+    Folders,
+    /// The names of agents.
+    Agents,
+    /// The names of providers in the configuration, and not addresses.
+    Providers,
+    /// A whole number from 1 on.
+    Number {
+        /// The highest.
+        most: u8,
+    },
+    /// `true` or `false`.
+    YesOrNo,
+}
+
+impl From<ProjectFileErrorKind> for ProjectFileError {
+    fn from(kind: ProjectFileErrorKind) -> Self {
+        Self { line: None, kind }
+    }
+}
+
+impl From<NoSettings> for ProjectFileError {
+    fn from(why: NoSettings) -> Self {
+        match why {
+            NoSettings::NoBeginning => Self {
+                line: Some(1),
+                kind: ProjectFileErrorKind::NoSettings,
+            },
+            NoSettings::NoEnd => ProjectFileErrorKind::NotClosed.into(),
+            NoSettings::NotReadable { line, reason } => Self {
+                line,
+                kind: ProjectFileErrorKind::NotReadable { reason },
+            },
+        }
+    }
+}
+
+impl fmt::Display for ProjectTakes {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Line => f.write_str("a short text in one line"),
+            Self::Folders => {
+                f.write_str("a list of folders with their whole paths, such as [~/code/shop]")
+            }
+            Self::Agents => f.write_str("a list of your agents, such as [builder, reviewer]"),
+            Self::Providers => {
+                f.write_str("a list of your providers by their names, not their addresses")
+            }
+            Self::Number { most } => write!(f, "a whole number from 1 to {most}"),
+            Self::YesOrNo => f.write_str("true or false"),
+        }
+    }
+}
+
+impl fmt::Display for ProjectFileError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(line) = self.line {
+            write!(f, "line {line}: ")?;
+        }
+        match &self.kind {
+            ProjectFileErrorKind::NoSettings => {
+                f.write_str("the file has to begin with its settings, between two lines `---`")
+            }
+            ProjectFileErrorKind::NotClosed => {
+                f.write_str("the settings have no end: a second line `---` is missing")
+            }
+            ProjectFileErrorKind::NotReadable { reason } => {
+                write!(f, "the settings can't be read: {reason}")
+            }
+            ProjectFileErrorKind::Wrong { setting, takes } => {
+                write!(f, "`{setting}` takes {takes}")
+            }
+            ProjectFileErrorKind::LaidOutOtherwise => f.write_str(
+                "the settings are laid out in a way that can't be changed one by one: \
+                 change the text itself",
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ProjectFileError {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const STATS: &str = "---
+# For the talk in January.
+name: stats-lib 1.0
+goal: Ship 1.0.   # soon
+folders:
+  - ~/code/stats-lib
+  - ~/code/docs, old
+team: builder, reviewer
+providers: [local, chatgpt/gpt-6-luna]
+tasks_at_once: 3
+links: [paper.pdf]
+---
+
+One change for each pull request.
+";
+
+    #[test]
+    fn a_file_says_what_the_project_is() {
+        let project = ProjectFile::parse(STATS, "stats-lib").expect("it can be read");
+        assert_eq!(project.name, "stats-lib 1.0");
+        assert_eq!(project.goal.as_deref(), Some("Ship 1.0."));
+        let home = Path::new("/home/dana");
+        let folders = ["/home/dana/code/stats-lib", "/home/dana/code/docs, old"];
+        assert_eq!(project.folders_at(home), folders.map(PathBuf::from));
+        assert!(project.has_on_its_team("builder") && !project.has_on_its_team("scout"));
+        assert_eq!(project.tasks_at_once, Some(3));
+        assert!(project.worktrees);
+        assert_eq!(project.instructions, "One change for each pull request.");
+        assert_eq!(project.unknown, ["links"]);
+
+        assert!(project.may_be_seen_by("local"));
+        assert!(project.may_be_seen_by("local/another"));
+        assert!(project.may_be_seen_by("chatgpt/gpt-6-luna"));
+        assert!(!project.may_be_seen_by("chatgpt"));
+        assert!(!project.may_be_seen_by("chatgpt/another"));
+
+        let bare = ProjectFile::parse("---\n---\n", "tea-shop").expect("it can be read");
+        assert_eq!(bare, ProjectFile::new("tea-shop"));
+        assert!(bare.may_be_seen_by("anybody") && bare.has_on_its_team("anybody"));
+        let nobody = ProjectFile::parse("---\nproviders: []\n---\n", "x").expect("read");
+        assert!(!nobody.may_be_seen_by("local"));
+    }
+
+    #[test]
+    fn what_is_wrong_is_said_with_its_line() {
+        for (line, says) in [
+            (
+                "name: \"\"",
+                "line 2: `name` takes a short text in one line",
+            ),
+            (
+                "folders: [code/shop]",
+                "line 2: `folders` takes a list of folders",
+            ),
+            (
+                "team: [Dana Scully]",
+                "line 2: `team` takes a list of your agents",
+            ),
+            (
+                "providers: [\"https://x.example\"]",
+                "line 2: `providers` takes a list",
+            ),
+            (
+                "tasks_at_once: 0",
+                "line 2: `tasks_at_once` takes a whole number from 1 to 16",
+            ),
+            (
+                "tasks_at_once: 300",
+                "line 2: `tasks_at_once` takes a whole number",
+            ),
+            (
+                "worktrees: often",
+                "line 2: `worktrees` takes true or false",
+            ),
+            ("team: [a", "line 2: the settings can't be read"),
+        ] {
+            let error = ProjectFile::parse(&format!("---\n{line}\n---\n"), "x");
+            let error = error.expect_err(line).to_string();
+            assert!(error.starts_with(says), "{line}: {error}");
+        }
+        let error = ProjectFile::parse("Just text.", "x").expect_err("no settings");
+        assert_eq!(error.kind, ProjectFileErrorKind::NoSettings);
+    }
+
+    #[test]
+    fn a_form_changes_the_lines_it_changed_and_no_other() {
+        let mut project = ProjectFile::parse(STATS, "stats-lib").expect("it can be read");
+        assert_eq!(project.written_into(STATS).expect("written"), STATS);
+
+        project.goal = Some("Ship 1.0: \"soon\"".to_string());
+        project.folders.truncate(1);
+        project.team = None;
+        project.worktrees = false;
+        let changed = project.written_into(STATS).expect("written");
+        assert_eq!(
+            changed,
+            "---
+# For the talk in January.
+name: stats-lib 1.0
+goal: 'Ship 1.0: \"soon\"'   # soon
+folders: [~/code/stats-lib]
+providers: [local, chatgpt/gpt-6-luna]
+tasks_at_once: 3
+worktrees: false
+links: [paper.pdf]
+---
+
+One change for each pull request.
+"
+        );
+        let windows = STATS.replace('\n', "\r\n");
+        let changed = project.written_into(&windows).expect("written");
+        assert_eq!(
+            changed.matches('\n').count(),
+            changed.matches("\r\n").count()
+        );
+    }
+
+    #[test]
+    fn what_was_written_reads_back() {
+        let mut project = ProjectFile::new("Tea: shop, #1");
+        assert_eq!(
+            project.to_text().expect("written"),
+            "---\nname: 'Tea: shop, #1'\n---\n"
+        );
+        project.folders = vec!["~/tea, shop".into(), "~".into()];
+        project.providers = Some(Vec::new());
+        project.instructions = "Be kind.\n\n---\nAnd brief.".to_string();
+        let text = project.to_text().expect("written");
+        assert_eq!(ProjectFile::parse(&text, "x"), Ok(project.clone()));
+
+        project.folders = vec!["tea".into()];
+        let error = project.to_text().expect_err("no whole path");
+        assert!(
+            matches!(error.kind, ProjectFileErrorKind::Wrong { setting, .. } if setting == FOLDERS)
+        );
+    }
+}
