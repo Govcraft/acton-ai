@@ -21,14 +21,13 @@ use crate::agents::{
 };
 use crate::agreements::Answer;
 use crate::approval::make_safe;
-use crate::config::conversation::{ConversationChoice, ConversationSettings, Finds, NotChosen};
+use crate::config::conversation::{ConversationChoice, ConversationSettings, NotChosen};
 use crate::conversation::Conversation;
 use crate::facade::ActonAI;
 use crate::instructions::AnswerError;
-use crate::providers::{MoveMeans, ProviderInfo, ProviderLocation};
+use crate::providers::{ProviderInfo, ProviderLocation};
 use crate::session::choices::{ChoiceMade, ChooseForConversation};
 use crate::session::sessions::Session;
-use crate::session::view::View;
 
 /// How long the keeper gets for a look or a change. The files are small and
 /// on this machine.
@@ -76,7 +75,7 @@ impl AgentDesk {
         // That nobody could look is no news: the chat has the agent whole.
         let now = self.look().await.unwrap_or_default();
         let found = now.get(&agent.name);
-        if found.is_some_and(|found| has_changed(agent, &found.agent)) {
+        if found.is_some_and(|found| found.differs_from(agent)) {
             said.push(format!(
                 "It has changed since. `--agent {}` takes it as it is now.",
                 agent.name
@@ -190,7 +189,7 @@ impl AgentDesk {
         }
         if let Some(current) = current {
             lines.push(match now.get(&current.name) {
-                Some(found) if has_changed(current, &found.agent) => format!(
+                Some(found) if found.differs_from(current) => format!(
                     "{name} has changed since this chat took it. /agent {name} takes it as it is \
                      now.",
                     name = current.name
@@ -243,9 +242,10 @@ impl AgentDesk {
         let agent = &found.agent;
         let providers = ai.providers();
         can_run(agent, &providers)?;
-        let goes = goes_to(agent, &chat.view(), &providers);
+        let goes = chat.view().sent_elsewhere_as(agent, &providers);
         let mut wants = wants(agent, &providers);
-        if let Some(place) = &goes {
+        if let Some(location) = &goes {
+            let place = place(location);
             wants.push(format!(
                 "this chat goes to: {place}, all of it, with your next message"
             ));
@@ -295,37 +295,6 @@ async fn choose(chat: &Session, choice: ConversationChoice) -> Result<ChoiceMade
     made.map_err(|_| closed())
 }
 
-/// Where the chat goes with its next message when it runs as `agent`, when
-/// that is somewhere else than now, and there is something to send.
-fn goes_to(agent: &AgentFile, view: &View, providers: &[ProviderInfo]) -> Option<String> {
-    if view.rows.is_empty() {
-        return None;
-    }
-    let finds = Finds::new(providers);
-    let own = ConversationSettings::clone(&view.settings.own);
-    let own = own.running_as(agent, providers).ok()?;
-    let next = finds.answering(&own.opens_on(&finds))?;
-    let goes = || Some(place(&next.location));
-    // With nothing that answers now, any other place is a new one.
-    let Some(now) = finds.answering(&view.settings.provider) else {
-        return goes().filter(|_| next.location != ProviderLocation::ThisMachine);
-    };
-    let means = now.moving_to(&next, &own.sampling());
-    let is_elsewhere = |means: &MoveMeans| matches!(means, MoveMeans::SentElsewhere { .. });
-    goes().filter(|_| means.iter().any(is_elsewhere))
-}
-
-/// Whether the file of an agent says something else than the chat that took
-/// it has.
-fn has_changed(kept: &AgentFile, now: &AgentFile) -> bool {
-    let now = AgentFile {
-        // They mean nothing, and a chat does not keep them.
-        unknown: Vec::new(),
-        ..now.clone()
-    };
-    *kept != now
-}
-
 /// Why the agent `name` can't be used, with what to do about it. `why` is
 /// what went wrong, when that is known.
 pub(crate) fn not_usable(now: &AgentList, name: &str, why: Option<&str>) -> CliError {
@@ -369,22 +338,10 @@ pub(crate) fn answers_on(agent: &AgentFile, providers: &[ProviderInfo]) -> Strin
         return "the provider the chat is on".to_string();
     };
     let shown = make_safe(name);
-    match provider_of(agent, providers) {
+    match agent.provider_among(providers) {
         Some(provider) => format!("'{shown}', at {}", place(&provider.location)),
         None => format!("'{shown}', which is not one of your providers"),
     }
-}
-
-/// The provider that `agent` names, as far as it is configured.
-fn provider_of(agent: &AgentFile, providers: &[ProviderInfo]) -> Option<ProviderInfo> {
-    // Whether it takes the agent's effort is another question.
-    let of_any_effort = AgentFile {
-        effort: None,
-        ..agent.clone()
-    };
-    let own = ConversationSettings::default().running_as(&of_any_effort, providers);
-    let finds = Finds::new(providers);
-    finds.answering(&own.ok()?.opens_on(&finds))
 }
 
 fn place(location: &ProviderLocation) -> String {

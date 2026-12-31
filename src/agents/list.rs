@@ -35,6 +35,22 @@ pub struct FoundAgent {
     pub standing: Standing,
 }
 
+impl FoundAgent {
+    /// Whether its file says something else by now than `kept`, the agent as
+    /// a chat took it. A chat goes on as it was until the person takes the
+    /// new version, which is one
+    /// [choice](crate::config::conversation::ConversationChoice::agent) more.
+    #[must_use]
+    pub fn differs_from(&self, kept: &AgentFile) -> bool {
+        let now = AgentFile {
+            // They mean nothing, and a chat does not keep them.
+            unknown: Vec::new(),
+            ..self.agent.clone()
+        };
+        *kept != now
+    }
+}
+
 /// A file in one of the folders that no agent came of.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
