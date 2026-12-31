@@ -37,6 +37,7 @@ mod file;
 mod folders;
 mod keeper;
 mod list;
+mod ran_as;
 
 pub(crate) use asked_as::{is_told, AskedAs};
 pub use file::{is_name, AgentFile, AgentFileError, AgentFileErrorKind, Expects, NO_AGENT};
@@ -46,3 +47,4 @@ pub use keeper::{
     AnswerAboutAgent, LookAtAgents, RemoveAgent, SaveAgent,
 };
 pub use list::{AgentList, AgentProblem, AgentSource, FoundAgent, WhyNoAgent};
+pub use ran_as::{AgentFrom, ChosenAgent, RanAs};

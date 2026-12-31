@@ -8,6 +8,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+use crate::agents::RanAs;
 use crate::memory::MemoryTold;
 use crate::messages::StopReason;
 
@@ -59,6 +60,9 @@ pub(crate) struct RunMeta<'a> {
     /// The chat session the run was a turn of, when it was one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) session: Option<&'a str>,
+    /// The agent that the turn ran as, for a chat that runs as one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) agent: Option<&'a RanAs>,
     pub(crate) status: RunStatus,
     /// The message the command failed with.
     pub(crate) error: Option<String>,

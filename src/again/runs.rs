@@ -188,7 +188,7 @@ impl Runs {
             recording: Some(Recording::start(&launched.ai, id, files).await),
             stop: self.stop.clone(),
         };
-        let ended = once::run(once, |moment| self.meta(number, launched, moment)).await;
+        let ended = once::run(once, |moment| self.meta(set, number, launched, moment)).await;
         let (written, record) = match ended.kept {
             Some(Kept {
                 record: Some(record),
@@ -287,7 +287,13 @@ impl Runs {
     }
 
     /// What a run's record says of it: how it ended, and what it ran under.
-    fn meta<'a>(&'a self, number: usize, launched: &Launched, moment: Moment<'_>) -> RunMeta<'a> {
+    fn meta<'a>(
+        &'a self,
+        set: RunSet,
+        number: usize,
+        launched: &Launched,
+        moment: Moment<'_>,
+    ) -> RunMeta<'a> {
         let Ready { case, launch, .. } = &*self.ready;
         let Standing {
             status,
@@ -301,6 +307,7 @@ impl Runs {
             command: "eval",
             job: "chat",
             session: None,
+            agent: launch.side(set).sent.agent.as_ref(),
             status,
             error,
             stop_reason,

@@ -20,6 +20,7 @@ use crate::cli::error::CliError;
 use crate::cli::output::OutputWriter;
 use crate::cli::runtime::CliRuntime;
 use crate::cli::ConfigSource;
+use crate::memory::note::Noted;
 use crate::secrets::Secrets;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -254,6 +255,9 @@ pub(crate) fn notes(kept: Option<(&Path, &KeptCase)>, made: &MadeCase) -> Vec<St
     if made.results_replaced > 0 {
         notes.push(replaced(made.results_replaced));
     }
+    if let Some(told) = told_besides(&made.told()) {
+        notes.push(format!("it also holds {told}, as the model was told it"));
+    }
     if made.removed > 0 {
         notes.push(format!(
             "{} replaced with [redacted] in the input: marked as a credential. The case no \
@@ -299,6 +303,24 @@ pub(crate) fn notes(kept: Option<(&Path, &KeptCase)>, made: &MadeCase) -> Vec<St
     notes
 }
 
+/// What of `told` a person may not expect in a file they share.
+pub(crate) fn told_besides(told: &[Noted]) -> Option<String> {
+    let commands = told.iter().filter(|it| matches!(it, Noted::Command(_)));
+    let printed = match commands.count() {
+        0 => None,
+        1 => Some("what 1 command you ran printed".to_string()),
+        count => Some(format!("what {count} commands you ran printed")),
+    };
+    let mut memory = told
+        .iter()
+        .filter(|it| matches!(it, Noted::MemoryChanged(_)));
+    let news = memory
+        .next()
+        .map(|_| "news of the project's memory".to_string());
+    let both: Vec<String> = printed.into_iter().chain(news).collect();
+    (!both.is_empty()).then(|| both.join(" and "))
+}
+
 /// That a case would have been too large with every earlier result.
 pub(crate) fn replaced(results: usize) -> String {
     format!(
@@ -323,6 +345,29 @@ fn values(count: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::memory::MemoryChanges;
+    use crate::shell::RanCommand;
+
+    #[test]
+    fn a_case_that_holds_more_than_the_persons_words_says_what() {
+        let command = || {
+            Noted::Command(RanCommand {
+                command: "ls".to_string(),
+                printed: "a.txt".to_string(),
+                ending: None,
+            })
+        };
+        let memory = Noted::MemoryChanged(MemoryChanges::read("Changed: 1."));
+        let other = Noted::Other("Somebody else answers.".to_string());
+        assert_eq!(told_besides(&[other]), None);
+        let says = told_besides(&[command()]);
+        assert_eq!(says.as_deref(), Some("what 1 command you ran printed"));
+        let says = told_besides(&[command(), memory, command()]);
+        assert_eq!(
+            says.as_deref(),
+            Some("what 2 commands you ran printed and news of the project's memory")
+        );
+    }
     use serde_json::json;
 
     #[test]

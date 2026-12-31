@@ -542,6 +542,7 @@ impl Ready {
             command: self.settled.command,
             job: &self.settled.rules.name,
             session: None,
+            agent: None,
             status,
             error,
             stop_reason,

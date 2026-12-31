@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use acton_reactive::prelude::*;
 
+use crate::agents::RanAs;
 use crate::approval::desk::{Approvals, CallAnswered, DecidedBy};
 use crate::audit::ContextSource;
 use crate::config::keeper::{ConfigNow, ReadConfig};
@@ -298,6 +299,8 @@ pub struct TurnBegan {
     pub provider: Option<String>,
     /// The instruction files the turn is told of.
     pub context_sources: Vec<ContextSource>,
+    /// The agent the conversation runs as.
+    pub agent: Option<RanAs>,
 }
 
 impl TurnBegan {
@@ -310,7 +313,15 @@ impl TurnBegan {
             message: message.into(),
             provider: None,
             context_sources: Vec::new(),
+            agent: None,
         }
+    }
+
+    /// The agent the conversation runs as.
+    #[must_use]
+    pub fn running_as(mut self, agent: Option<RanAs>) -> Self {
+        self.agent = agent;
+        self
     }
 
     /// The provider that is asked, when it is not the runtime's default.
@@ -390,6 +401,18 @@ pub struct TurnOver {
     pub turn: TurnId,
     /// How it ended.
     pub ending: TurnEnding,
+    /// Whom it ran as, when somebody said so.
+    ran_as: RanAsInTheEnd,
+}
+
+/// Whom a turn ran as, by who says that it is over.
+#[derive(Clone, Debug, Default)]
+enum RanAsInTheEnd {
+    /// As it [began](TurnBegan::agent).
+    #[default]
+    AsItBegan,
+    /// As this agent, or as none.
+    As(Option<RanAs>),
 }
 
 impl TurnOver {
@@ -400,7 +423,16 @@ impl TurnOver {
             conversation,
             turn,
             ending,
+            ran_as: RanAsInTheEnd::AsItBegan,
         }
+    }
+
+    /// The agent it ran as, or none, for a conversation whose person can
+    /// choose another one between [`TurnBegan`] and the first request.
+    #[must_use]
+    pub fn that_ran_as(mut self, agent: Option<RanAs>) -> Self {
+        self.ran_as = RanAsInTheEnd::As(agent);
+        self
     }
 }
 
@@ -1303,6 +1335,9 @@ impl Keeping {
             .get_mut(&over.turn)
             .filter(|turn| matches!(turn.stage, Stage::Running(..)))
             .ok_or(RecordsError::new(RecordsErrorKind::NotBegun))?;
+        if let RanAsInTheEnd::As(agent) = &over.ran_as {
+            turn.began.agent.clone_from(agent);
+        }
         match std::mem::replace(&mut turn.stage, Stage::Ending) {
             Stage::Running(recording, now) => Ok(Ending {
                 began: turn.began.clone(),
@@ -1693,6 +1728,7 @@ impl Runtime {
             command: "chat",
             job: "chat",
             session: about.session.as_deref(),
+            agent: began.agent.as_ref(),
             status,
             error,
             stop_reason,

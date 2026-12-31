@@ -32,7 +32,7 @@ use super::took;
 use super::view::{EndedTurn, View};
 use super::when_done;
 use crate::accounting::UsageSnapshot;
-use crate::agents::is_told;
+use crate::agents::{is_told, RanAs};
 use crate::approval::desk::{Answered, CallAnswered, Guard, GuardChanged};
 use crate::config::conversation::Finds;
 use crate::config::tool::PersonSpoke;
@@ -640,6 +640,8 @@ pub(super) struct Carried {
     last: Option<Arc<EndedTurn>>,
     /// What answers the turn that runs.
     asked_of: Option<AnsweredBy>,
+    /// The agent the turn that runs was put to, for its record.
+    runs_as: Option<RanAs>,
     /// Who answered the last turn in the place of the provider that was
     /// asked, which comes first.
     stand_in: Option<(String, Arc<AnsweredBy>)>,
@@ -1361,6 +1363,7 @@ fn from_the_rest(chat: &mut ManagedActor<Idle, ChatSession>) {
         }
         // The person may have moved the chat while it was prepared.
         actor.model.carried.asked_of = actor.model.choices.answers(&setup);
+        actor.model.carried.runs_as = actor.model.choices.runs_as();
         begin(actor, &setup, asking, &mut doing);
         doing.all()
     });
@@ -1698,6 +1701,7 @@ fn ask(actor: &mut Chat, turn: TurnId, said: &Question, again: bool, doing: &mut
     }
     choices::stays_with_what_answers(actor, doing);
     actor.model.carried.asked_of = actor.model.choices.answers(&setup);
+    actor.model.carried.runs_as = actor.model.choices.runs_as();
     // Another try starts from the question.
     let unfinished = (!again)
         .then(|| Unfinished::of(&actor.model.rules.view().rows, &history))
@@ -1720,6 +1724,7 @@ fn ask(actor: &mut Chat, turn: TurnId, said: &Question, again: bool, doing: &mut
         turn,
         message: Arc::clone(&said.text),
         provider: asked_of.map(|by| by.provider.clone()),
+        agent: actor.model.carried.runs_as.clone(),
         again,
         session: actor.handle().clone(),
         people: setup.people.clone(),
@@ -1827,7 +1832,11 @@ fn begin_errand(actor: &mut Chat, row: RowId, text: Arc<str>, doing: &mut Doing)
 fn begin(actor: &mut Chat, setup: &Setup, mut asking: Asking, doing: &mut Doing) {
     tell_unfinished(setup, asking.unfinished.take(), doing);
     let conversation = setup.conversation.clone();
-    // Another try has what the question was first sent with.
+    // Another try has what the question was first sent with. Whoever chose
+    // another agent in between isn't noted: the question stands at the end of
+    // the history, and a note behind it would read as the answer to it. The
+    // model has the new role from its instructions, and what is kept still
+    // names the agent before, so the next question brings the note.
     let news = (!asking.again)
         .then(|| choices::news_of_who_answers(actor, &conversation.history()))
         .flatten();
@@ -1897,6 +1906,7 @@ fn over_yet(actor: &mut Chat) -> Doing {
     actor.model.carried.recorded = false;
     let setup = actor.model.setup();
     let over = TurnOver::new(setup.conversation.id().clone(), turn.clone(), ending);
+    let over = over.that_ran_as(actor.model.carried.runs_as.clone());
     let making = async move {
         let result = match &setup.companions.records {
             Some(records) => match records.ask_with_timeout(over, HEARING).await {
@@ -1948,6 +1958,7 @@ fn turn_over(actor: &mut Chat, mut ended: Ended, doing: &mut Doing) {
     if std::mem::take(&mut carried.recorded) {
         let conversation = setup.conversation.id().clone();
         let over = TurnOver::new(conversation, turn.clone(), ended.ending());
+        let over = over.that_ran_as(carried.runs_as.clone());
         carried.to_record.push(over);
     }
     let outcome = ended.outcome();

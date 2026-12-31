@@ -2,6 +2,7 @@
 
 use std::fmt;
 
+use crate::agents::RanAs;
 use crate::agreements::FileShown;
 use crate::instructions::FILE_HEADING;
 use crate::llm::SamplingParams;
@@ -28,6 +29,8 @@ pub struct SentWith {
     /// What the system message is made of, in order. Together the parts have
     /// all of it but the empty lines between them.
     pub parts: Vec<PromptPart>,
+    /// The agent it runs as, if any.
+    pub agent: Option<RanAs>,
     /// The instruction files that are not in it because the person is yet to
     /// be asked about them.
     pub waiting: Vec<FileShown>,
@@ -84,6 +87,7 @@ impl SentWith {
             max_tool_rounds,
             system: None,
             parts: Vec::new(),
+            agent: None,
             waiting: Vec::new(),
         }
     }

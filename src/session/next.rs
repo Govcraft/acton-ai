@@ -65,11 +65,15 @@ pub(super) fn handlers(chat: &mut ManagedActor<Idle, ChatSession>) {
         let asker = ctx.reply_envelope();
         let refused = refused(actor);
         let setup = actor.model.setup();
+        let agent = actor.model.choices.runs_as();
+        let as_agent = move |said| SentWith { agent, ..said };
         // Beside the mailbox: the instruction files are read for it.
         actor.handle().tracker().spawn(async move {
             let result = match refused {
                 Some(why) => Err(why),
-                None => next(&setup.conversation, &setup.companions).await,
+                None => next(&setup.conversation, &setup.companions)
+                    .await
+                    .map(as_agent),
             };
             asker.send(NextSentWith { result }).await;
         });

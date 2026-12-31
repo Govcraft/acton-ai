@@ -281,7 +281,7 @@ impl AgentDesk {
         } else if goes.is_some() && ask(FileQuestion::about_move(found, wants)).await != Said::Use {
             return Ok(Vec::new());
         }
-        let made = choose(chat, ConversationChoice::agent(agent), goes).await?;
+        let made = choose(chat, ConversationChoice::agent(found), goes).await?;
         let unsaved = match made {
             ChoiceMade::Refused(why) => return Err(cannot_run(agent, &why, &providers)),
             ChoiceMade::UntilClosed { why } => why,

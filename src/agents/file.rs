@@ -14,6 +14,7 @@ use serde_yaml::{Mapping, Value};
 use crate::config::conversation::{ConversationSettings, Finds};
 use crate::llm::ReasoningEffort;
 use crate::providers::ProviderInfo;
+use crate::types::AgentFileId;
 
 const FENCE: &str = "---";
 const NAME: &str = "name";
@@ -195,6 +196,17 @@ impl AgentFile {
             self.body(line_end)
         };
         self.read_back(format!("{}{settings}{}{body}", parts.open, parts.close))
+    }
+
+    /// Names this version of the agent. It is made of all that the file says
+    /// and has a meaning here, so it is the same wherever the file is and
+    /// changes with any of it.
+    #[must_use]
+    pub fn id(&self) -> AgentFileId {
+        // A field that is not set is left out, so one that is added later
+        // changes no id.
+        let says = serde_json::to_vec(self).unwrap_or_default();
+        AgentFileId::of(&says)
     }
 
     /// Whether it may use the tool `name`, as far as its file says.

@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use acton_ai::again::{AgainErrorKind, PlanTurn, RunsAgain, RunsConfig};
+use acton_ai::agents::{AgentFile, RanAs};
 use acton_ai::approval::desk::{Answer, Answered, Approvals, DecidedBy, Question};
 use acton_ai::case::{Cases, CasesConfig, CasesErrorKind, KeepWritten};
 use acton_ai::config::{ActonAIConfig, Caller, ChangeSettings, SettingChange, SettingsOutcome};
@@ -648,6 +649,42 @@ async fn letting_go_of_a_conversation_does_not_disturb_its_turn() {
         refused.expect_err("it was let go").kind,
         RecordsErrorKind::ConversationNotKept
     );
+    ai.shutdown().await.expect("a clean shutdown");
+}
+
+/// A person can choose somebody else while a question waits to be sent.
+#[tokio::test]
+async fn whoever_ends_a_turn_may_say_whom_it_ran_as_in_the_end() {
+    let (gate, _begins) = Gate::new();
+    let ai = builder("records-ran-as", &gate).launch().await.expect("up");
+    let folder = tempfile::tempdir().expect("a folder");
+    let records = TurnRecords::start(&ai, RecordsConfig::new(folder.path())).await;
+    let chat = ai.conversation().build().await;
+    keep(&records, &chat).await;
+    let who = |name: &str| RanAs::new(&AgentFile::new(name, "Answers."), None);
+    // What is said at the end, and whom the record names then.
+    let ways = [
+        (None, Some("pirate")),
+        (Some(Some("german")), Some("german")),
+        (Some(None), None),
+    ];
+    for (said, name) in ways {
+        let turn = TurnId::new();
+        let began = TurnBegan::new(chat.id().clone(), turn.clone(), "hello");
+        let ready = records.ask(began.running_as(Some(who("pirate")))).await;
+        ready.expect("answered").recorder.expect("a recorder");
+        let over = TurnOver::new(chat.id().clone(), turn, TurnEnding::Stopped);
+        let over = match said {
+            Some(agent) => over.that_ran_as(agent.map(who)),
+            None => over,
+        };
+        let recorded = records.ask(over).await.expect("answered").result;
+        let recorded = recorded.expect("a record");
+        let meta = &recorded.record.meta;
+        assert_eq!(meta["agent"]["name"].as_str(), name);
+        let agent = recorded.receipt.agent.map(|agent| agent.name);
+        assert_eq!(agent.as_deref(), name);
+    }
     ai.shutdown().await.expect("a clean shutdown");
 }
 

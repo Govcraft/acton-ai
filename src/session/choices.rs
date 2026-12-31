@@ -13,7 +13,7 @@ use super::note::AnsweredBy;
 use super::open::STORE_REPLY;
 use super::rules::{Event, Kept};
 use super::when_done;
-use crate::agents::AgentFile;
+use crate::agents::{AgentFile, RanAs};
 use crate::config::conversation::{
     provider_called, unfit, ConversationChoice, ConversationSettings, Finds, NotChosen, OpensOn,
 };
@@ -330,6 +330,11 @@ impl Choices {
         if let Some(saving) = self.saving.take() {
             self.next.splice(..0, saving.askers);
         }
+    }
+
+    /// The agent the next question is put to.
+    pub(super) fn runs_as(&self) -> Option<RanAs> {
+        self.shown.own.runs_as()
     }
 
     /// What answers the next question.

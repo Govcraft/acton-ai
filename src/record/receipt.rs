@@ -11,6 +11,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::accounting::PlanUse;
+use crate::agents::RanAs;
 use crate::approval::desk::DecidedBy;
 use crate::messages::Usage;
 use crate::policy::Decider;
@@ -65,6 +66,9 @@ pub struct TurnReceipt {
     /// The setup of each provider the turn asked: the one first asked, then
     /// any that took over.
     pub setups: Vec<Setup>,
+    /// The agent the turn ran as. `None` for a chat that runs as nobody in
+    /// particular, and for a record from before it was kept.
+    pub agent: Option<RanAs>,
     /// The web pages the turn drew on, and how far each was read.
     pub sources: Vec<Source>,
 }
@@ -290,6 +294,7 @@ impl TurnReceipt {
             at_least_microusd: known.reduce(u64::saturating_add),
             unreported: rounds.filter(|round| round.is_unreported()).count(),
             setups: Setup::of_record(record),
+            agent: RanAs::of_meta(&record.meta),
             sources: crate::tools::sources_recorded(&record.tool_calls),
         }
     }
@@ -307,6 +312,7 @@ impl TurnReceipt {
             at_least_microusd: None,
             unreported: 0,
             setups: Vec::new(),
+            agent: None,
             sources: Vec::new(),
         }
     }
