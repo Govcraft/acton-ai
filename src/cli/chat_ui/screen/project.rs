@@ -616,8 +616,8 @@ mod tests {
     fn a_start_is_asked_once_and_answered() {
         let mut chat = Chat::new();
         let asks = start(WhyAsked::EachTime);
-        assert_eq!(chat.is(&[asks.clone()], &[]).len(), 1);
-        assert!(chat.is(&[asks.clone()], &[]).is_empty());
+        assert_eq!(chat.is(std::slice::from_ref(&asks), &[]).len(), 1);
+        assert!(chat.is(std::slice::from_ref(&asks), &[]).is_empty());
         let (_, printed) = chat.wants();
         for said in ["wants to start a task", "tester, on hosted", "only reads"] {
             assert!(printed.contains(said), "{said}: {printed}");
@@ -640,7 +640,7 @@ mod tests {
     fn a_no_goes_with_the_persons_words() {
         let mut chat = Chat::new();
         let asks = start(WhyAsked::ManyStarts);
-        chat.is(&[asks.clone()], &[]);
+        chat.is(std::slice::from_ref(&asks), &[]);
         chat.key(KeyCode::Tab);
         chat.enters("Too much");
         let no = ForProject::AnswerStart {
@@ -654,7 +654,7 @@ mod tests {
     fn the_limit_is_set_from_the_question() {
         let mut chat = Chat::new();
         let asks = start(WhyAsked::NoBudget);
-        chat.is(&[asks.clone()], &[]);
+        chat.is(std::slice::from_ref(&asks), &[]);
         chat.key(KeyCode::Char('l'));
         type_text(&mut chat.screen, "much", chat.now);
         chat.now += Duration::from_secs(1);
