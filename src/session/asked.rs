@@ -65,7 +65,7 @@ pub struct AskedCall {
     /// and then it stands alone.
     pub begun_by: Option<TurnId>,
     /// Whether the person is asked about every such call, so that an
-    /// [`Answer::Always`](crate::approval::desk::Answer::Always) is a yes to
+    /// [`Answer::Always`] is a yes to
     /// this one alone. Don't offer it then, and don't let an earlier one
     /// answer: the question stays the person's, also when what the chat is
     /// [held to](super::view::View::guard) has changed since.

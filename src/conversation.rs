@@ -333,7 +333,7 @@ impl TurnOptions {
     ///
     /// A plain handle names one run of an actor. For one that a supervisor
     /// starts again, give its
-    /// [`SupervisedChild`](acton_reactive::prelude::SupervisedChild).
+    /// [`SupervisedChild`].
     ///
     /// ```rust,ignore
     /// session.mutate_on::<AnythingToAdd>(|actor, ctx| {
@@ -1759,7 +1759,7 @@ impl ConversationBuilder {
     /// between the message and its answer.
     ///
     /// On unless the runtime says otherwise (see
-    /// [`ActonAIBuilder::keep_tool_rounds`](crate::ActonAIBuilder::keep_tool_rounds)
+    /// [`ActonAIBuilder::keep_tool_rounds`](crate::facade::ActonAIBuilder::keep_tool_rounds)
     /// and `keep_tool_rounds` under `[context]`). Off, a turn leaves its
     /// message and its final answer. On, a later turn can use what an earlier
     /// one read or ran, and every later request carries those results, so
@@ -1798,7 +1798,7 @@ impl ConversationBuilder {
     /// conversation's history.
     ///
     /// Unset, the runtime's
-    /// [`tool_history_tokens`](crate::ActonAI::tool_history_tokens), or
+    /// [`tool_history_tokens`](crate::facade::ActonAI::tool_history_tokens), or
     /// else a quarter of the context window; a conversation with no
     /// context window and no number has no cap. When a turn ends with the
     /// results over the cap, the oldest are replaced by a line saying that

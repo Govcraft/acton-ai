@@ -206,6 +206,15 @@ impl TaskDesk {
         ChatTyped::open(&self.runtime, runs.conversation.id(), chat, None, &rows).await
     }
 
+    /// The project as its file is now, which may have changed since a chat
+    /// was opened. Whoever works on its tasks hears of that too. One whose
+    /// file is gone stays as it was.
+    pub(crate) async fn project_now(&self) -> Result<FoundProject, CliError> {
+        let now = self.projects.look().await?;
+        let same = now.get(&self.project.key).cloned();
+        Ok(same.unwrap_or_else(|| self.project.clone()))
+    }
+
     /// The project and its tasks as their files are now.
     pub(crate) async fn look(&self) -> Result<ProjectView, CliError> {
         let looked = self.ask(LookAtTasks).await?.result;

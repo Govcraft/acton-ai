@@ -19,7 +19,7 @@ use super::telling::Sources;
 use super::{refused, Say};
 use crate::cli::projects::limit;
 use crate::projects::work::coordinator::{AnswerStart, StopAll};
-use crate::projects::work::{ProjectView, StopTask, TaskRuns, WatchTasks};
+use crate::projects::work::{ProjectView, StopTask, TaskNow, TaskRuns, WatchTasks};
 use crate::session::view::View;
 
 /// How the project stands now.
@@ -47,8 +47,19 @@ pub(super) async fn watch(told: Arc<Sources>, side: ProjectSide, mut closed: wat
     let mut asking: Vec<(u32, BoxFuture<'static, ()>)> = Vec::new();
     let mut shown = None;
     let mut has_changed = true;
+    let mut was_answering = false;
     loop {
         let view = project.borrow_and_update().clone();
+        // Nobody watches the project's file. What another program changed
+        // there counts from the next time that the coordinator goes to work.
+        let own = view.coordinator.as_ref();
+        let is_answering = own.is_some_and(|own| own.now == TaskNow::Working);
+        if is_answering && !was_answering {
+            if let Err(error) = side.desk.project_now().await {
+                tracing::warn!(%error, "the project's file was not looked at");
+            }
+        }
+        was_answering = is_answering;
         let mut chats = chats_of(&view);
         let mut calls = Vec::new();
         let mut waits = Vec::new();

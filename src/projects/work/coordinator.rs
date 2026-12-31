@@ -132,7 +132,8 @@ pub(super) const HOW_TO: &str = "\n\nYou don't do the work yourself: you hand it
 ///
 /// Talk with it through the [session](super::TaskRuns::session), as in any
 /// chat. The project hears itself when the person writes there. The chat
-/// stays open until [`LeaveProject`](super::LeaveProject).
+/// stays open until [`CloseCoordinator`] or
+/// [`LeaveProject`](super::LeaveProject).
 #[acton_message]
 pub struct OpenCoordinator {
     /// Whether the person agreed to where the chat goes, after
@@ -149,6 +150,28 @@ pub struct CoordinatorOpened {
 
 impl Request for OpenCoordinator {
     type Response = CoordinatorOpened;
+}
+
+/// To the project's actor: close the coordinator's chat, so that another
+/// program can open it. What was said stays.
+///
+/// Refused with [`TaskError::AtWork`] while something is
+/// [under way](super::ProjectView::is_under_way), because the coordinator
+/// has to hear of that. A front end sends this when nobody looks at the chat
+/// any more, and nothing that the person typed there is left unsent.
+#[acton_message]
+pub struct CloseCoordinator;
+
+/// Reply to [`CloseCoordinator`], once the chat is closed. One that was not
+/// open is closed already.
+#[acton_message]
+pub struct CoordinatorClosed {
+    /// Why it stays open.
+    pub result: Result<(), TaskError>,
+}
+
+impl Request for CloseCoordinator {
+    type Response = CoordinatorClosed;
 }
 
 /// The coordinator of a project, at one moment.

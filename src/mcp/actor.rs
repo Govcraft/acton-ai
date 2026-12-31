@@ -18,7 +18,7 @@
 //! their reply envelope stashed rather than being answered with a premature
 //! "not connected" — the deferred-reply pattern, not a sleep.
 //!
-//! Tool calls wait too, on [`Attempt`]. The handshake runs inside the `Connect`
+//! Tool calls wait too, on `Attempt`. The handshake runs inside the `Connect`
 //! handler, so a call made during a reconnect, or in answer to an event the new
 //! session has already delivered, is queued ahead of `ConnectionReady`. Going
 //! by the actor's state alone would refuse it over a connection that is up.

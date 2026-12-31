@@ -16,7 +16,7 @@ use crate::cli::error::CliError;
 use crate::cli::output::OutputWriter;
 use crate::cli::program_name;
 use crate::cli::tasks::TaskDesk;
-use crate::projects::work::{FollowUp, HandOut, StartTask};
+use crate::projects::work::{FollowUp, StartTask};
 
 /// What is typed behind `/task`.
 #[derive(Debug, clap::Parser)]
@@ -125,14 +125,8 @@ impl Command<'_> {
                 read_only,
                 budget,
             } => {
-                let hand_out = HandOut {
-                    agent: agent.clone(),
-                    words: words.clone(),
-                    writes: !read_only,
-                    budget: budget.over(self.desk.project.project.task_budget),
-                };
-                let handed = self.desk.ask(hand_out).await?.result;
-                handed.map_err(|why| self.refused(None, &why))?.number
+                let task = self.hand_out(words, agent.as_ref(), !read_only, budget);
+                task.await?.number
             }
             TaskCommand::Start { task: number } => {
                 let number = *number;

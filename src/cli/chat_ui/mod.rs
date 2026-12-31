@@ -98,7 +98,7 @@ use crate::input::{PlanWords, SavedUnsent, Unsent};
 use crate::projects::work::{LeaveProject, StopTask};
 use crate::tools::present_plan::GO_AHEAD;
 
-/// Options bag for [`run`]. Passing a struct keeps the signature stable as
+/// Options bag for `run`. Passing a struct keeps the signature stable as
 /// new toggles land in follow-up PRs.
 pub struct RunOptions {
     /// The chat.

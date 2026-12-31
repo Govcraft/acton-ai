@@ -155,7 +155,8 @@ pub enum TaskCommand {
     Merge {
         /// Its number, as `list` gives it.
         task: u32,
-        /// The message of the commit. Without this it is the task's title.
+        /// The message of the commit. Without this it is the task's title,
+        /// and below that what was asked.
         #[arg(long, short, value_name = "TEXT", conflicts_with = "as_edits")]
         message: Option<String>,
         /// Commit nothing: your files get the change, and you commit it.
@@ -169,7 +170,8 @@ pub enum TaskCommand {
         task: u32,
         /// The new branch.
         branch: String,
-        /// The message of its commit. Without this it is the task's title.
+        /// The message of its commit. Without this it is the task's title,
+        /// and below that what was asked.
         #[arg(long, short, value_name = "TEXT")]
         message: Option<String>,
     },
@@ -249,6 +251,26 @@ struct Command<'a> {
 }
 
 impl Command<'_> {
+    /// Hands out a task. A limit that isn't named is the one that the
+    /// project gives each task by now.
+    async fn hand_out(
+        &self,
+        words: &str,
+        agent: Option<&String>,
+        writes: bool,
+        budget: &Budget,
+    ) -> Result<Task, CliError> {
+        let now = self.desk.project_now().await?;
+        let hand_out = HandOut {
+            agent: agent.cloned(),
+            words: words.to_string(),
+            writes,
+            budget: budget.over(now.project.task_budget),
+        };
+        let handed = self.desk.ask(hand_out).await?.result;
+        handed.map_err(|why| self.refused(None, &why))
+    }
+
     async fn run(&self, command: &TaskCommand, ended: Option<&RunsEnded>) -> Result<(), CliError> {
         match command {
             TaskCommand::List { all } => self.list(*all).await,
@@ -259,14 +281,8 @@ impl Command<'_> {
                 read_only,
                 budget,
             } => {
-                let hand_out = HandOut {
-                    agent: agent.clone(),
-                    words: words.clone(),
-                    writes: !read_only,
-                    budget: budget.over(self.desk.project.project.task_budget),
-                };
-                let handed = self.desk.ask(hand_out).await?.result;
-                let task = handed.map_err(|why| self.refused(None, &why))?;
+                let task = self.hand_out(words, agent.as_ref(), !read_only, budget);
+                let task = task.await?;
                 self.aside(&format!("This is task {}.", task.number))?;
                 self.wait_for(task.number, ended).await
             }
@@ -314,7 +330,7 @@ impl Command<'_> {
                 let how = Settle::KeepAsBranch {
                     change: change.id.clone(),
                     branch: branch.clone(),
-                    message: message.clone().unwrap_or_else(|| task.title.clone()),
+                    message: message.clone().unwrap_or_else(|| task.commit_message()),
                 };
                 self.settle(*number, how).await
             }
@@ -558,7 +574,10 @@ impl Command<'_> {
         let change = self.change(number).await?;
         let how = match as_edits {
             true => MergeAs::Edits,
-            false => MergeAs::Commit(message.unwrap_or(&task.title).to_string()),
+            false => {
+                let own = message.map(str::to_string);
+                MergeAs::Commit(own.unwrap_or_else(|| task.commit_message()))
+            }
         };
         let Some(onto) = change.goes_to(&how).map(str::to_string) else {
             return Err(CliError::request(not_fitting(number, &change)));

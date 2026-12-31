@@ -650,7 +650,7 @@ impl ActonAI {
     /// Asked of the runtime's configuration keeper, so it describes the
     /// configuration in use and not a file that happens to be nearby. Every
     /// credential is listed as `[redacted]`. See
-    /// [`config::Settings`](crate::config::Settings). What
+    /// [`config::Settings`]. What
     /// [`list_settings`](Self::list_settings) says of the approval mode goes
     /// for this one too.
     ///

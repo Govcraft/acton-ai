@@ -1028,7 +1028,7 @@ fn briefings_in(text: &str) -> Vec<String> {
 /// is checked is what a paraphrase cannot change and a careless rewrite
 /// leaves out: the words of `earlier` that hold a digit, a capital letter,
 /// or a `_`, `/` or `.` inside them, such as a file, an identifier, a
-/// station or a measurement. At least one part in [`CARRIED_SHARE`] of them
+/// station or a measurement. At least one part in `CARRIED_SHARE` of them
 /// must be in `replacement`, whatever its case. A briefing with fewer than
 /// eight such words has too few to judge by, and passes.
 #[must_use]

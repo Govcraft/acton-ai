@@ -6,7 +6,7 @@
 //! found on the machine, asks which to use, and hands the choice back to be
 //! written as a configuration file.
 //!
-//! The asking is a small state machine, [`Setup`], with no terminal in it.
+//! The asking is a small state machine, `Setup`, with no terminal in it.
 //! An actor owns the terminal while it is up, as the chat's screen does
 //! after it: keys and the answer of a server that was asked for its models
 //! are messages to it, and it draws the machine's rows after each.

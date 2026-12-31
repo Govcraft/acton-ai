@@ -7,8 +7,8 @@
 //!
 //! All of that is [`crate::eval`], which any program can do as well. The
 //! command's own parts are its flags, its files, what a person sees while the
-//! trials run ([`progress`]) and the [`report`] at the end. With several
-//! `--model`s ([`models`]) it runs a line-up instead ([`several`]).
+//! trials run (`progress`) and the `report` at the end. With several
+//! `--model`s (`models`) it runs a line-up instead (`several`).
 
 pub mod case;
 mod models;

@@ -458,6 +458,26 @@ async fn nothing_begins_once_the_person_leaves() {
 }
 
 #[tokio::test]
+async fn a_task_is_merged_while_its_chat_is_being_closed() {
+    let machine = Machine::new();
+    let app = machine.app(|_| {}).await;
+    let task = app.hand_out(None, "write milk.txt fresh").await;
+    task.expect("it is handed out");
+    app.answered(1).await;
+    let change = app.change(1).await.expect("it is read");
+
+    let merge = app.settle(1, merging(&change));
+    let merge_again = app.settle(1, merging(&change));
+    let (stopped, merged, again) = tokio::join!(app.stop(1), merge, merge_again);
+    stopped.expect("it is closed");
+    let merged = merged.expect("it is merged");
+    assert!(matches!(merged.stage, TaskStage::Merged { .. }));
+    // One decision is carried out.
+    assert_eq!(again, Err(TaskError::Stopping));
+    app.ends().await;
+}
+
+#[tokio::test]
 async fn whoever_waits_for_a_task_hears_that_the_person_leaves() {
     let machine = Machine::new();
     let app = machine.app(|project| project.tasks_at_once = Some(1)).await;

@@ -41,7 +41,7 @@ impl fmt::Debug for AccessToken {
     }
 }
 
-/// Where a [`ResponsesClient`] gets the access token for each request.
+/// Where a [`ResponsesClient`](super::ResponsesClient) gets the access token for each request.
 ///
 /// The application implements this over whatever owns the sign-in. An
 /// access token lasts about an hour, so the source renews it; the client

@@ -179,6 +179,20 @@ impl ProjectView {
         self.tasks.iter().find(|view| view.task.number == number)
     }
 
+    /// The tasks that something is still to become of. While there are any,
+    /// the project's file [stays](crate::projects::ProjectChangeError::HasTasks).
+    #[must_use]
+    pub fn unfinished(&self) -> UnfinishedTasks {
+        let mut unfinished = UnfinishedTasks {
+            unreadable: self.unreadable.len(),
+            ..UnfinishedTasks::default()
+        };
+        for one in self.tasks.iter() {
+            unfinished.add(&one.task);
+        }
+        unfinished
+    }
+
     /// Whether something goes on here without the person: an agent works or
     /// begins as soon as there is a place, or the coordinator answers, or is
     /// about to hear of an answer.

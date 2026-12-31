@@ -40,7 +40,7 @@ pub struct LoginArgs {
     pub make_default: bool,
 
     /// Cap what all the providers on your ChatGPT plan use together at this
-    /// many tokens, as chatgpt_tokens under [budget]. A config with a dollar
+    /// many tokens, as chatgpt_tokens under `[budget]`. A config with a dollar
     /// budget needs it, because a plan has no price.
     #[arg(long, value_name = "TOKENS", value_parser = clap::value_parser!(u64).range(1..))]
     pub token_cap: Option<u64>,

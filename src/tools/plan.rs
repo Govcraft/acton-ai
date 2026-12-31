@@ -749,10 +749,36 @@ pub fn plan_from_tool_result(tool_name: &str, result: &Value) -> Option<Plan> {
     serde_json::from_value(result.get("plan")?.clone()).ok()
 }
 
+/// Reads the plan that a call gives, before there is a result.
+///
+/// For a front end that shows what a model wrote down as steps, and not as the
+/// arguments of a call. `None` for another tool, and for a plan that is
+/// refused.
+#[must_use]
+pub fn plan_from_tool_call(tool_name: &str, arguments: &Value) -> Option<Plan> {
+    if tool_name != UPDATE_PLAN_TOOL {
+        return None;
+    }
+
+    serde_json::from_value(arguments.clone()).ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_plan_is_read_from_the_call_that_gives_it() {
+        let steps = json!([{ "title": "read" }, { "title": "write" }]);
+        let gives = json!({ "steps": steps, "note": "slow" });
+        let plan = plan_from_tool_call(UPDATE_PLAN_TOOL, &gives).expect("a plan");
+        assert_eq!(plan.step_count(), 2);
+        assert_eq!(plan.note().map(PlanNote::as_str), Some("slow"));
+
+        assert!(plan_from_tool_call("bash", &gives).is_none());
+        assert!(plan_from_tool_call(UPDATE_PLAN_TOOL, &json!({ "steps": [] })).is_none());
+    }
 
     /// The plan most tests start from: three steps, the middle one running.
     fn raw_steps() -> Vec<RawPlanStep> {

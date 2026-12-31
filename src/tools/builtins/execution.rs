@@ -172,7 +172,7 @@ impl BuiltinExecutor {
     /// }
     /// ```
     ///
-    /// The future resolves to a [`ToolError`](crate::tools::ToolError) when
+    /// The future resolves to a [`ToolError`] when
     /// the sandbox cannot be created, the tool fails or times out, or — on
     /// the sandboxed path — the name is not one the sandbox worker knows.
     #[must_use = "the tool does not run until the returned future is awaited"]

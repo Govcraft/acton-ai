@@ -224,3 +224,59 @@ async fn a_message_whose_answer_fails_ends_with_an_error() {
         .await;
     assert!(why.contains("no such model"), "{why}");
 }
+
+/// What another program changes in the project while the chat is open counts
+/// there too.
+#[tokio::test]
+async fn a_chat_hears_what_was_changed_elsewhere() {
+    let waits = json!({ "command": "until [ -e it-is-new ]; do sleep 0.05; done" });
+    let leads = MockServer::start(vec![
+        Round::text("Fine."),
+        starts("Add milk"),
+        Round::text("As you like."),
+    ])
+    .await;
+    let works = MockServer::start(vec![
+        Round::tool_call("runs", "bash", waits),
+        Round::text("It is new."),
+        Round::text("There is tea."),
+    ])
+    .await;
+    let place = place(&leads, &works).await;
+    let edit = ["project", "edit", "shop", "--worktrees", "false"];
+    place.run(&edit).await;
+
+    let mut chat = place.command(&["project", "chat"]);
+    chat.env("ACTON_AI_CHAT_UI", "pinned");
+    let played = on_a_terminal(
+        chat,
+        &[
+            (&["Count in dozens."], Then::Answer(b"y")),
+            (
+                &["used in chats here"],
+                Then::Enter("/task new \"Wait here\""),
+            ),
+            (&["it-is-new", "needs your OK"], Then::Answer(b"y")),
+            (&["1 answered"], Then::Enter("Is all well?")),
+            (&["Fine."], Then::Enter("We need milk.")),
+            (&["asks each time, as the project says"], Then::Answer(b"n")),
+            (
+                &["As you like."],
+                Then::Enter("/task new \"What is sold?\" --budget-tokens 50000"),
+            ),
+            (&["2 answered"], Then::Press(b"\x04")),
+        ],
+    );
+    let changed = async {
+        while works.request_count() == 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let edit = "project edit shop --task-budget-usd 2 --coordinator-asks true";
+        place.run(&edit.split(' ').collect::<Vec<_>>()).await;
+        std::fs::write(place.shop.join("it-is-new"), "").expect("written");
+    };
+    tokio::join!(played, changed);
+    let shown = place.json(&["task", "show", "2"]).await;
+    let limits = (&shown["budget_usd"], &shown["budget_tokens"]);
+    assert_eq!(limits, (&json!(2.0), &json!(50000)));
+}

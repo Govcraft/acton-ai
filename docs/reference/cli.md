@@ -717,7 +717,7 @@ The project is the one about the folder you are in. `--project KEY`, before the 
 | `task start N` | Begins one that could not begin, as when the project's limit was used up |
 | `task say N "WORDS"` | Tells the agent more. When its provider is another one by now, that is refused unless you add `--elsewhere` |
 | `task open N` | Shows its chat in this terminal, for you to stay in |
-| `task merge N` | Commits the change on the branch you are on, with the task's title or `--message`. `--as-edits` puts it in your files and leaves the commit to you |
+| `task merge N` | Commits the change on the branch you are on, with the task's title and what was asked below it, or with `--message`. `--as-edits` puts it in your files and leaves the commit to you |
 | `task keep N BRANCH` | Keeps the change as a branch |
 | `task throw-away N --force` | Deletes the change. Nothing brings it back |
 | `task close N` | Is done with a task that changed nothing |
@@ -757,6 +757,7 @@ What an agent in a task needs your OK for is asked in this chat too, with the nu
 | Ctrl+D | Leaves, and stops them too. While agents work you have to press it twice. The next `project chat` goes on where you left |
 
 - The coordinator reads the project's files and has the tools for tasks. It can't change a file, run a command, use the web, stop a task, change a limit, or merge. That is yours.
+- What you change in the project elsewhere, such as its limit, counts here from your next message.
 - It is the agent that `--coordinator` names, with that agent's model and instructions. Without one it is an agent without a role on your default provider.
 - What it costs itself counts for the project's limit.
 - One program at a time has the chat. A task that is open here can't be opened with `acton-ai task open` at the same time.

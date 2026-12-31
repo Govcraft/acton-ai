@@ -35,7 +35,7 @@ pub struct TrustArgs {
     /// ask, auto or deny.
     ///
     /// Defaults to ask in an interactive chat and deny everywhere else.
-    /// Tools named under [tool_policy] allow, or in a job's tools list, are
+    /// Tools named under `[tool_policy]` allow, or in a job's tools list, are
     /// already approved.
     #[arg(long, global = true, value_name = "MODE")]
     pub approval: Option<ApprovalMode>,

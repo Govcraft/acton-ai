@@ -7,7 +7,7 @@ mod shop;
 use acton_ai::agents::{AgentFile, AgentSource, SaveAgent, SaveAgentTo};
 use acton_ai::memory::DeleteSession;
 use acton_ai::prelude::*;
-use acton_ai::projects::work::coordinator::{OpenCoordinator, StopAll};
+use acton_ai::projects::work::coordinator::{CloseCoordinator, OpenCoordinator, StopAll};
 use acton_ai::projects::work::{ProjectView, ReportedState, Settle, TaskError, TaskNow, TaskRuns};
 use acton_ai::session::chat::{Stop, Submit};
 use acton_ai::session::row::{AskedBy, Question, What};
@@ -27,6 +27,11 @@ impl App {
     async fn opens(&self, agreed: bool) -> Result<Talk, TaskError> {
         let opened = self.work.ask(OpenCoordinator { agreed }).await;
         opened.expect("it answers").result.map(Talk)
+    }
+
+    async fn closes(&self) -> Result<(), TaskError> {
+        let closed = timeout(PATIENCE, self.work.ask(CloseCoordinator)).await;
+        closed.expect("in time").expect("it answers").result
     }
 
     async fn talks(&self) -> Talk {
@@ -333,6 +338,43 @@ async fn one_program_at_a_time_has_it() {
     let talk = other.talks().await;
     assert_eq!(told(&talk.0.session.view())[0], "person: hello");
     other.ends().await;
+}
+
+/// It hears of what its agents do first, and what was said is there for
+/// whoever opens it next.
+#[tokio::test]
+async fn it_is_closed_when_nothing_is_under_way() {
+    let machine = Machine::new();
+    let app = machine
+        .app(|project| project.budget = tokens(1_000_000))
+        .await;
+    // There is none yet.
+    assert_eq!(app.closes().await, Ok(()));
+    let talk = app.talks().await;
+    talk.starts("held one").await;
+    assert_eq!(app.closes().await, Err(TaskError::AtWork));
+    machine.model.gate.add_permits(1);
+    app.once(|view| !view.is_under_way()).await;
+    drop(talk);
+    assert_eq!(app.closes().await, Ok(()));
+    let view = app.look().await;
+    let own = view.coordinator.as_ref().expect("there is one");
+    assert_eq!(own.now, TaskNow::AtRest);
+    assert!(own.runs.is_none());
+
+    // Another program can have it now.
+    let other = machine.app(|_| {}).await;
+    let talk = other.talks().await;
+    let rows = told(&talk.0.session.view());
+    assert_eq!(rows.len(), 5, "{rows:#?}");
+    drop(talk);
+    // Who comes back while it closes gets one that is open.
+    let (closed, talk) = tokio::join!(other.closes(), other.opens(false));
+    assert_eq!(closed, Ok(()));
+    let talk = talk.unwrap_or_else(|why| panic!("{why}"));
+    assert!(talk.says("hello").await.contains("hello"));
+    other.ends().await;
+    app.ends().await;
 }
 
 #[tokio::test]

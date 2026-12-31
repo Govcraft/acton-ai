@@ -87,7 +87,7 @@
 //! it ends.
 //!
 //! The model shows its plan with a tool,
-//! [`present_plan`](crate::tools::present_plan). The desk puts that call to
+//! [`present_plan`]. The desk puts that call to
 //! the person like any other. Their yes ends the guard, and the work goes on
 //! in the same turn. A no with words is what to change. A plan that no guard
 //! waits for is not put to anybody.
@@ -400,7 +400,7 @@ pub(crate) fn said(words: &str, keys: &Secrets) -> Option<String> {
 /// them.
 ///
 /// Made before the runtime exists, because the hook has to be installed
-/// before launch, and [opened](Self::open) once there is a runtime to host
+/// before launch, and opened once there is a runtime to host
 /// the desk. Cheap to clone.
 #[derive(Debug, Clone)]
 pub struct Approvals {
