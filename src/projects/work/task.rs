@@ -12,6 +12,9 @@ use crate::types::{ConversationId, ProjectTaskId, WorktreeId};
 /// The most characters of a title that is made of what was asked.
 const MOST_IN_A_TITLE: usize = 80;
 
+/// The most characters of the first line of a commit message.
+const MOST_IN_A_SUBJECT: usize = 72;
+
 /// What the project's coordinator has for a number. It is kept like a task,
 /// and is none: tasks are counted from 1.
 pub(super) const COORDINATOR: u32 = 0;
@@ -145,6 +148,26 @@ impl Task {
     pub fn made_at(&self) -> SystemTime {
         SystemTime::UNIX_EPOCH + Duration::from_secs(self.made_at)
     }
+
+    /// What the commit of its change says, unless the person writes something
+    /// else: its title in a line of a commit's usual length, and below that
+    /// what was asked, where that says more.
+    #[must_use]
+    pub fn commit_message(&self) -> String {
+        let asked = self.words.trim();
+        // One that was cut goes on below.
+        let title = self.title.trim_end_matches('…').trim_end();
+        let subject = cut_between_words(title, MOST_IN_A_SUBJECT);
+        let rest = match asked.split_once('\n') {
+            Some((first, rest)) if first.trim_end() == subject => rest.trim(),
+            None if asked == subject => "",
+            _ => asked,
+        };
+        match rest {
+            "" => subject.to_string(),
+            rest => format!("{subject}\n\n{rest}"),
+        }
+    }
 }
 
 impl TaskStage {
@@ -167,14 +190,24 @@ impl TaskStage {
 pub(super) fn title_of(words: &str) -> String {
     let line = words.lines().map(str::trim).find(|line| !line.is_empty());
     let line = line.unwrap_or_default();
-    if line.chars().count() <= MOST_IN_A_TITLE {
-        return line.to_string();
+    match cut_between_words(line, MOST_IN_A_TITLE) {
+        whole if whole == line => whole.to_string(),
+        cut => format!("{cut}…"),
     }
-    let cut: String = line.chars().take(MOST_IN_A_TITLE).collect();
-    let whole = cut
-        .rsplit_once(' ')
-        .map_or(cut.as_str(), |(whole, _)| whole);
-    format!("{whole}…")
+}
+
+/// As much of `line` as `most` characters hold, cut between two words.
+fn cut_between_words(line: &str, most: usize) -> &str {
+    let Some((end, next)) = line.char_indices().nth(most) else {
+        return line;
+    };
+    let cut = &line[..end];
+    if next == ' ' {
+        return cut.trim_end();
+    }
+    cut.rsplit_once(' ')
+        .map_or(cut, |(whole, _)| whole)
+        .trim_end()
 }
 
 #[cfg(test)]
@@ -190,5 +223,34 @@ mod tests {
         let long = title_of(&"percentiles ".repeat(20));
         assert!(long.ends_with("percentiles…") && long.chars().count() <= MOST_IN_A_TITLE + 1);
         assert_eq!(title_of(" "), "");
+    }
+
+    #[test]
+    fn a_commit_says_all_that_was_asked() {
+        let task = super::super::files::tests::a_task;
+        let short = task("Add milk");
+        assert_eq!(short.commit_message(), "Add milk");
+        let more = task("Add milk\n\nMind the price.\nAsk nobody.");
+        assert_eq!(
+            more.commit_message(),
+            "Add milk\n\nMind the price.\nAsk nobody."
+        );
+
+        let long = "Add a percentile function to the statistics module, with tests for an empty \
+                    list and for one number.";
+        let message = task(long).commit_message();
+        let (subject, body) = message.split_once("\n\n").expect("there is more");
+        assert_eq!(
+            subject,
+            "Add a percentile function to the statistics module, with tests for an"
+        );
+        assert_eq!(body, long);
+
+        // The person's own name for it leads, and what was asked is there.
+        let renamed = Task {
+            title: "Percentiles".to_string(),
+            ..task("Add milk")
+        };
+        assert_eq!(renamed.commit_message(), "Percentiles\n\nAdd milk");
     }
 }

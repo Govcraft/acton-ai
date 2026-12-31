@@ -155,7 +155,8 @@ pub enum TaskCommand {
     Merge {
         /// Its number, as `list` gives it.
         task: u32,
-        /// The message of the commit. Without this it is the task's title.
+        /// The message of the commit. Without this it is the task's title,
+        /// and below that what was asked.
         #[arg(long, short, value_name = "TEXT", conflicts_with = "as_edits")]
         message: Option<String>,
         /// Commit nothing: your files get the change, and you commit it.
@@ -169,7 +170,8 @@ pub enum TaskCommand {
         task: u32,
         /// The new branch.
         branch: String,
-        /// The message of its commit. Without this it is the task's title.
+        /// The message of its commit. Without this it is the task's title,
+        /// and below that what was asked.
         #[arg(long, short, value_name = "TEXT")]
         message: Option<String>,
     },
@@ -328,7 +330,7 @@ impl Command<'_> {
                 let how = Settle::KeepAsBranch {
                     change: change.id.clone(),
                     branch: branch.clone(),
-                    message: message.clone().unwrap_or_else(|| task.title.clone()),
+                    message: message.clone().unwrap_or_else(|| task.commit_message()),
                 };
                 self.settle(*number, how).await
             }
@@ -572,7 +574,10 @@ impl Command<'_> {
         let change = self.change(number).await?;
         let how = match as_edits {
             true => MergeAs::Edits,
-            false => MergeAs::Commit(message.unwrap_or(&task.title).to_string()),
+            false => {
+                let own = message.map(str::to_string);
+                MergeAs::Commit(own.unwrap_or_else(|| task.commit_message()))
+            }
         };
         let Some(onto) = change.goes_to(&how).map(str::to_string) else {
             return Err(CliError::request(not_fitting(number, &change)));

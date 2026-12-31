@@ -271,9 +271,9 @@ pub mod prelude {
     pub use crate::tools::builtins::{BuiltinExecutor, BuiltinTools, UpdatePlanTool};
     pub use crate::tools::sandbox::SandboxedExecution;
     pub use crate::tools::{
-        plan_from_tool_result, Plan, PlanError, PlanNote, PlanStep, PlanStepStatus, PlanStepTitle,
-        PlanTextError, RawPlanStep, Tool, ToolConfig, ToolDefinition, ToolError, ToolErrorKind,
-        ToolExecutorTrait, ToolFuture, UPDATE_PLAN_TOOL,
+        plan_from_tool_call, plan_from_tool_result, Plan, PlanError, PlanNote, PlanStep,
+        PlanStepStatus, PlanStepTitle, PlanTextError, RawPlanStep, Tool, ToolConfig,
+        ToolDefinition, ToolError, ToolErrorKind, ToolExecutorTrait, ToolFuture, UPDATE_PLAN_TOOL,
     };
 
     /// The [`#[tool]`](macro@crate::tool) attribute macro.

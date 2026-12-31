@@ -69,6 +69,15 @@ impl UnfinishedTasks {
     pub const fn count(&self) -> usize {
         self.at_work + self.undecided + self.unreadable
     }
+
+    /// Counts `task`, unless nothing is to become of it any more.
+    pub(super) fn add(&mut self, task: &Task) {
+        match task.stage {
+            TaskStage::Waiting | TaskStage::Working => self.at_work += 1,
+            _ if task.stage.is_over() => {}
+            _ => self.undecided += usize::from(task.worktree.is_some()),
+        }
+    }
 }
 
 /// Does `then` unless a task kept in `folder` is unfinished. No program
@@ -82,11 +91,7 @@ pub(in crate::projects) fn unless_unfinished<T>(
     let mut unfinished = UnfinishedTasks::default();
     for (_, path) in numbered(folder)? {
         match read(&path) {
-            Ok(task) if task.stage.is_over() => {}
-            Ok(task) if matches!(task.stage, TaskStage::Waiting | TaskStage::Working) => {
-                unfinished.at_work += 1;
-            }
-            Ok(task) => unfinished.undecided += usize::from(task.worktree.is_some()),
+            Ok(task) => unfinished.add(&task),
             Err(TaskError::NoSuchTask) => {}
             Err(_) => unfinished.unreadable += 1,
         }

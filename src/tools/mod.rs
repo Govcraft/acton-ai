@@ -79,9 +79,9 @@ pub use definition::{
 pub use error::{ToolError, ToolErrorKind};
 pub use output::ToolOutput;
 pub use plan::{
-    plan_from_tool_result, Plan, PlanError, PlanNote, PlanStep, PlanStepStatus, PlanStepTitle,
-    PlanTextError, RawPlanStep, UnknownPlanStepStatus, MAX_NOTE_CHARS, MAX_PLAN_STEPS,
-    MAX_STEP_CHARS, MIN_PLAN_STEPS, UPDATE_PLAN_TOOL,
+    plan_from_tool_call, plan_from_tool_result, Plan, PlanError, PlanNote, PlanStep,
+    PlanStepStatus, PlanStepTitle, PlanTextError, RawPlanStep, UnknownPlanStepStatus,
+    MAX_NOTE_CHARS, MAX_PLAN_STEPS, MAX_STEP_CHARS, MIN_PLAN_STEPS, UPDATE_PLAN_TOOL,
 };
 pub use sandbox::{
     Sandbox, SandboxExecutionFuture, SandboxFactory, SandboxFactoryFuture, SandboxedExecution,
