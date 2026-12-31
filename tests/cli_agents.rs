@@ -234,8 +234,8 @@ async fn an_agents_file_is_changed_in_the_persons_editor() {
     assert!(drawn.contains("What you wrote is in"), "{drawn}");
     // Under its own name, where a restart leaves it.
     let kept = |said: &str| {
-        let words = said.split_whitespace();
-        let path = words.filter(|word| word.ends_with("/reviewer.md")).last();
+        let mut words = said.split_whitespace();
+        let path = words.rfind(|word| word.ends_with("/reviewer.md"));
         let path = PathBuf::from(path.unwrap_or_else(|| panic!("no path: {said}")));
         assert!(path.starts_with(place.home.path().join(".data")), "{said}");
         std::fs::read_to_string(path).expect("it is kept")

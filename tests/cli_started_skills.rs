@@ -263,7 +263,10 @@ async fn the_line_prompt_asks_about_a_projects_skill_too() {
             (&["You"], Then::Enter("/deploy v1")),
             (&["the skill deploy", "[esc] later"], Then::Answer(b"n")),
             (&["not sent", "You"], Then::Enter("/deploy v2")),
-            (&["when you were last asked", "[esc] later"], Then::Answer(b"y")),
+            (
+                &["when you were last asked", "[esc] later"],
+                Then::Answer(b"y"),
+            ),
             (&["Shipped.", "You"], Then::Enter("/exit")),
         ],
     )
