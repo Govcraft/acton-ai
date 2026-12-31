@@ -772,8 +772,9 @@ pub(crate) struct SentBeside {
     pub(crate) max_tool_rounds: usize,
 }
 
-/// What the caller wrote, for a turn that has these `tools`: without the
-/// lines of the default prompt that name a tool the turn doesn't have.
+/// What the caller wrote, for a turn that has these `tools`: where it holds
+/// the default prompt or the application's own, that says of tools what is
+/// true of these.
 fn fitted(runtime: &ActonAI, tools: &[ToolSpec], written: &str) -> String {
     let policy = runtime.tool_policy();
     let permitted = |name: &str| policy.is_none_or(|policy| policy.permits_name(name));
@@ -781,14 +782,15 @@ fn fitted(runtime: &ActonAI, tools: &[ToolSpec], written: &str) -> String {
         .iter()
         .map(|tool| &tool.definition)
         .filter(|tool| permitted(&tool.name));
-    let named = offered.clone().map(|tool| tool.name.as_str());
+    let names: Vec<&str> = offered.clone().map(|tool| tool.name.as_str()).collect();
     let offered = crate::conversation::DefaultPromptTools {
         propose_settings: offered
             .into_iter()
             .any(crate::config::tool::may_propose_with),
-        ..crate::conversation::DefaultPromptTools::offered(named)
+        ..crate::conversation::DefaultPromptTools::offered(names.iter().copied())
     };
-    crate::conversation::fit_to_tools(written, offered).into_owned()
+    let own = runtime.tool_prompt();
+    crate::conversation::fit_to_tools(written, offered, &names, own).into_owned()
 }
 
 /// The system message with `system`, and the date where it is told.
@@ -2241,10 +2243,9 @@ impl PromptBuilder {
         // checkpoint fingerprint below is taken from what the caller wrote,
         // so a turn retried after midnight is still the same turn.
         //
-        // The default prompt names three tools. It is sent without the
-        // lines about any of them this request does not offer; like the
-        // date, that is done to the message and not to what the caller
-        // wrote. The same tools give the same text on every turn.
+        // The default prompt and an application's own speak of tools, and
+        // are fitted to those this request offers. Like the date, that is
+        // done to the message and not to what the caller wrote. The same tools give the same text on every turn.
         let system_prompt = system_prompt.map(|written| fitted(&runtime, &tools, &written));
         let system = system_message(&runtime, system_prompt.as_deref(), date_in_prompt);
         let mut messages: Vec<Message> = system.into_iter().map(Message::system).collect();

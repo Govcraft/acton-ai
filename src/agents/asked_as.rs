@@ -21,6 +21,9 @@ use crate::session::note::is_question;
 /// How the note begins, which is also what it is known by in a history.
 const OPENING: &str = "The user has changed who answers.";
 
+/// How it begins when the same agent goes by other instructions.
+const NEW_VERSION: &str = "The user has changed the instructions you follow.";
+
 /// Whom the model of a chat was asked as, in order. Nothing at all is a chat
 /// that never had an agent, or one of which nobody kept it.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -141,7 +144,7 @@ pub(crate) fn is_told(history: &[Message]) -> bool {
         let text = it.text();
         note::inside(&text)
             .iter()
-            .any(|inside| inside.starts_with(OPENING))
+            .any(|inside| inside.starts_with(OPENING) || inside.starts_with(NEW_VERSION))
     })
 }
 
@@ -150,6 +153,12 @@ pub(crate) fn is_told(history: &[Message]) -> bool {
 fn told(was: Option<&Role>, now: Option<&Role>) -> String {
     let facts = "What they say still holds, and you may use it.";
     match now {
+        Some(agent) if was.is_some_and(|was| was.name == agent.name) => format!(
+            "{NEW_VERSION} You are still \"{}\", and from the next message on you follow your \
+             instructions as they stand now. The answers above were given under the earlier \
+             ones, so don't copy their language, form or manner. {facts}",
+            named(agent)
+        ),
         Some(agent) => format!(
             "{OPENING} From the next message on you are \"{}\", and you follow your \
              instructions as that agent. The answers above were not given in that role, so \
@@ -227,6 +236,19 @@ mod tests {
             [false, true, false, true, true, false, true, false],
             "at each change, and not at the start or between"
         );
+    }
+
+    #[test]
+    fn a_new_version_of_the_same_agent_is_not_another_role() {
+        let (was, now) = (agent("pirate", "Say arr."), agent("pirate", "Say ahoy."));
+        let mut history = Vec::new();
+        let mut asked = AskedAs::default();
+        turn(&mut asked, Some(&was), &mut history);
+        assert!(turn(&mut asked, Some(&now), &mut history));
+        let note = history[2].text();
+        assert!(note.contains("You are still \"pirate\""), "{note}");
+        assert!(!note.contains("in that role"), "{note}");
+        assert!(is_told(&history[..3]), "it is known again by its opening");
     }
 
     #[test]

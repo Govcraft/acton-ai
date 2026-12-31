@@ -20,16 +20,15 @@ use crate::agents::{
     LookAtAgents, NO_AGENT,
 };
 use crate::agreements::Answer;
-use crate::approval::{make_safe, SETTINGS_TOOL};
+use crate::approval::make_safe;
 use crate::config::conversation::{ConversationChoice, ConversationSettings, NotChosen};
-use crate::conversation::{Conversation, EXIT_CONVERSATION_TOOL};
+use crate::conversation::Conversation;
 use crate::facade::ActonAI;
 use crate::instructions::AnswerError;
-use crate::memory::{MEMORY_FORGET_TOOL, MEMORY_SAVE_TOOL, MEMORY_SEARCH_TOOL, MEMORY_UPDATE_TOOL};
 use crate::providers::{ProviderInfo, ProviderLocation};
 use crate::session::choices::{ChoiceMade, ChooseForConversation};
 use crate::session::sessions::Session;
-use crate::tools::builtins::{BuiltinTools, ACTIVATE_SKILL_TOOL, LIST_SKILLS_TOOL};
+use crate::tools::builtins::is_own_tool;
 
 /// How long the keeper gets for a look or a change. The files are small and
 /// on this machine.
@@ -394,19 +393,8 @@ pub(crate) fn tools_of(agent: &AgentFile) -> String {
 /// The tools `agent` names that are none of acton-ai's own, said in a line.
 /// Only a chat knows what its MCP servers bring.
 pub(crate) fn not_built_in(agent: &AgentFile) -> Option<String> {
-    let own = [
-        MEMORY_SAVE_TOOL,
-        MEMORY_SEARCH_TOOL,
-        MEMORY_UPDATE_TOOL,
-        MEMORY_FORGET_TOOL,
-        LIST_SKILLS_TOOL,
-        ACTIVATE_SKILL_TOOL,
-        SETTINGS_TOOL,
-        EXIT_CONVERSATION_TOOL,
-    ];
-    let own = [BuiltinTools::available(), own.to_vec()].concat();
     let others = agent.tools.iter().flatten();
-    let others = others.filter(|tool| !own.contains(&tool.as_str()));
+    let others = others.filter(|tool| !is_own_tool(tool));
     let others: Vec<_> = others.map(String::as_str).collect();
     (!others.is_empty()).then(|| {
         format!(

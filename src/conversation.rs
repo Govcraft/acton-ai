@@ -58,8 +58,10 @@ pub use adding::{Added, AddedMessage, Adding, Addition, AnythingToAdd};
 type InputMapperFn = Box<dyn FnMut(&str) -> String + Send>;
 
 mod default_prompt;
+mod tool_prompt;
 pub(crate) use default_prompt::fit_to_tools;
 pub use default_prompt::{default_system_prompt, DefaultPromptTools, DEFAULT_SYSTEM_PROMPT};
+pub use tool_prompt::ToolPrompt;
 
 /// Name of the conversation-exit tool the chat loop injects.
 ///

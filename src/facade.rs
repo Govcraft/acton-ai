@@ -334,6 +334,8 @@ pub(crate) struct ActonAIInner {
     /// `None` is what lets the prompt loop skip the gate entirely rather than
     /// consult an empty policy on every call — the same shape `budget` uses.
     pub(crate) tool_policy: Option<crate::policy::ToolPolicy>,
+    /// What the application's system prompt says of tools.
+    pub(crate) tool_prompt: Option<crate::conversation::ToolPrompt>,
     /// Who rules on a tool call, as launch resolved it.
     pub(crate) approval_in_force: crate::safe_defaults::ApprovalInForce,
     /// The approval desk, when calls go through one.
@@ -1243,6 +1245,11 @@ impl ActonAI {
     /// never allocates.
     pub(crate) fn tool_policy(&self) -> Option<&crate::policy::ToolPolicy> {
         self.inner.tool_policy.as_ref()
+    }
+
+    /// The application's own words on its tools, which a request is fitted by.
+    pub(crate) fn tool_prompt(&self) -> Option<&crate::conversation::ToolPrompt> {
+        self.inner.tool_prompt.as_ref()
     }
 
     /// The audit log and its settings, or `None` when no trail is configured.
@@ -3006,6 +3013,8 @@ pub struct ActonAIBuilder {
     /// **wholesale** — the rule budgets already follow, and for the same
     /// reason: a half-merged policy is a rule nobody wrote.
     tool_policy: Option<crate::policy::ToolPolicy>,
+    /// What the application's system prompt says of tools.
+    tool_prompt: Option<crate::conversation::ToolPrompt>,
     /// The `[tool_policy]` section, used only when the builder sets no policy
     /// of its own. Resolved at launch rather than in
     /// [`apply_config`](Self::apply_config), so `.tool_policy(..)` wins
@@ -3855,6 +3864,22 @@ impl ActonAIBuilder {
     #[must_use]
     pub fn tool_policy(mut self, policy: crate::policy::ToolPolicy) -> Self {
         self.tool_policy = Some(policy);
+        self
+    }
+
+    /// Names what your system prompt says of tools, so that each request is
+    /// sent only what is true of the tools it offers: a chat can run as an
+    /// agent with a few of them.
+    ///
+    /// A system prompt that holds [`ToolPrompt::whole`] has that part fitted.
+    /// Any other is sent as it is, but for
+    /// [`DEFAULT_SYSTEM_PROMPT`](crate::conversation::DEFAULT_SYSTEM_PROMPT),
+    /// which is fitted without this.
+    ///
+    /// [`ToolPrompt::whole`]: crate::conversation::ToolPrompt::whole
+    #[must_use]
+    pub fn tool_prompt(mut self, prompt: crate::conversation::ToolPrompt) -> Self {
+        self.tool_prompt = Some(prompt);
         self
     }
 
@@ -6530,6 +6555,7 @@ impl ActonAIBuilder {
                 keys,
                 introspection,
                 tool_policy,
+                tool_prompt: self.tool_prompt.take(),
                 approval_in_force,
                 approvals,
                 audit,

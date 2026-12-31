@@ -2,7 +2,7 @@
 title: Conversation
 ---
 
-Complete API reference for `Conversation`, `ConversationBuilder`, `ChatConfig`, `StreamToken`, and the `DEFAULT_SYSTEM_PROMPT` constant.
+Complete API reference for `Conversation`, `ConversationBuilder`, `ChatConfig`, `StreamToken`, `ToolPrompt`, and the `DEFAULT_SYSTEM_PROMPT` constant.
 
 ---
 
@@ -17,6 +17,23 @@ pub const DEFAULT_SYSTEM_PROMPT: &str = "You are a helpful assistant in a termin
 The default system prompt used by `Conversation::run_chat()` and by `acton-ai chat` when no system prompt has been set. It gives the model a short list of rules for using tools, and names three tools: `list_skills`, `activate_skill` and `exit_conversation`. The constant is the prompt as it reads when all three are offered.
 
 A request is never told about a tool it is not offered. When a system prompt holds this text, the lines about a tool the request does not offer are left out of what is sent, and the remaining rules are numbered without a gap. This happens where the request is put together, so it applies to `chat`, `chat -m`, jobs, `run_chat` and a conversation of your own that set `.system(DEFAULT_SYSTEM_PROMPT)`. Text before or after the default is kept. A system prompt of your own is sent as you wrote it.
+
+A request that can't read files, change them and run commands, as one of an agent with a few tools, is sent another opening: which tools it has, what it can't do, and that it should say so when it is asked for that. The rules then name only the work its tools can do.
+
+### `ToolPrompt`
+
+```rust
+let prompt = ToolPrompt::new("You are the assistant of a shop.")
+    .tools_in("/work/shop")
+    .when(["list_skills"], "Look at the list of skills once.");
+let whole = prompt.whole();
+let ai = ActonAI::builder().tool_prompt(prompt) /* ... */;
+let chat = ai.conversation().system(whole) /* ... */;
+```
+
+What a system prompt of your own says of tools, in parts that follow from the tools a request offers. Give it to the builder and use `whole()` in your system prompts. A request with every tool is sent that text as it is. Another is sent what is true of its tools in its place, and the text around it is kept.
+
+`tools_in(folder)` says what the tools do and in which folder. `when(tools, text)` is said when all of `tools` are offered, and `when_any(text)` when there is any.
 
 ### `default_system_prompt`
 
