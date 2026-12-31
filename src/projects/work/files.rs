@@ -72,6 +72,9 @@ pub(super) enum Changed {
     /// Nothing: only what the file says now is wanted.
     Nothing,
     Stage(TaskStage),
+    /// The person decided this, and it is about to be carried out. `None`
+    /// when that came to nothing.
+    EndsAs(Option<TaskStage>),
     /// What it is only when an agent worked on it until now.
     StageIfWorking(TaskStage),
     Worktree(WorktreeId),
@@ -262,7 +265,11 @@ fn make_change(folder: &Path, number: u32, change: Changed) -> Result<Task, Task
         Changed::Nothing => {}
         Changed::Title(title) => task.title = title,
         _ if task.stage.is_over() => return Err(TaskError::IsOver),
-        Changed::Stage(stage) => task.stage = stage,
+        Changed::Stage(stage) => {
+            task.stage = stage;
+            task.ends_as = None;
+        }
+        Changed::EndsAs(stage) => task.ends_as = stage,
         Changed::StageIfWorking(stage) => {
             if task.stage == TaskStage::Working {
                 task.stage = stage;
@@ -301,6 +308,7 @@ pub(super) mod tests {
             conversation: None,
             made_at: 0,
             stage: TaskStage::Waiting,
+            ends_as: None,
             revision: 0,
         }
     }

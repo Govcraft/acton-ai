@@ -18,7 +18,7 @@ use acton_ai::projects::work::{
 };
 use acton_ai::projects::{LookAtProjects, ProjectFile, ProjectKeeper, SaveProject, SaveProjectTo};
 use acton_ai::session::asked::AnswerCall;
-use acton_ai::worktrees::{Change, MergeAs};
+use acton_ai::worktrees::{Change, MergeAs, WorktreeError};
 use serde_json::json;
 use tokio::time::timeout;
 
@@ -599,5 +599,99 @@ async fn nobody_sees_a_project_who_may_not() {
     let own = app.hand_out(None, "hello").await.expect("handed out");
     app.answered(own.number).await;
     assert_eq!(app.look().await.tasks.len(), 1);
+    app.ends().await;
+}
+
+/// The file of a task, as another program or a full disk may leave it.
+fn file_of(machine: &Machine, number: u32) -> PathBuf {
+    machine.root().join(format!("tasks/shop/{number:04}.json"))
+}
+
+#[tokio::test]
+async fn a_task_can_be_ended_when_its_worktree_is_gone() {
+    let machine = Machine::new();
+    let app = machine.app(|_| {}).await;
+    for words in ["write milk.txt fresh", "write tea.txt green"] {
+        app.hand_out(None, words).await.expect("handed out");
+    }
+    for number in [1, 2] {
+        app.answered(number).await;
+        app.stop(number).await.expect("it is stopped");
+        let before = std::fs::read(file_of(&machine, number)).expect("read");
+        let thrown = app.settle(number, Settle::ThrowAway).await;
+        assert_eq!(thrown.expect("thrown away").stage, TaskStage::ThrownAway);
+        // The program was killed before it said so in the file, and nobody
+        // knows what it did.
+        std::fs::write(file_of(&machine, number), before).expect("written");
+    }
+    app.ends().await;
+
+    let app = machine.app(|_| {}).await;
+    let gone = TaskError::Worktree(WorktreeError::NoSuchWorktree);
+    assert_eq!(app.change(1).await, Err(gone));
+    for (number, how) in [(1, Settle::Close), (2, Settle::ThrowAway)] {
+        let ended = app.settle(number, how).await.expect("it is over");
+        assert!(ended.stage.is_over(), "{ended:?}");
+        assert_eq!(ended.stage, TaskStage::WorktreeGone);
+    }
+    app.ends().await;
+}
+
+#[tokio::test]
+async fn a_merge_that_was_not_noted_is_found_out() {
+    let machine = Machine::new();
+    let app = machine.app(|_| {}).await;
+    for (number, words) in [(1, "write milk.txt fresh"), (2, "write tea.txt green")] {
+        app.hand_out(None, words).await.expect("handed out");
+        app.answered(number).await;
+        app.stop(number).await.expect("it is stopped");
+    }
+    let other = machine.app(|_| {}).await;
+    for number in [1, 2] {
+        let change = app.change(number).await.expect("read");
+        let before = std::fs::read(file_of(&machine, number)).expect("read");
+        app.settle(number, merging(&change)).await.expect("merged");
+        // As it was just before the program was killed.
+        let mut before: serde_json::Value = serde_json::from_slice(&before).expect("read");
+        before["ends_as"] = serde_json::json!({ "merged": { "branch": "main", "commit": null } });
+        let before = serde_json::to_vec_pretty(&before).expect("written");
+        std::fs::write(file_of(&machine, number), before).expect("written");
+    }
+    let merged = TaskStage::Merged {
+        branch: "main".to_string(),
+        commit: None,
+    };
+    // Whoever decides again hears what became of it.
+    let thrown = other.settle(1, Settle::ThrowAway).await;
+    assert_eq!(thrown.expect("it is over").stage, merged);
+    // And whoever opens the project sees it.
+    let view = other.look().await;
+    assert_eq!(view.task(2).expect("it is there").task.stage, merged);
+    other.ends().await;
+    app.ends().await;
+}
+
+#[tokio::test]
+async fn a_decision_that_came_to_nothing_changes_nothing() {
+    let machine = Machine::new();
+    let app = machine.app(|_| {}).await;
+    let task = app.hand_out(None, "write milk.txt fresh").await;
+    task.expect("it is handed out");
+    app.answered(1).await;
+    app.stop(1).await.expect("it is stopped");
+    let change = app.change(1).await.expect("read");
+    // Refused, and once cut off before it had begun.
+    let refused = app.settle(1, Settle::Close).await;
+    assert_eq!(refused, Err(TaskError::HasChange));
+    let file = std::fs::read(file_of(&machine, 1)).expect("read");
+    let mut file: serde_json::Value = serde_json::from_slice(&file).expect("read");
+    assert_eq!(file.get("ends_as"), None);
+    file["ends_as"] = serde_json::json!("thrown_away");
+    let file = serde_json::to_vec_pretty(&file).expect("written");
+    std::fs::write(file_of(&machine, 1), file).expect("written");
+    let view = app.look().await;
+    let stage = &view.task(1).expect("it is there").task.stage;
+    assert!(matches!(stage, TaskStage::Answered { .. }), "{stage:?}");
+    app.settle(1, merging(&change)).await.expect("it is merged");
     app.ends().await;
 }

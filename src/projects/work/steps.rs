@@ -21,7 +21,8 @@ use crate::projects::FoundProject;
 use crate::tell;
 use crate::types::{ProjectTaskId, WorktreeId};
 use crate::worktrees::{
-    KeepAsBranch, LookAtChange, MergeChange, RestWorktree, ThrowAway, Worktrees,
+    KeepAsBranch, LookAtChange, MergeChange, NotKept, NotMerged, RestWorktree, ThrowAway,
+    WorktreeError, Worktrees,
 };
 
 pub(super) async fn change(
@@ -87,6 +88,7 @@ pub(super) async fn hand_out(
         conversation: None,
         made_at: u64::try_from(made_at).unwrap_or(0),
         stage: TaskStage::Waiting,
+        ends_as: None,
         revision: 0,
     };
     let kept: Result<TaskKept, _> = files.ask(AddTask(task)).await;
@@ -155,7 +157,15 @@ impl WorkConfig {
                 tracing::debug!(%error, number = task.number, "a task stays as it is");
             }
         }
-        if !broken_off.is_empty() {
+        let decided = list.tasks.iter().filter(|task| task.ends_as.is_some());
+        let decided: Vec<Task> = decided.cloned().collect();
+        for task in &decided {
+            let own = worktrees.get(&task.folder);
+            if let Err(error) = self.catches_up(files, own, task).await {
+                tracing::debug!(%error, number = task.number, "a decision stays open");
+            }
+        }
+        if !broken_off.is_empty() || !decided.is_empty() {
             let again = files.ask(ReadTasks).await;
             list = again.map_err(|error| no_answer(&error))?.result?;
         }
@@ -186,6 +196,24 @@ impl WorkConfig {
         result.map(drop)
     }
 
+    /// Finds out whether a decision was carried out that a program was killed
+    /// in, or could not note.
+    async fn catches_up(
+        &self,
+        files: &ActorHandle,
+        worktrees: Option<&ActorHandle>,
+        task: &Task,
+    ) -> Result<(), TaskError> {
+        self.claim(&task.chat).await?;
+        let result = async {
+            let now = change(files, task.number, Changed::Nothing).await?;
+            caught_up(files, worktrees, now).await
+        };
+        let result = result.await;
+        release(&self.store, &task.chat).await;
+        result.map(drop)
+    }
+
     /// Has the task for this program alone, by the name of its chat. That
     /// works also when the chat is gone.
     async fn claim(&self, chat: &str) -> Result<(), TaskError> {
@@ -204,6 +232,9 @@ impl WorkConfig {
     }
 
     /// Does what the person decided about a task that nobody works on.
+    ///
+    /// When it turns out that an earlier decision was carried out after all,
+    /// the task is returned as that left it.
     pub(super) async fn settle(
         &self,
         files: &ActorHandle,
@@ -218,9 +249,42 @@ impl WorkConfig {
             if now.stage.is_over() {
                 return Err(TaskError::IsOver);
             }
-            let own = now.worktree.clone().zip(worktrees);
-            let stage = carry_out(own, how).await?;
-            change(files, task.number, Changed::Stage(stage)).await
+            let now = match caught_up(files, worktrees.as_ref(), now.clone()).await {
+                Ok(caught_up) if caught_up.stage.is_over() => return Ok(caught_up),
+                Ok(caught_up) => caught_up,
+                // Its worktree is there, and what is in it is of no matter.
+                Err(TaskError::Worktree(WorktreeError::Failed(_)))
+                    if matches!(how, Settle::ThrowAway) =>
+                {
+                    now
+                }
+                Err(why) => return Err(why),
+            };
+            let Some(own) = now.worktree.clone().zip(worktrees) else {
+                let stage = without_worktree(&how)?;
+                return change(files, task.number, Changed::Stage(stage)).await;
+            };
+            let noted = Changed::EndsAs(Some(ends_as(&how)));
+            let noted = change(files, task.number, noted).await?;
+            let may_be_gone = matches!(how, Settle::Close | Settle::ThrowAway);
+            let stage = match carry_out(own, how).await {
+                Ok(stage) => stage,
+                Err(TaskError::Worktree(WorktreeError::NoSuchWorktree)) if may_be_gone => {
+                    TaskStage::WorktreeGone
+                }
+                Err(why) => {
+                    if is_as_it_was(&why) {
+                        change(files, task.number, Changed::EndsAs(None)).await?;
+                    }
+                    return Err(why);
+                }
+            };
+            let kept = change(files, task.number, Changed::Stage(stage.clone())).await;
+            Ok(kept.unwrap_or_else(|error| {
+                // It is done all the same, and the next look notes it.
+                tracing::warn!(%error, number = task.number, "a decision is not noted yet");
+                Task { stage, ..noted }
+            }))
         };
         let result = result.await;
         release(&self.store, &task.chat).await;
@@ -228,18 +292,82 @@ impl WorkConfig {
     }
 }
 
+/// How far a task without a worktree is after a decision.
+fn without_worktree(how: &Settle) -> Result<TaskStage, TaskError> {
+    match how {
+        // What it did, it did in the person's own files.
+        Settle::Close | Settle::ThrowAway => Ok(TaskStage::Closed),
+        Settle::Merge { .. } | Settle::KeepAsBranch { .. } => Err(TaskError::NoWorktree),
+    }
+}
+
+/// How far a task is once `how` was carried out, as far as that is known
+/// before.
+fn ends_as(how: &Settle) -> TaskStage {
+    match how {
+        Settle::Merge { onto, .. } => TaskStage::Merged {
+            branch: onto.clone(),
+            commit: None,
+        },
+        Settle::KeepAsBranch { branch, .. } => TaskStage::Kept {
+            branch: branch.clone(),
+        },
+        Settle::ThrowAway => TaskStage::ThrownAway,
+        Settle::Close => TaskStage::Closed,
+    }
+}
+
+/// Whether nothing was done, and nothing will be: a step that failed or gave
+/// no answer may have come far enough to be finished later.
+fn is_as_it_was(why: &TaskError) -> bool {
+    !matches!(
+        why,
+        TaskError::NotStarted { .. }
+            | TaskError::Worktree(WorktreeError::CutOffMerge(_) | WorktreeError::Failed(_))
+            | TaskError::NotMerged(NotMerged::Failed(
+                WorktreeError::CutOffMerge(_) | WorktreeError::Failed(_)
+            ))
+            | TaskError::NotABranch(NotKept::Failed(
+                WorktreeError::CutOffMerge(_) | WorktreeError::Failed(_)
+            ))
+    )
+}
+
+/// The task as it is after the decision that its file has a note of. A
+/// worktree goes only when a decision was carried out, so one that is gone
+/// says that it was. Fails while that can't be known.
+async fn caught_up(
+    files: &ActorHandle,
+    worktrees: Option<&ActorHandle>,
+    task: Task,
+) -> Result<Task, TaskError> {
+    let (Some(ends_as), Some(worktree), Some(worktrees)) =
+        (task.ends_as.clone(), task.worktree.clone(), worktrees)
+    else {
+        return Ok(task);
+    };
+    // Whoever has the worktrees puts a merge that was cut off in order first.
+    let look = LookAtChange { worktree };
+    let looked = worktrees.ask_with_timeout(look, GIT_LIMIT).await;
+    let looked = looked.map_err(|error| no_answer(&error))?.result;
+    let is_now = match looked {
+        Err(WorktreeError::NoSuchWorktree) => Changed::Stage(ends_as),
+        Err(why) => return Err(TaskError::Worktree(why)),
+        Ok(change) => match &change.fits {
+            Err(NotMerged::Failed(why @ WorktreeError::CutOffMerge(_))) => {
+                return Err(TaskError::Worktree(why.clone()));
+            }
+            _ => Changed::EndsAs(None),
+        },
+    };
+    change(files, task.number, is_now).await
+}
+
 /// Carries a decision out, and says how far the task is then.
 async fn carry_out(
-    own: Option<(WorktreeId, ActorHandle)>,
+    (worktree, worktrees): (WorktreeId, ActorHandle),
     how: Settle,
 ) -> Result<TaskStage, TaskError> {
-    let Some((worktree, worktrees)) = own else {
-        return match how {
-            // What it did, it did in the person's own files.
-            Settle::Close | Settle::ThrowAway => Ok(TaskStage::Closed),
-            Settle::Merge { .. } | Settle::KeepAsBranch { .. } => Err(TaskError::NoWorktree),
-        };
-    };
     match how {
         Settle::Merge { change, onto, how } => {
             let merge = MergeChange {

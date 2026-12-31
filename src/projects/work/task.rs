@@ -44,6 +44,11 @@ pub struct Task {
     pub(super) made_at: u64,
     /// How far it is.
     pub stage: TaskStage,
+    /// How far it is once its worktree is gone. The person's decision is
+    /// noted here before it is carried out, because the program can be killed
+    /// between that and the note that it was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) ends_as: Option<TaskStage>,
     /// How often its file was changed.
     pub(super) revision: u32,
 }
@@ -77,7 +82,8 @@ pub enum TaskStage {
     Merged {
         /// The branch it is on.
         branch: String,
-        /// The commit. `None` when the change was left uncommitted.
+        /// The commit. `None` when the change was left uncommitted, and when
+        /// the program was killed before it could note which one it is.
         commit: Option<String>,
     },
     /// The person kept its change as a branch.
@@ -89,6 +95,9 @@ pub enum TaskStage {
     ThrownAway,
     /// The person closed it, and there was no change.
     Closed,
+    /// The person closed it when its worktree was gone already. What became
+    /// of its change isn't known: say so.
+    WorktreeGone,
 }
 
 impl Task {
@@ -106,7 +115,11 @@ impl TaskStage {
     pub const fn is_over(&self) -> bool {
         matches!(
             self,
-            Self::Merged { .. } | Self::Kept { .. } | Self::ThrownAway | Self::Closed
+            Self::Merged { .. }
+                | Self::Kept { .. }
+                | Self::ThrownAway
+                | Self::Closed
+                | Self::WorktreeGone
         )
     }
 }
