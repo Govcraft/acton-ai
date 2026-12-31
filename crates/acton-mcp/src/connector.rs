@@ -386,6 +386,14 @@ fn child_command(
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
     }
+    // A server speaks over its pipes. Windows would open a console window for
+    // it as well when this program has none, and the window would stay for as
+    // long as the server runs.
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
     cmd
 }
 

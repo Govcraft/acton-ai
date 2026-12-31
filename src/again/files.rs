@@ -461,7 +461,15 @@ async fn link_like(from: &Path, to: &Path) -> std::io::Result<()> {
 /// Runs git in `directory` and returns what it printed, or what it said
 /// went wrong.
 async fn git(directory: &Path, arguments: &[&str]) -> Result<String, String> {
-    let output = Command::new("git")
+    let mut git = Command::new("git");
+    // Without this, a console window opens for each of these on Windows when
+    // the program has no console of its own, as a desktop app has none.
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        git.creation_flags(CREATE_NO_WINDOW);
+    }
+    let output = git
         .arg("-C")
         .arg(directory)
         .args(arguments)

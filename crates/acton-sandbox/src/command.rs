@@ -21,7 +21,8 @@ use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
 ///   groups of their own, as `timeout 60 make` makes one. A process that
 ///   started its own group and whose parent is gone, as a daemon arranges,
 ///   is out of reach.
-/// - On Windows, the job object it is put in right after it starts.
+/// - On Windows, the job object it is put in right after it starts. No console
+///   window opens for the command there, also when this program has none.
 ///
 /// A command that finished keeps what it left running in the background: a
 /// development server started with `&` is there to be used.
@@ -166,6 +167,10 @@ mod running {
     use std::sync::{Mutex, MutexGuard, PoisonError};
     use tokio::process::{Child, Command};
 
+    /// `CREATE_NO_WINDOW`: the command gets a console, and no window for it.
+    #[cfg(windows)]
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
     #[derive(Debug)]
     pub(super) struct Entry(u64);
 
@@ -194,6 +199,10 @@ mod running {
                 "the program is ending",
             ));
         }
+        // What a command says goes to its caller. Windows would give it a
+        // console window as well when this program has none.
+        #[cfg(windows)]
+        command.creation_flags(CREATE_NO_WINDOW);
         let child = command.spawn()?;
         let entry = Tree::of(&child).map(|tree| {
             running.added += 1;
