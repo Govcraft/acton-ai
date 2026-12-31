@@ -1,4 +1,5 @@
-//! The provider, reasoning effort and temperature of an open chat.
+//! The provider, reasoning effort and temperature of an open chat, and the
+//! agent it runs as.
 //!
 //! A person picks a model in one chat and means that chat. The session
 //! holds what they chose, sends it with each question, and keeps it with the
@@ -13,7 +14,7 @@ use super::open::STORE_REPLY;
 use super::rules::{Event, Kept};
 use super::when_done;
 use crate::config::conversation::{
-    provider_called, ConversationChoice, ConversationSettings, NotChosen, OpensOn,
+    provider_called, unfit, ConversationChoice, ConversationSettings, Finds, NotChosen, OpensOn,
 };
 use crate::config::tool::{Proposable, ProposeSetting};
 use crate::config::Caller;
@@ -57,6 +58,10 @@ pub struct ChatSettings {
     /// [sends](super::chat::SendNext) them or takes them back. `None` while
     /// nothing is held for that.
     pub not_made: Option<Arc<NotChosen>>,
+    /// The tools that the chat's [agent](ConversationSettings::agent) names
+    /// and nobody here has, such as those of an MCP server that isn't
+    /// connected. The agent does without them, so a front end says so.
+    pub tools_not_there: Arc<[String]>,
 }
 
 impl ChatSettings {
@@ -174,8 +179,8 @@ pub(super) struct Choices {
     /// A question the chat's companions are done with. It goes once it is
     /// known where to.
     prepared: Option<Prepared>,
-    /// Whether the registry is adding the chat's model again.
-    adding: bool,
+    /// The provider and its model that the registry is adding for the chat.
+    adding: Option<(String, String)>,
     /// Those who hear when the choices are saved the next time.
     next: Vec<OutboundEnvelope>,
     saving: Option<Saving>,
@@ -266,7 +271,12 @@ impl Choices {
 
     /// What answers the next question.
     pub(super) fn answers(&self, setup: &Setup) -> Option<AnsweredBy> {
-        self.on(setup).as_ref().map(AnsweredBy::of)
+        let by = AnsweredBy::of(&self.on(setup)?);
+        let agent = self.shown.own.agent();
+        Some(AnsweredBy {
+            agent: agent.map(|agent| agent.name.clone()),
+            ..by
+        })
     }
 
     /// The provider the chat is on.
@@ -305,6 +315,10 @@ impl Choices {
         if matches!(self.shown.provider, OpensOn::Chosen(_)) {
             self.shown.not_added = None;
         }
+        let tools = own.agent().and_then(|agent| agent.tools.as_ref());
+        let tools = tools.into_iter().flatten();
+        let missing = tools.filter(|tool| !setup.conversation.knows_tool(tool));
+        self.shown.tools_not_there = missing.cloned().collect();
         self.shown.own = Arc::new(own);
         self.lists();
     }
@@ -350,10 +364,14 @@ pub(super) fn handlers(chat: &mut ManagedActor<Idle, ChatSession>) {
     chat.mutate_on::<ModelAdded>(|actor, ctx| {
         let setup = actor.model.setup();
         let choices = &mut actor.model.choices;
-        if !std::mem::take(&mut choices.adding) {
+        let Some(added) = choices.adding.take() else {
             return Reply::ready();
-        }
+        };
+        // The person may have moved the chat on since.
+        let is_wanted = matches!(&choices.shown.provider,
+            OpensOn::ToAdd { provider, model } if *provider == added.0 && *model == added.1);
         let why = match ctx.message() {
+            _ if !is_wanted => None,
             ModelAdded::Refused { why } => Some(why.clone()),
             ModelAdded::Added { name, .. } => {
                 let own = ConversationSettings::clone(&choices.shown.own);
@@ -454,10 +472,10 @@ fn go_where_it_belongs(actor: &mut Chat, doing: &mut Doing) {
     let choices = &mut actor.model.choices;
     let own = ConversationSettings::clone(&choices.shown.own);
     choices.holds(own, &setup);
-    if let (OpensOn::ToAdd { provider, model }, false) = (&choices.shown.provider, choices.adding) {
+    if let (OpensOn::ToAdd { provider, model }, None) = (&choices.shown.provider, &choices.adding) {
         // Whether the person said so was settled when they picked it.
         let add = AddModel::new(provider, model, Caller::Person);
-        choices.adding = true;
+        choices.adding = Some((provider.clone(), model.clone()));
         let registry = setup.ai.provider_registry().reply_address();
         let to_the_registry = actor.handle().create_envelope(Some(registry));
         doing.then(async move { to_the_registry.send(add).await });
@@ -501,7 +519,10 @@ fn choose_all(
     // The last move to another provider is the one that counts.
     let mut stays = None;
     for (choose, asker) in std::mem::take(&mut choices.asked) {
-        let moves = matches!(choose.choice, ConversationChoice::Provider(_));
+        let moves = matches!(
+            choose.choice,
+            ConversationChoice::Provider(_) | ConversationChoice::Agent(_)
+        );
         let taken = take(actor, choose, doing);
         if moves {
             stays = taken.as_ref().err().cloned();
@@ -581,9 +602,14 @@ fn take(
     let list = choices.list.as_ref().ok_or(NotChosen::NotListed)?;
     let own = chosen(&choices.shown.own, choose, list, &providers)?;
     let is_new = *choices.shown.own != own;
+    if choices.shown.own.provider() != own.provider() {
+        // It was said of the model the chat was on.
+        choices.shown.not_added = None;
+    }
     choices.holds(own, &setup);
     if is_new {
-        in_force(actor, doing);
+        // An agent can name a model that is still to be added.
+        go_where_it_belongs(actor, doing);
         let conversation = setup.conversation.id().clone();
         let broker = actor.broker().clone();
         let changed = ConversationChoicesChanged { conversation };
@@ -600,6 +626,7 @@ fn chosen(
     providers: &[ProviderInfo],
 ) -> Result<ConversationSettings, NotChosen> {
     let mut own = own.clone();
+    let brings_a_model = matches!(choose.choice, ConversationChoice::Agent(Some(_)));
     let named = |name: &str| providers.iter().find(|provider| provider.name == name);
     if choose.follows {
         // The runtime knows where a provider sends to.
@@ -610,6 +637,9 @@ fn chosen(
         own.follow(known.map_or(choose.choice, ConversationChoice::provider));
     } else {
         match &choose.choice {
+            ConversationChoice::Agent(Some(agent)) => {
+                own = own.running_as(agent, providers)?;
+            }
             // The list has the file's providers, and the runtime can have
             // one that the application added in code. It also knows where
             // each sends to, for a front end that does not say.
@@ -623,6 +653,11 @@ fn chosen(
             }
         }
     }
+    // An agent can bring one that is still to be added. What it takes is not
+    // known yet.
+    if brings_a_model && matches!(own.opens_on(&Finds::new(providers)), OpensOn::ToAdd { .. }) {
+        return Ok(own);
+    }
     let on = match own.provider() {
         Some(name) => provider_called(name, providers).ok_or_else(|| NotChosen::NoProvider {
             name: name.to_string(),
@@ -634,10 +669,7 @@ fn chosen(
     };
     // The effort may have been chosen for another model.
     if let Some(effort) = own.sampling().reasoning_effort {
-        on.check_effort(effort).map_err(|why| NotChosen::Fixed {
-            setting: "reasoning effort",
-            why,
-        })?;
+        on.check_effort(effort).map_err(unfit)?;
     }
     Ok(own)
 }
@@ -663,6 +695,7 @@ fn in_force(actor: &mut Chat, doing: &mut Doing) {
         doing.then(async move { proposals.send(told).await });
     }
     let conversation = setup.conversation.clone();
+    let agent = shown.own.agent().cloned().map(Arc::new);
     // Before the question that may go now.
     doing.then(async move {
         // One that is still to be added cannot be set, and nothing is sent.
@@ -672,6 +705,7 @@ fn in_force(actor: &mut Chat, doing: &mut Doing) {
             }
         }
         conversation.set_sampling(sampling).await;
+        conversation.set_agent(agent).await;
     });
     let (asks, _) = apply(actor, |at| Event::MayAsk { may_ask, at });
     doing.extend(asks);

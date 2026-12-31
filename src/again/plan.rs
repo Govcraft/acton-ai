@@ -110,11 +110,14 @@ pub(super) async fn make(
         .collect();
     skills.sort();
     skills.dedup();
-    // What the conversation's own turns are offered, of the built-in tools.
+    // What the turn was offered, of the built-in tools: a chat that runs as an
+    // agent may have fewer than there are.
+    let had = |name: &&str| record.tools.iter().any(|tool| tool.name == *name);
     let offered: Vec<&'static str> = ai.builtins().map_or_else(Vec::new, |builtins| {
         BuiltinTools::available()
             .into_iter()
             .filter(|name| builtins.get_config(name).is_some())
+            .filter(had)
             .collect()
     });
     let mut left_out: Vec<String> = record

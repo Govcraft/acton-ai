@@ -5,6 +5,7 @@ mod mock_llm;
 
 use std::time::Duration;
 
+use acton_ai::agents::AgentFile;
 use acton_ai::approval::SETTINGS_TOOL;
 use acton_ai::config::conversation::{
     ConversationChoice, ConversationSettings, NotChosen, OpensOn,
@@ -1146,4 +1147,162 @@ async fn a_chat_says_how_full_it_is_for_the_model_that_answers() {
     let chat = session.running().await.expect("it runs");
     chat.ask(Clear).await.expect("it answers");
     once(&session, |view| view.rows.is_empty() && view.room.is_none()).await;
+}
+
+/// Looks for faults, with two tools and a model of its own.
+fn reviewer(provider: &str) -> AgentFile {
+    let mut agent = AgentFile::new("reviewer", "Looks for faults.");
+    agent.provider = Some(provider.to_string());
+    agent.effort = Some(ReasoningEffort::High);
+    agent.tools = Some(vec!["read_file".to_string(), "no_such_tool".to_string()]);
+    agent.instructions = "Name the line that is wrong.".to_string();
+    agent
+}
+
+/// The names of the tools that a request offers.
+fn offered(request: &serde_json::Value) -> Vec<String> {
+    let tools = request["tools"].as_array().cloned().unwrap_or_default();
+    let names = tools.iter().map(|tool| tool["function"]["name"].as_str());
+    names
+        .map(|name| name.expect("a name").to_string())
+        .collect()
+}
+
+fn told(request: &serde_json::Value) -> String {
+    let first = &request["messages"][0];
+    assert_eq!(first["role"], "system", "{request}");
+    first["content"].to_string()
+}
+
+#[tokio::test]
+async fn a_chat_runs_as_an_agent_with_its_model_tools_and_instructions() {
+    let one = MockServer::start(vec![Round::text("Small."), Round::text("Small again.")]).await;
+    let other = MockServer::start(vec![Round::text("Line 3."), Round::text("Line 4.")]).await;
+    let folder = tempfile::tempdir().expect("a folder");
+    let config = two(&one, &other);
+    let app = App::with(&config, &folder, ActonAIBuilder::with_builtins).await;
+    let session = app.open().await;
+    say(&session, "hi").await;
+    let by = answered(&session, 2).await.answered_by.expect("it says so");
+    assert_eq!(by.agent, None);
+    let everything = offered(&one.requests()[0]);
+    assert!(everything.len() > 2, "{everything:?}");
+
+    let agent = reviewer("other");
+    let chosen = choose(&session, ConversationChoice::agent(&agent)).await;
+    assert_eq!(chosen, ChoiceMade::Kept);
+    let settings = session.view().settings;
+    assert_eq!(settings.own.agent(), Some(&agent));
+    assert_eq!(*settings.tools_not_there, ["no_such_tool".to_string()]);
+    say(&session, "is it right?").await;
+    let by = answered(&session, 4).await.answered_by.expect("it says so");
+    assert_eq!(by.provider, "other");
+    assert_eq!(by.agent.as_deref(), Some("reviewer"));
+    let request = &other.requests()[0];
+    assert_eq!(offered(request), ["read_file"]);
+    let system = told(request);
+    for says in ["`reviewer`", "Looks for faults.", "Name the line"] {
+        assert!(system.contains(says), "{system}");
+    }
+    assert_eq!(request["reasoning_effort"], "high");
+
+    // It is who it was when it is opened again, whatever became of its file.
+    session.close(CLOSE_LIMIT).await;
+    let session = app.open().await;
+    assert_eq!(session.view().settings.own.agent(), Some(&agent));
+    say(&session, "and there?").await;
+    answered(&session, 6).await;
+    let requests = other.requests();
+    assert_eq!(offered(&requests[1]), ["read_file"]);
+    assert_eq!(told(&requests[1]), system);
+
+    // And it is nobody in particular again.
+    let nobody = choose(&session, ConversationChoice::Agent(None)).await;
+    assert_eq!(nobody, ChoiceMade::Kept);
+    say(&session, "thanks").await;
+    let by = answered(&session, 8).await.answered_by.expect("it says so");
+    assert_eq!((by.provider.as_str(), by.agent.as_deref()), ("one", None));
+    let request = &one.requests()[1];
+    assert_eq!(offered(request), everything);
+    assert!(!request.to_string().contains("Name the line"), "{request}");
+    assert_eq!(request["reasoning_effort"], serde_json::Value::Null);
+}
+
+/// Nothing goes to another model than the agent's unasked.
+#[tokio::test]
+async fn an_agent_whose_provider_is_not_there_is_not_run_on_another() {
+    let one = MockServer::start(vec![Round::text("Small.")]).await;
+    let folder = tempfile::tempdir().expect("a folder");
+    let app = App::new(&two(&one, &one), &folder).await;
+    let session = app.open().await;
+
+    let gone = ConversationChoice::agent(&reviewer("gone"));
+    let name = "gone".to_string();
+    let refused = ChoiceMade::Refused(NotChosen::NoProvider { name });
+    assert_eq!(choose(&session, gone.clone()).await, refused);
+    assert_eq!(session.view().settings.own.agent(), None);
+    let gate = hold_the_chat(&app.ai, &session).await;
+    choose_and_say(&session, gone, "for the reviewer alone").await;
+    gate.send_replace(true);
+    let view = once(&session, |view| view.settings.not_made.is_some()).await;
+    assert_eq!(texts(&view), ["for the reviewer alone"]);
+
+    // The same before a chat is open.
+    let providers = app.ai.providers();
+    let opened = ConversationSettings::default().running_as(&reviewer("gone"), &providers);
+    assert!(matches!(opened, Err(NotChosen::NoProvider { .. })));
+    session.close(CLOSE_LIMIT).await;
+    app.ai.shutdown().await.expect("it shuts down");
+
+    // Its provider was there and is gone later. The one that is left is on
+    // this machine, and is asked about all the same.
+    let app = App::new(&two(&one, &one), &folder).await;
+    let session = app.open().await;
+    let there = ConversationChoice::agent(&reviewer("other"));
+    assert_eq!(choose(&session, there).await, ChoiceMade::Kept);
+    session.close(CLOSE_LIMIT).await;
+    app.ai.shutdown().await.expect("it shuts down");
+    let app = App::new(&provider_toml("one", &one, "small"), &folder).await;
+    let session = app.open().await;
+    let on = session.view().settings.provider;
+    assert!(matches!(on, OpensOn::AskFirst { .. }), "{on:?}");
+    say(&session, "hello?").await;
+    once(&session, |view| !view.queue.is_empty()).await;
+    assert_eq!(one.requests().len(), 0);
+
+    // The person says who answers for it.
+    let made = choose(&session, provider(&app.ai, "one")).await;
+    assert_eq!(made, ChoiceMade::Kept);
+    let by = answered(&session, 2).await.answered_by.expect("it says so");
+    assert_eq!(by.provider, "one");
+    assert_eq!(by.agent.as_deref(), Some("reviewer"));
+}
+
+#[tokio::test]
+async fn a_further_model_that_an_agent_names_is_added_for_it() {
+    let server = MockServer::start(vec![Round::text("Line 3."), Round::text("Four.")]).await;
+    let folder = tempfile::tempdir().expect("a folder");
+    let app = App::new(&two(&server, &server), &folder).await;
+    let session = app.open().await;
+    // Two in a row, so that the second comes while the first is added.
+    let chat = session.running().await.expect("it runs");
+    for model in ["other/vast", "other/huge"] {
+        let choice = ConversationChoice::agent(&reviewer(model));
+        chat.send(ChooseForConversation::new(choice)).await;
+    }
+    say(&session, "is it right?").await;
+    let by = answered(&session, 2).await.answered_by.expect("it says so");
+    assert_eq!(
+        (by.provider.as_str(), by.model.as_str()),
+        ("other/huge", "huge")
+    );
+    let settings = session.view().settings;
+    assert_eq!(settings.not_added, None);
+
+    // A chat that is not open yet begins as one.
+    session.close(CLOSE_LIMIT).await;
+    let providers = app.ai.providers();
+    let settings = ConversationSettings::default().running_as(&reviewer("one/tiny"), &providers);
+    let settings = settings.expect("it can be asked for");
+    assert_eq!(settings.provider(), Some("one/tiny"));
 }

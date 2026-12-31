@@ -270,6 +270,9 @@ pub struct AnsweredBy {
     /// Where the turn was sent.
     #[serde(default)]
     pub place: Sent,
+    /// The [agent](crate::agents) the chat ran as.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
 }
 
 impl AnsweredBy {
@@ -281,6 +284,7 @@ impl AnsweredBy {
             provider: provider.into(),
             model: model.into(),
             place,
+            agent: None,
         }
     }
 
@@ -968,6 +972,9 @@ impl Note {
         {
             clean_text(&mut by.provider, clean);
             clean_text(&mut by.model, clean);
+            if let Some(agent) = &mut by.agent {
+                clean_text(agent, clean);
+            }
             if let Sent::Host(host) = &mut by.place {
                 clean_text(host, clean);
             }
@@ -1026,6 +1033,9 @@ impl Note {
         {
             shorten(&mut by.provider, LINE_MAX);
             shorten(&mut by.model, LINE_MAX);
+            if let Some(agent) = &mut by.agent {
+                shorten(agent, LINE_MAX);
+            }
             if let Sent::Host(host) = &mut by.place {
                 shorten(host, LINE_MAX);
             }
@@ -1210,6 +1220,7 @@ mod tests {
                 provider: "local".to_owned(),
                 model: "gemma3:27b".to_owned(),
                 place: Sent::Here,
+                agent: Some("reviewer".to_owned()),
             }),
             stand_in: None,
             elapsed_ms: None,

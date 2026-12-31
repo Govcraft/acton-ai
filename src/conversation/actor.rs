@@ -14,6 +14,7 @@
 //! was cancelled.
 
 use super::{exit_tool_definition, AddedMessage, TurnEnded};
+use crate::agents::AgentFile;
 use crate::error::ActonAIError;
 use crate::facade::ActonAI;
 use crate::llm::SamplingParams;
@@ -53,6 +54,8 @@ pub(super) enum Operation {
     SetSampling(SamplingParams),
     /// The provider every turn sent from here on goes to.
     SetProvider(String),
+    /// Who every turn sent from here on runs as.
+    SetAgent(Option<Arc<AgentFile>>),
     /// Tell the asker that everything ahead of this has been applied.
     Acknowledge(OutboundEnvelope),
 }
@@ -189,6 +192,8 @@ pub(super) struct Dialogue {
     pub(super) window_is_own: bool,
     /// The provider the turns go to. `None` is the runtime's default.
     pub(super) provider: Option<String>,
+    /// Who the turns run as: what the model is told, and which tools it has.
+    pub(super) agent: watch::Sender<Option<Arc<AgentFile>>>,
     /// The tools of this conversation alone, registered on every turn.
     pub(super) tools: Vec<SharedToolSpec>,
     /// The history itself. The conversation's handles read it from here.
@@ -259,10 +264,7 @@ pub(super) async fn start(dialogue: Dialogue) -> ActorHandle {
         let Some(dialogue) = &actor.model.dialogue else {
             return Reply::ready();
         };
-        let (mut next, _) = dialogue.prompt(None);
-        if let Some(system) = &ctx.message().system {
-            next = next.system(system);
-        }
+        let (next, _) = dialogue.prompt(None, ctx.message().system.as_deref());
         let said = SentBesideSaid(next.sent_beside());
         let asker = ctx.reply_envelope();
         Reply::pending(async move { asker.send(said).await })
@@ -362,6 +364,9 @@ impl Dialogue {
                     // which `window` reads for the provider in use.
                     self.provider = Some(name);
                 }
+                Some(Operation::SetAgent(agent)) => {
+                    self.agent.send_replace(agent);
+                }
                 Some(Operation::Acknowledge(asker)) => due.push(asker),
                 None => break,
             }
@@ -401,7 +406,7 @@ impl Dialogue {
             };
             self.taken = Some((receiver.clone(), taken));
         }
-        let (turn, sent) = self.prompt(token_target);
+        let (turn, sent) = self.prompt(token_target, None);
         let mut turn = turn
             .turn_id(turn_id.clone())
             .context_sources(context_sources);
@@ -632,8 +637,13 @@ impl Dialogue {
     }
 
     /// The next turn, carrying the whole conversation so far, and how many
-    /// messages that came to.
-    fn prompt(&self, token_target: Option<ActorHandle>) -> (PromptBuilder, usize) {
+    /// messages that came to. With a `system` prompt it goes by that one, and
+    /// not by the conversation's own.
+    fn prompt(
+        &self,
+        token_target: Option<ActorHandle>,
+        system: Option<&str>,
+    ) -> (PromptBuilder, usize) {
         let history = self.history.borrow().clone();
         let history = fit_history_for_request(&self.window(), history);
         let sent = history.len();
@@ -655,8 +665,19 @@ impl Dialogue {
         if let Some(provider) = &self.provider {
             prompt = prompt.provider(provider.clone());
         }
-        if let Some(system) = self.system_prompt.borrow().as_deref() {
+        let agent = self.agent.borrow().clone();
+        let own = self.system_prompt.borrow().clone();
+        let system = system.map(str::to_string).or(own);
+        let system = match &agent {
+            Some(agent) => Some(agent.after(system.as_deref().unwrap_or_default())),
+            None => system,
+        };
+        if let Some(system) = system {
             prompt = prompt.system(system);
+        }
+        if let Some(tools) = agent.as_ref().and_then(|agent| agent.tools.as_ref()) {
+            let tools: Vec<_> = tools.iter().map(String::as_str).collect();
+            prompt = prompt.only_tools(&tools);
         }
         if !self.sampling.is_empty() {
             prompt = prompt.sampling(self.sampling.clone());
