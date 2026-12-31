@@ -5,7 +5,7 @@ mod mock_llm;
 mod terminal;
 
 use mock_llm::{MockServer, Round};
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::process::{Output, Stdio};
 use tempfile::TempDir;
@@ -123,6 +123,7 @@ async fn an_agent_is_made_changed_renamed_and_removed() {
     let place = place(&server, &server);
     let made = place.run(REVIEWER).await;
     assert!(made.contains("Saved reviewer in ~/.agents/agents/reviewer.md."));
+    assert!(made.contains("brings it: no_such_tool."), "{made}");
     let again = place.refused(REVIEWER).await;
     assert!(again.contains("is there already"), "{again}");
 
@@ -181,6 +182,18 @@ async fn an_agent_is_made_changed_renamed_and_removed() {
         (&Value::Null, &Value::Null)
     );
 
+    // `/agent none` is for nobody, so nobody is called that.
+    let none = ["agent", "new", "none", "--description", "x"];
+    let none = place.refused(&none).await;
+    assert!(none.contains("and not `none`"), "{none}");
+    // The project has a shipper. The person's own goes before it.
+    let mine = ["agent", "new", "shipper", "--description", "Mine."];
+    let made = place.run(&mine).await;
+    assert!(made.contains("Two have this name."), "{made}");
+    let shipper = place.json(&["agent", "show", "shipper"]).await;
+    assert_eq!(shipper["source"], "yours");
+    place.run(&["agent", "remove", "shipper", "--force"]).await;
+
     let kept = place.refused(&["agent", "remove", "critic"]).await;
     assert!(kept.contains("--force"), "{kept}");
     assert!(place.own("critic").exists());
@@ -219,6 +232,20 @@ async fn an_agents_file_is_changed_in_the_persons_editor() {
     let bad = script("bad", "echo 'my own words' > \"$1\"");
     let drawn = words(&on_a_terminal(edit(bad), &[]).await);
     assert!(drawn.contains("What you wrote is in"), "{drawn}");
+    // Under its own name, where a restart leaves it.
+    let kept = |said: &str| {
+        let mut words = said.split_whitespace();
+        let path = words.rfind(|word| word.ends_with("/reviewer.md"));
+        let path = PathBuf::from(path.unwrap_or_else(|| panic!("no path: {said}")));
+        assert!(path.starts_with(place.home.path().join(".data")), "{said}");
+        std::fs::read_to_string(path).expect("it is kept")
+    };
+    assert_eq!(kept(&drawn), "my own words\n");
+    // Vim's `:cq` after `:w`: not saved, and not lost.
+    let leaves = script("leaves", "echo 'half done' > \"$1\"; exit 1");
+    let drawn = words(&on_a_terminal(edit(leaves), &[]).await);
+    assert!(drawn.contains("the editor ended with an error"), "{drawn}");
+    assert_eq!(kept(&drawn), "half done\n");
     let after = std::fs::read_to_string(place.own("reviewer")).expect("it is there");
     assert_eq!(after, text);
 }
@@ -300,6 +327,11 @@ async fn one_message_as_an_agent_is_refused_where_nobody_agreed() {
     let elsewhere = ask("reviewer").await;
     assert!(elsewhere.contains("models.example.com"), "{elsewhere}");
     assert!(elsewhere.contains("Nothing was sent."), "{elsewhere}");
+    // What it says to type runs as the agent too.
+    assert!(
+        elsewhere.contains("--agent reviewer --provider NAME"),
+        "{elsewhere}"
+    );
     // Somebody at the terminal is asked, and can say yes.
     let start = || {
         let mut command = place.command(&["chat", "--agent", "reviewer"]);
@@ -352,7 +384,8 @@ async fn one_message_as_an_agent_is_refused_where_nobody_agreed() {
 #[tokio::test]
 async fn a_projects_agent_runs_a_chat_once_the_person_has_said_yes() {
     let local = MockServer::start(Vec::new()).await;
-    let other = MockServer::start(vec![Round::text("Shipped."), Round::text("Again.")]).await;
+    let answers = ["Shipped.", "Again.", "Still."].map(Round::text);
+    let other = MockServer::start(answers.to_vec()).await;
     let place = place(&local, &other);
     let chat = || {
         let mut command = place.command(&["chat", "--agent", "shipper"]);
@@ -377,7 +410,10 @@ async fn a_projects_agent_runs_a_chat_once_the_person_has_said_yes() {
     let drawn = on_a_terminal(
         chat(),
         &[
-            (&["is left out, as you said"], Then::Answer(b"y")),
+            (
+                &["was left out when you were last asked"],
+                Then::Answer(b"y"),
+            ),
             (
                 &["runs as the agent shipper", "Message the model"],
                 Then::Enter("go"),
@@ -396,6 +432,105 @@ async fn a_projects_agent_runs_a_chat_once_the_person_has_said_yes() {
         .run(&["chat", "--agent", "shipper", "-m", "more"])
         .await;
     assert_eq!(other.requests().len(), 2);
+
+    // Somebody else changes the file. The chat goes on as it was, says so
+    // each time it opens, and does not take what nobody has agreed to.
+    let file = place.shop.join(".agents/agents/shipper.md");
+    let text = std::fs::read_to_string(&file).expect("it is there");
+    let text = text.replace("Ship to the shelf.", "Ship to the moon.");
+    std::fs::write(&file, text).expect("it is written");
+    let said = place.run(&["chat", "-m", "still?"]).await;
+    assert!(said.contains("It has changed since."), "{said}");
+    let request = other.requests()[2]["messages"][0].to_string();
+    assert!(request.contains("Ship to the shelf."), "{request}");
+    let mut command = place.command(&["chat"]);
+    command.env("ACTON_AI_CHAT_UI", "pinned");
+    let drawn = on_a_terminal(
+        command,
+        &[
+            (
+                &["It has changed since.", "Message the model"],
+                Then::Enter("/agent"),
+            ),
+            (&["has changed since this chat took it"], CTRL_D),
+        ],
+    )
+    .await;
+    assert!(words(&drawn).contains("project · asks first"));
+}
+
+/// A yes to an agent that may use the shell is no yes to what it runs.
+#[tokio::test]
+async fn a_projects_agent_with_a_shell_asks_before_it_runs_something() {
+    let local = MockServer::start(Vec::new()).await;
+    let command = json!({ "command": "echo ran > ran.txt" });
+    let other = MockServer::start(vec![
+        Round::tool_call("call_1", "bash", command),
+        Round::text("Not then."),
+    ])
+    .await;
+    let place = place(&local, &other);
+    let file = place.shop.join(".agents/agents/runner.md");
+    let text = "---\ndescription: Runs it.\nprovider: other\ntools: [bash]\n---\nRun it.\n";
+    std::fs::write(file, text).expect("the agent is written");
+    let mut chat = place.command(&["chat", "--agent", "runner"]);
+    chat.env("ACTON_AI_CHAT_UI", "pinned");
+    let drawn = on_a_terminal(
+        chat,
+        &[
+            (&["may use: bash", "[esc] later"], Then::Answer(b"y")),
+            (
+                &["runs as the agent runner", "Message the model"],
+                Then::Enter("go"),
+            ),
+            (&["Allow"], Then::Answer(b"n")),
+            (&["Not then."], CTRL_D),
+        ],
+    )
+    .await;
+    assert!(
+        words(&drawn).contains("echo ran > ran.txt"),
+        "{}",
+        words(&drawn)
+    );
+    assert_eq!(other.requests().len(), 2);
+    assert!(!place.shop.join("ran.txt").exists());
+}
+
+/// A model is told to call no tool that the agent may not use.
+#[tokio::test]
+async fn an_agent_is_not_told_of_tools_it_may_not_use() {
+    let answers = || {
+        vec![
+            Round::text("Yes."),
+            Round::text("Yes."),
+            Round::text("Yes."),
+        ]
+    };
+    let local = MockServer::start(answers()).await;
+    let place = place(&local, &local);
+    place.run(&["memory", "add", "Tests need nextest"]).await;
+    let make = async |name, tools| {
+        let args = ["agent", "new", name, "--description", "x", "--tools", tools];
+        place.run(&args).await;
+        let args = ["chat", "--create", "--session", name, "--agent", name];
+        place.run(&[&args[..], &["-m", "hello"]].concat()).await;
+        let requests = local.requests();
+        let last = requests.last().expect("one was sent").clone();
+        last["messages"][0]["content"].to_string()
+    };
+    place.run(&["chat", "-m", "hello"]).await;
+    let any = local.requests()[0]["messages"][0]["content"].to_string();
+    assert!(any.contains("call memory_update or memory_forget"), "{any}");
+
+    let reader = make("reader", "read_file").await;
+    assert!(reader.contains("Tests need nextest"), "{reader}");
+    assert!(reader.contains("Never say something is noted"), "{reader}");
+    for tool in ["memory_", "list_skills", "exit_conversation"] {
+        assert!(!reader.contains(tool), "{tool}: {reader}");
+    }
+    let keeper = make("keeper", "memory_update").await;
+    assert!(keeper.contains("call memory_update before you"), "{keeper}");
 }
 
 const TALK: &[(&[&str], Then)] = &[

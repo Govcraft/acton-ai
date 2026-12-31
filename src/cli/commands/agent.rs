@@ -5,7 +5,7 @@
 //! reads the files and changes them, as it does for any front end, so what
 //! this command saves is what a chat and an application find.
 
-use std::io::{IsTerminal as _, Read as _, Write as _};
+use std::io::{IsTerminal as _, Read as _};
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
@@ -13,9 +13,10 @@ use serde::Serialize;
 use super::sampling::parse_effort;
 use crate::agents::{
     AgentChangeError, AgentFile, AgentSource, FoundAgent, RemoveAgent, SaveAgent, SaveAgentTo,
+    WhyNoAgent,
 };
 use crate::approval::make_safe;
-use crate::cli::agents::{answers_on, can_run, not_usable, tools_of, AgentDesk};
+use crate::cli::agents::{answers_on, can_run, not_built_in, not_usable, tools_of, AgentDesk};
 use crate::cli::error::CliError;
 use crate::cli::output::{OutputMode, OutputWriter};
 use crate::cli::settings::tilde;
@@ -263,7 +264,7 @@ impl Command<'_> {
                         agent.instructions = "What it is told to be and do.".to_string();
                     }
                     let needs = "say what the agent is good at with --description";
-                    return self.in_editor(to, &written(&agent)?, needs).await;
+                    return self.in_editor(to, name, &written(&agent)?, needs).await;
                 };
                 let mut agent = AgentFile::new(name, description);
                 parts.put_into(&mut agent, self.provider)?;
@@ -287,7 +288,7 @@ impl Command<'_> {
                 if is_plain {
                     let (to, text) = self.file_of(name).await?;
                     let needs = "say what to change, such as --provider or --instructions";
-                    return self.in_editor(to, &text, needs).await;
+                    return self.in_editor(to, name, &text, needs).await;
                 }
                 if *no_provider && self.provider.is_some() {
                     return Err(CliError::request(
@@ -363,8 +364,9 @@ impl Command<'_> {
 
     fn answers_on(&self, agent: &AgentFile) -> String {
         match (&self.providers, &agent.provider) {
+            (_, None) => "the provider a chat is on".to_string(),
             (None, Some(name)) => format!("'{}'", make_safe(name)),
-            (providers, _) => answers_on(agent, providers.as_deref().unwrap_or_default()),
+            (Some(providers), _) => answers_on(agent, providers),
         }
     }
 
@@ -436,6 +438,9 @@ impl Command<'_> {
             self.output
                 .status(&format!("These settings have no effect: {unknown}"))?;
         }
+        if let Some(others) = not_built_in(agent) {
+            self.output.status(&others)?;
+        }
         if let Some(trouble) = self.trouble(agent) {
             self.output
                 .status(&format!("No chat can use it: {trouble}."))?;
@@ -445,7 +450,7 @@ impl Command<'_> {
 
     async fn save(&self, to: SaveAgentTo, text: String) -> Result<(), CliError> {
         let found = self.saved(to, text).await?.map_err(|why| refused(&why))?;
-        self.say_saved(&found)
+        self.say_saved(&found).await
     }
 
     async fn saved(
@@ -456,7 +461,7 @@ impl Command<'_> {
         Ok(self.desk.ask(SaveAgent { to, text }).await?.result)
     }
 
-    fn say_saved(&self, found: &FoundAgent) -> Result<(), CliError> {
+    async fn say_saved(&self, found: &FoundAgent) -> Result<(), CliError> {
         if self.output.mode() == OutputMode::Json {
             self.output.write_json(&self.told(found))?;
             return Ok(());
@@ -465,6 +470,20 @@ impl Command<'_> {
         let path = make_safe(&tilde(&found.shown.path));
         self.output.status(&format!("Saved {name} in {path}."))?;
         self.say_what_is_amiss(&found.agent)?;
+        let now = self.desk.look().await?;
+        for problem in now.problems() {
+            let WhyNoAgent::NameTaken { by } = &problem.why else {
+                continue;
+            };
+            let (hidden, by) = (&problem.path, by);
+            if *hidden == found.shown.path || *by == found.shown.path {
+                self.output.status(&format!(
+                    "Two have this name. {} is used here, and {} is not.",
+                    make_safe(&tilde(by)),
+                    make_safe(&tilde(hidden))
+                ))?;
+            }
+        }
         if found.standing.asks() {
             self.output.status(&format!(
                 "It still waits for your yes: `{} chat --agent {name}` shows it and asks.",
@@ -476,36 +495,44 @@ impl Command<'_> {
 
     /// Has the person change `text` in their editor, and saves it. What they
     /// wrote is kept when it can't be saved.
-    async fn in_editor(&self, to: SaveAgentTo, text: &str, needs: &str) -> Result<(), CliError> {
+    async fn in_editor(
+        &self,
+        to: SaveAgentTo,
+        name: &str,
+        text: &str,
+        needs: &str,
+    ) -> Result<(), CliError> {
         let editor = editor().filter(|_| std::io::stdin().is_terminal());
         let editor = editor.ok_or_else(|| {
             CliError::request(format!(
                 "{needs}. With VISUAL or EDITOR set, this opens your editor at a terminal"
             ))
         })?;
-        let mut draft = tempfile::Builder::new().suffix(".md").tempfile()?;
-        draft.write_all(text.as_bytes())?;
-        draft.flush()?;
-        let path = draft.into_temp_path();
-        let is_done = edit(editor, path.to_path_buf()).await?;
+        // Goes with the folder, unless there is something to keep in it.
+        let folder = drafts()?;
+        let path = folder.path().join(format!("{name}.md"));
+        std::fs::write(&path, text)?;
+        let is_done = edit(editor, path.clone()).await?;
         let now = std::fs::read_to_string(&path)?;
-        if !is_done {
+        let is_same = now == text;
+        if !is_done && is_same {
             return Err(CliError::request("the editor failed. Nothing was saved"));
         }
-        if now == text {
+        if is_same {
             self.output.status("Nothing was changed.")?;
             return Ok(());
         }
-        let result = self.saved(to, now).await;
-        if let Ok(Ok(found)) = &result {
-            return self.say_saved(found);
-        }
-        let why = match result {
-            Ok(Err(why)) => refused(&why).to_string(),
-            Err(why) => why.to_string(),
-            Ok(Ok(_)) => String::new(),
+        let why = if is_done {
+            match self.saved(to, now).await {
+                Ok(Ok(found)) => return self.say_saved(&found).await,
+                Ok(Err(why)) => refused(&why).to_string(),
+                Err(why) => why.to_string(),
+            }
+        } else {
+            // An editor's way to say no, as `:cq` is in Vim.
+            "nothing was saved, because the editor ended with an error".to_string()
         };
-        let kept = path.keep().map_err(|error| error.error)?;
+        let kept = folder.keep().join(format!("{name}.md"));
         Err(CliError::request(format!(
             "{why}. What you wrote is in {}",
             kept.display()
@@ -547,6 +574,20 @@ fn refused(why: &AgentChangeError) -> CliError {
         "nothing was saved: {}",
         make_safe(&why.to_string())
     ))
+}
+
+/// A folder for what the person writes in their editor. What is kept of it
+/// has to be there after a restart, which clears the folder for temporary
+/// files on many systems.
+fn drafts() -> std::io::Result<tempfile::TempDir> {
+    let mut named = tempfile::Builder::new();
+    named.prefix("agent-");
+    let Some(data) = dirs::data_dir() else {
+        return named.tempdir();
+    };
+    let drafts = data.join("acton-ai").join("drafts");
+    crate::owner_only::create_dir_all(&drafts)?;
+    named.tempdir_in(drafts)
 }
 
 /// The person's editor, as they name it for every program.

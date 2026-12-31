@@ -37,7 +37,7 @@ mod folders;
 mod keeper;
 mod list;
 
-pub use file::{is_name, AgentFile, AgentFileError, AgentFileErrorKind, Expects};
+pub use file::{is_name, AgentFile, AgentFileError, AgentFileErrorKind, Expects, NO_AGENT};
 pub use folders::{own_folder, AgentChangeError, AgentFolders, SaveAgentTo};
 pub use keeper::{
     AgentAnswerTaken, AgentKeeper, AgentRemoved, AgentSaved, AgentsChanged, AgentsLooked,

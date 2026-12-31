@@ -14,7 +14,7 @@ use crate::cli::error::CliError;
 use crate::session::note::NewPlace;
 
 /// Asks whether the chat `name` may go to `place`. Only a yes counts.
-pub(super) async fn ask(name: &str, place: &NewPlace) -> bool {
+pub(super) async fn ask(name: &str, agent: Option<&str>, place: &NewPlace) -> bool {
     let [was, goes] = place_said(name, place);
     let question = format!("{was}\n{goes}\nOpen it? [y/N] ");
     // On a thread of its own, because reading a terminal blocks.
@@ -29,7 +29,7 @@ pub(super) async fn ask(name: &str, place: &NewPlace) -> bool {
     let typed = typed.await.unwrap_or_default();
     let yes = matches!(typed.trim().to_lowercase().as_str(), "y" | "yes");
     if !yes {
-        eprintln!("Nothing was sent. {}", another(name));
+        eprintln!("Nothing was sent. {}", another(name, agent));
     }
     yes
 }
@@ -39,7 +39,7 @@ pub(super) async fn ask(name: &str, place: &NewPlace) -> bool {
 /// # Errors
 ///
 /// When the chat is known to have been somewhere else.
-pub(super) fn refuse(name: &str, place: &NewPlace) -> Result<(), CliError> {
+pub(super) fn refuse(name: &str, agent: Option<&str>, place: &NewPlace) -> Result<(), CliError> {
     if place.leaves().is_none() {
         return Ok(());
     }
@@ -47,16 +47,18 @@ pub(super) fn refuse(name: &str, place: &NewPlace) -> Result<(), CliError> {
     Err(CliError::request(format!(
         "{was} This message would take the whole chat to {}. Nothing was sent. {}",
         who_answers(place),
-        another(name)
+        another(name, agent)
     )))
 }
 
 /// How the person says which provider they want, and keeps it: the flag
-/// holds for one run only.
-pub(super) fn another(name: &str) -> String {
+/// holds for one run only. `agent` is the one the chat was to run as from
+/// now on, which nothing keeps until it opens.
+pub(super) fn another(name: &str, agent: Option<&str>) -> String {
+    let agent = agent.map_or_else(String::new, |agent| format!(" --agent {agent}"));
     format!(
-        "Name the provider to use: `{} chat --session {name} --provider NAME`. `/model NAME` in \
-         the chat then keeps the session there.",
+        "Name the provider to use: `{} chat --session {name}{agent} --provider NAME`. `/model \
+         NAME` in the chat then keeps the session there.",
         crate::cli::program_name()
     )
 }

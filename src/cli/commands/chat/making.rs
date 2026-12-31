@@ -123,6 +123,8 @@ pub(crate) struct Going {
     pub(crate) ai: ActonAI,
     /// `--provider`.
     pub(crate) provider_override: Option<String>,
+    /// `--agent`.
+    pub(crate) agent: Option<String>,
     /// How the command line says the model is sampled.
     pub(crate) sampling: SamplingParams,
 }
@@ -229,6 +231,14 @@ impl Going {
         opened.new_place(store, &own, &standing.finds(opened)).await
     }
 
+    /// The agent of `--agent`, when `opened` is the chat that is to run as
+    /// it.
+    pub(crate) fn takes_on(&self, opened: &OpenedChat) -> Option<&str> {
+        let runs_as = opened.settings.agent()?;
+        let named = self.agent.as_deref();
+        named.filter(|name| *name == runs_as.name)
+    }
+
     /// The settings of `opened`, under this command's flags.
     pub(crate) fn own(&self, opened: &OpenedChat) -> ConversationSettings {
         let remembered = opened.settings.clone();
@@ -272,7 +282,7 @@ impl Going {
                 return Err(CliError::request(format!(
                     "the agent '{agent}' answers on {}. Nothing was sent. {}",
                     standing.gone(gone),
-                    place::another(&opened.session.name)
+                    place::another(&opened.session.name, self.takes_on(opened))
                 )));
             }
             // They agreed to what answers now, so it is the chat's own from
@@ -293,7 +303,7 @@ impl Going {
                 return Err(CliError::request(format!(
                     "session '{session}' was on {gone}. The default provider, '{by}', would send \
                      this conversation to {to}. Nothing was sent. {}",
-                    place::another(session)
+                    place::another(session, self.takes_on(opened))
                 )));
             }
             OpensOn::Instead { gone, by } => {
@@ -404,7 +414,7 @@ impl Making<'_> {
         if let Some(place) = place.map_err(chat_session::not_opened)? {
             let known = agreed.as_ref();
             if !by_a_person {
-                place::refuse(&opened.session.name, &place)?;
+                place::refuse(&opened.session.name, self.going.takes_on(&opened), &place)?;
             } else if !known.is_some_and(|then| place.is_settled_by(then)) {
                 return Err(CliError::request(format!(
                     "it would now go to {}, which you were not asked about. Nothing was sent.",

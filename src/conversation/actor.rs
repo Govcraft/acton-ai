@@ -18,6 +18,7 @@ use crate::agents::AgentFile;
 use crate::error::ActonAIError;
 use crate::facade::ActonAI;
 use crate::llm::SamplingParams;
+use crate::memory::facts::fit_rule_to_agent;
 use crate::memory::{CompactionRecord, ContextWindow};
 use crate::messages::{CancelTurn, Content, Message, MessageRole};
 use crate::prompt::{
@@ -669,7 +670,11 @@ impl Dialogue {
         let own = self.system_prompt.borrow().clone();
         let system = system.map(str::to_string).or(own);
         let system = match &agent {
-            Some(agent) => Some(agent.after(system.as_deref().unwrap_or_default())),
+            Some(agent) => {
+                let told = system.unwrap_or_default();
+                let told = fit_rule_to_agent(told, |tool| agent.may_use(tool));
+                Some(agent.after(&told))
+            }
             None => system,
         };
         if let Some(system) = system {

@@ -148,9 +148,10 @@ impl AgentFolders {
             return Err(AgentChangeError::LeftOut(LeftOutReason::TooLarge { limit }));
         }
         let agent = AgentFile::parse(text, &called).map_err(AgentChangeError::NotAnAgent)?;
-        let others = list
-            .iter()
-            .filter(|other| over.is_none_or(|over| over.path != other.shown.path));
+        // The person's own and a project's may share a name. Which of them a
+        // chat gets is settled as they are found.
+        let theirs = list.all().filter(|other| other.source == source);
+        let others = theirs.filter(|other| over.is_none_or(|over| over.path != other.shown.path));
         if let Some(has_it) = others.into_iter().find(|a| a.agent.name == agent.name) {
             let by = has_it.shown.path.clone();
             return Err(AgentChangeError::NameTaken { by });
@@ -164,7 +165,7 @@ impl AgentFolders {
         self.is_as_shown(source, over)?;
         // A file that was called after its agent still is. A link keeps its
         // name: a file in its place would be used without the person's word.
-        let was = list.iter().find(|a| a.shown.path == over.path);
+        let was = list.all().find(|a| a.shown.path == over.path);
         let renamed = was.is_some_and(|was| was.agent.name == called)
             && agent.name != called
             && over.leads_to.is_none();
@@ -276,6 +277,7 @@ impl Found {
         let mut list = AgentList {
             agents: Vec::new(),
             problems: self.problems,
+            hidden: Vec::new(),
         };
         for agent in self.agents {
             list.take(agent);
@@ -421,7 +423,7 @@ pub enum SaveAgentTo {
 pub enum AgentChangeError {
     /// The text is not an agent's file.
     NotAnAgent(AgentFileError),
-    /// Another agent has the name.
+    /// Another agent of the same folders has the name.
     NameTaken {
         /// Its file.
         by: PathBuf,

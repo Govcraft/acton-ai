@@ -1537,7 +1537,7 @@ impl Screen {
             .with(Tone::Busy, "?")
             .with(Tone::Plain, " ")
             .with(Tone::Strong, question.called.clone())
-            .with(Tone::Dim, format!("  {}", question.why));
+            .with(Tone::Dim, format!(" {}", question.why));
         self.print(Block::Tool, head.clone(), 6);
         for place in &question.places {
             let line = Line::plain("      ").with(Tone::Accent, place.clone());
@@ -3330,7 +3330,7 @@ fn file_row(asking: &Asking, room: usize) -> Line {
     let mut row = Line::plain("  ")
         .with(Tone::Busy, "?")
         .with(Tone::Plain, if moves { " Go on with " } else { " Use " })
-        .with(Tone::Strong, asking.tool.clone())
+        .with(Tone::Strong, truncate(&asking.tool, 30))
         .with(Tone::Plain, "?   ");
     if let Some((choice, _)) = asking.chosen {
         let said = match choice {
@@ -3349,24 +3349,20 @@ fn file_row(asking: &Asking, room: usize) -> Line {
         }
         return row;
     }
-    let wide = room >= 72;
-    let keys = [
-        (
-            "y",
-            if wide {
-                " yes, until it changes   "
-            } else {
-                " yes   "
-            },
-        ),
-        ("n", if wide { " leave it out   " } else { " no   " }),
-        ("esc", " later"),
-    ];
-    for (key, does) in keys {
-        row.push(Tone::Accent, key);
-        row.push(Tone::Plain, does);
+    let with = |yes: &'static str, no: &'static str| {
+        let mut row = row.clone();
+        for (key, does) in [("y", yes), ("n", no), ("esc", " later")] {
+            row.push(Tone::Accent, key);
+            row.push(Tone::Plain, does);
+        }
+        row
+    };
+    // The longest wording that shows every key.
+    let wide = with(" yes, until it changes   ", " leave it out   ");
+    if wide.width() <= room {
+        return wide;
     }
-    row
+    with(" yes   ", " no   ")
 }
 
 #[cfg(test)]
