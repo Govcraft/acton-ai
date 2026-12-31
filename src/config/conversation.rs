@@ -564,6 +564,12 @@ impl ConversationSettings {
     /// [chat session](crate::session) takes a
     /// [`ConversationChoice::Agent`].
     ///
+    /// It does not count as the person's word on where the conversation goes
+    /// from here: they may know the agent and not its provider. A chat that
+    /// was saved is put to them with
+    /// [`OpenedChat::new_place`](crate::session::open::OpenedChat::new_place),
+    /// as one whose configuration changed is.
+    ///
     /// # Errors
     ///
     /// When the agent names a provider that is not there, or an effort that
@@ -572,6 +578,20 @@ impl ConversationSettings {
     /// [added](crate::facade::ActonAI::add_model), so that is not checked
     /// here.
     pub fn running_as(
+        self,
+        agent: &AgentFile,
+        providers: &[ProviderInfo],
+    ) -> Result<Self, NotChosen> {
+        let mut own = self.moved_to(agent, providers)?;
+        if agent.provider.is_some() {
+            own.kept.provider_hosted_at = None;
+        }
+        Ok(own)
+    }
+
+    /// The same, for a conversation whose person knows where the agent's
+    /// provider sends it.
+    pub(crate) fn moved_to(
         mut self,
         agent: &AgentFile,
         providers: &[ProviderInfo],
@@ -1288,7 +1308,9 @@ mod tests {
         let own = start.running_as(&agents, &providers).expect("it is there");
         assert_eq!(own.agent(), Some(&agents));
         assert_eq!(own.provider(), Some("away"));
-        assert!(own.agreed_to(&providers[1]), "the place was named");
+        assert!(!own.agreed_to(&providers[1]), "nobody named the place");
+        let chosen = ConversationSettings::default().moved_to(&agents, &providers);
+        assert!(chosen.expect("it is there").agreed_to(&providers[1]));
         assert_eq!(ConversationSettings::read(own.written().as_deref()), own);
 
         let mut back = own.clone();

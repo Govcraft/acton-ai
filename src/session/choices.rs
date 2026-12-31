@@ -638,7 +638,7 @@ fn chosen(
     } else {
         match &choose.choice {
             ConversationChoice::Agent(Some(agent)) => {
-                own = own.running_as(agent, providers)?;
+                own = own.moved_to(agent, providers)?;
             }
             // The list has the file's providers, and the runtime can have
             // one that the application added in code. It also knows where

@@ -46,7 +46,7 @@ mod tool_view;
 mod turn_news;
 mod viewer;
 
-pub(crate) use agents_md::{left_out, AgentsDesk};
+pub(crate) use agents_md::{left_out, AgentsDesk, FileQuestion, Said};
 pub(crate) use back_view::outcome_lines;
 use std::future::Future;
 use std::path::PathBuf;
@@ -54,11 +54,14 @@ use std::sync::Arc;
 use std::time::Duration;
 pub(crate) use text::printable;
 
+pub(crate) use question::ask_about_file;
+
 use acton_reactive::prelude::*;
 use futures::FutureExt as _;
 use reedline::{DefaultPrompt, DefaultPromptSegment, Signal};
 
 use crate::approval::desk::Guard;
+use crate::cli::agents::AgentDesk;
 use crate::cli::settings::keeper::{AttachChat, Confirm, Look, Outcome, Pending, Withdraw};
 use crate::cli::settings::Id;
 use crate::cli::stopping::{chat_is_ended, CHAT_SAVES_WITHIN};
@@ -106,6 +109,8 @@ pub struct RunOptions {
     /// The project's `AGENTS.md` files, which the person is asked about.
     /// `None` in a chat that uses none.
     pub(crate) agents: Option<AgentsDesk>,
+    /// The agents the chat can run as.
+    pub(crate) runs_as: AgentDesk,
     /// What keeps a record of each turn. `None` records nothing.
     pub(in crate::cli) records: Option<crate::cli::chat_records::ChatRecords>,
     /// What `/case` needs to keep a turn as a test case.
@@ -373,6 +378,7 @@ pub(crate) async fn run(
         facts: Facts { workspace, .. },
         settings,
         agents,
+        runs_as,
         // The line prompt has nowhere to show a receipt.
         records: _,
         cases: _,
@@ -746,6 +752,11 @@ pub(crate) async fn run(
                  chatgpt` do the same from the shell.",
                 program = crate::cli::program_name()
             ),
+            slash::SlashAction::Agent(rest) => {
+                for line in runs_as.told(rest, &session, ai, ask_about_file).await {
+                    println!("{line}");
+                }
+            }
             slash::SlashAction::Agents => line::ask_about_files_again(&agents, &skills).await,
             slash::SlashAction::TakesNothing(usage) => println!("{usage}"),
             slash::SlashAction::Exit => break Ok(()),

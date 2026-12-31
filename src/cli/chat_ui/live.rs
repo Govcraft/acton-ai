@@ -1138,6 +1138,7 @@ pub(super) async fn run(
         settings,
         records,
         agents,
+        runs_as,
         cases,
         memory,
         notify,
@@ -1306,6 +1307,7 @@ pub(super) async fn run(
         records,
         memory: memory.is_some(),
         agents,
+        runs_as,
         keeper,
         asking: tokio::sync::Mutex::new(()),
     });
@@ -2054,6 +2056,7 @@ impl Chat<'_> {
                 vec![Line::plain("  ").with(Tone::Dim, usage)]
             }
             slash::SlashAction::Agents => self.agents().await,
+            slash::SlashAction::Agent(rest) => self.agent(rest).await,
             slash::SlashAction::Exit => return Next::Leave,
             slash::SlashAction::Unknown(name) if name.starts_with("/skill:") => {
                 vec![Line::plain("  ").with(Tone::Bad, "✗").with(
@@ -2164,6 +2167,21 @@ impl Chat<'_> {
         };
         self.sources.ask_about_skills(&skills, theirs).await;
         said
+    }
+
+    /// `/agent`: who this chat can run as, or another one from here on.
+    async fn agent(&self, rest: &str) -> Vec<Line> {
+        let sources = self.sources;
+        // Another question may be on its way.
+        let _one = sources.asking.lock().await;
+        let ask = |question| word_about(&sources.screen, question);
+        let said = sources
+            .runs_as
+            .told(rest, &sources.chat, self.ai, ask)
+            .await;
+        said.into_iter()
+            .map(|line| Line::dim(format!("  {line}")))
+            .collect()
     }
 
     async fn say(&self, lines: Vec<Line>) {
@@ -3181,7 +3199,7 @@ mod tests {
         let (over, _said) = mpsc::channel(1);
         let question = FileQuestion {
             called: "AGENTS.md".to_string(),
-            is_skill: false,
+            kind: crate::cli::chat_ui::agents_md::Kind::Instructions,
             why: "The project has instructions.",
             places: vec!["AGENTS.md".to_string()],
             text: vec!["Use tabs.".to_string()],
@@ -3299,7 +3317,7 @@ mod tests {
         let (hold, leash) = watch::channel(());
         let question = FileQuestion {
             called: "AGENTS.md".to_string(),
-            is_skill: false,
+            kind: crate::cli::chat_ui::agents_md::Kind::Instructions,
             why: "The project has instructions.",
             places: vec!["AGENTS.md".to_string()],
             text: vec!["Use tabs.".to_string()],

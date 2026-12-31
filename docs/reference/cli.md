@@ -597,6 +597,49 @@ A skill's name has small letters, digits and hyphens, at most 64 characters. A s
 
 `acton-ai chat -m "/release-notes v1.2"` starts the skill too. A message that begins with `/` and names no skill is sent as it is.
 
+### Run a chat as an agent
+
+An agent is a role you can hand a chat to: a name, a provider and model, a reasoning effort, the tools it may use and its instructions. A reviewer can answer on one provider and only read, while your other chats go on with another model. Each agent is one Markdown file, and you can make and change it without opening one:
+
+```bash
+acton-ai agent new reviewer --description "Looks for faults in a change." \
+  --provider claude --effort high --tools read_file,grep,glob \
+  --instructions "Name the line and the input that breaks it."
+acton-ai agent list                             # yours and the project's
+acton-ai agent show reviewer
+acton-ai agent edit reviewer --provider local   # change one thing
+acton-ai agent edit reviewer                    # or the whole file in your $EDITOR
+acton-ai agent remove reviewer --force
+acton-ai chat --agent reviewer
+acton-ai chat --agent reviewer -m "Read src/lib.rs"
+```
+
+```markdown
+---
+name: reviewer
+description: Looks for faults in a change.
+provider: claude
+effort: high
+tools: [read_file, grep, glob]
+---
+Name the line and the input that breaks it.
+```
+
+- `provider` is the name of one of your providers, or `NAME/MODEL` for another model of it. It is never an address. An agent without a provider answers on the one the chat is on.
+- `tools` can only take tools away. Your approvals and tool rules count as in any chat. Without the line, the agent has every tool the chat has. The chat says when the agent names a tool that isn't there.
+- The instructions follow the chat's system prompt.
+- The chat stays with its agent when you open it again, also when the file has changed since. The chat says so, and `--agent` with the same name takes the file as it is now.
+- When the agent's provider isn't configured, the chat doesn't start on another one. It says which provider is missing.
+- `agent edit` never overwrites a change that somebody else made to the file in the meantime. It keeps what you wrote in a file and says where.
+
+**In an open chat,** `/agent` lists the agents and marks the one that answers. `/agent reviewer` runs the chat as that one from your next message, and `/agent none` puts it back on what it was on before. The status row shows the agent's name before the model. (`/agents` is another command: it asks about the project's instruction files again.)
+
+**Where agents are kept.** Yours are in `~/.agents/agents`, and count in every project. A project's are in its `.agents/agents`, from the folder you are in up to the root of its checkout. `agent new --project` puts one there. When two have one name, yours is used and `agent list` names the other.
+
+**A project's agent asks first.** Somebody else may have written it. `chat --agent NAME` shows you its text, where it would send your chat and which tools it may use, and starts on your yes. The answer holds until the file changes. `chat -m` has nobody to ask and refuses it until then. One you make with `agent new --project` needs no further yes, and neither does a change you make with `agent edit` to one you agreed to.
+
+**A chat that is under way goes to nobody new unasked.** When an agent's provider would take what was said so far to another service, the chat asks you before it opens, `/agent` asks before it changes, and `chat -m` is refused. To say yes there, name the provider too: `chat --agent NAME --provider PROVIDER -m "…"`.
+
 ### Find an earlier message
 
 Press Ctrl+R in the input box and type some letters of a message you sent before. The newest message that has them stands in the box, with the letters marked. Upper and lower case count the same.

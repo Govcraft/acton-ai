@@ -59,7 +59,7 @@ pub struct AgentFile {
     pub description: String,
     /// The provider it works with, by its name in the configuration: a
     /// `[providers.NAME]`, or `NAME/MODEL` for a further model of one.
-    /// `None` for whichever answers in a chat that chose none.
+    /// `None` says nothing about it: a chat stays on the one it is on.
     ///
     /// It is a name and never an address, so a file that came with a
     /// repository can't say where a conversation is sent.

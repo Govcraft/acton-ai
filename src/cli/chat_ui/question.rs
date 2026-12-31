@@ -13,7 +13,7 @@ use std::time::Duration;
 use serde_json::Value;
 use tokio::sync::watch;
 
-use super::agents_md::{outcome, FileQuestion, Said};
+use super::agents_md::{outcome, FileQuestion, Kind, Said};
 use super::text::{Line, Tone};
 use crate::approval::desk::Answer;
 use crate::approval::{
@@ -554,7 +554,7 @@ fn next_typed(stop: &AtomicBool) -> Option<Typed> {
 
 /// Shows a project's instruction file on the controlling terminal and waits
 /// for a key. Without a terminal to read, the file is left for later.
-pub(super) async fn ask_about_file(file: FileQuestion) -> Said {
+pub(crate) async fn ask_about_file(file: FileQuestion) -> Said {
     let stop = Arc::new(AtomicBool::new(false));
     let _release = StopOnDrop(Arc::clone(&stop));
     let reader = Arc::clone(&stop);
@@ -566,7 +566,9 @@ fn read_word(file: &FileQuestion, stop: &AtomicBool) -> Said {
     use crossterm::event::{KeyCode, KeyModifiers};
 
     let mut stderr = std::io::stderr();
-    let keys = if file.whole.is_some() {
+    let keys = if file.kind == Kind::Move {
+        "  Go on with it? [y] yes, all of this chat goes there   [n] no  "
+    } else if file.whole.is_some() {
         "  Use it? [y] yes   [n] leave it out   [esc] later   [w] show the whole file  "
     } else {
         "  Use it? [y] yes   [n] leave it out   [esc] later  "
@@ -621,11 +623,7 @@ fn read_word(file: &FileQuestion, stop: &AtomicBool) -> Said {
         }
     };
     let _ = crossterm::terminal::disable_raw_mode();
-    let _ = writeln!(
-        stderr,
-        "\n  {}",
-        outcome(said, file.answered, file.is_skill)
-    );
+    let _ = writeln!(stderr, "\n  {}", outcome(said, file.answered, file.kind));
     said
 }
 

@@ -13,6 +13,7 @@ use std::time::Duration;
 use acton_reactive::prelude::{ActorHandle, ActorHandleInterface as _, ActorRuntime};
 
 use super::text::Line;
+use crate::agents::FoundAgent;
 use crate::agreements::{Agreements, Answer, FileShown};
 use crate::approval::make_safe;
 use crate::cli::settings::tilde;
@@ -46,14 +47,26 @@ pub(crate) enum Said {
     Later,
 }
 
+/// What a question about a file is about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Kind {
+    /// Instructions for every chat here.
+    Instructions,
+    /// A skill the person started by its name.
+    Skill,
+    /// An agent they named.
+    Agent,
+    /// One that would take the chat to another service.
+    Move,
+}
+
 /// A file as the person is asked about it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct FileQuestion {
     /// What the file is called in the question.
     pub called: String,
-    /// Whether it is a skill the person started. They are asked about it
-    /// again when they start it again.
-    pub is_skill: bool,
+    /// What it is about, which says how the person is asked again.
+    pub kind: Kind,
     /// Why it is asked.
     pub why: &'static str,
     /// Where the file is, and where that leads when it is a link.
@@ -77,8 +90,30 @@ impl FileQuestion {
     pub(super) fn about_skill(theirs: &ProjectSkill) -> Self {
         let called = format!("the skill {}", make_safe(theirs.skill.name()));
         Self {
-            is_skill: true,
+            kind: Kind::Skill,
             ..Self::of(&called, &theirs.shown, &theirs.text, theirs.standing)
+        }
+    }
+
+    /// The question about an agent of the project. `wants` says what the
+    /// person agrees to with it, a line for each.
+    pub(crate) fn about_agent(found: &FoundAgent, wants: Vec<String>) -> Self {
+        let called = format!("the agent {}", make_safe(&found.agent.name));
+        let mut question = Self::of(&called, &found.shown, &found.text, found.standing);
+        question.kind = Kind::Agent;
+        question.places.extend(wants);
+        question
+    }
+
+    /// The question about an agent that may be used and would take the chat
+    /// to another service.
+    pub(crate) fn about_move(found: &FoundAgent, wants: Vec<String>) -> Self {
+        Self {
+            kind: Kind::Move,
+            why: "takes this chat to another service",
+            text: Vec::new(),
+            whole: None,
+            ..Self::about_agent(found, wants)
         }
     }
 
@@ -105,7 +140,7 @@ impl FileQuestion {
         let whole = (text != all).then_some(all);
         Self {
             called: called.to_string(),
-            is_skill: false,
+            kind: Kind::Instructions,
             why,
             places,
             text,
@@ -277,14 +312,18 @@ pub(super) const NOT_USED: &str =
     "This chat uses no AGENTS.md files: agents_md is off under [cli] in your config.";
 
 /// What the question says happened, for the line under it.
-pub(super) const fn outcome(said: Said, answered: bool, is_skill: bool) -> &'static str {
-    match said {
-        Said::LeaveOut if is_skill => "left out. Type its name and it asks again",
-        Said::Later if is_skill => "not used now. Type its name and it asks again",
-        Said::Later if answered => "left as it was",
-        Said::Use => "used in chats here, until it changes",
-        Said::LeaveOut => "left out, until it changes. /agents asks again",
-        Said::Later => "left out of this chat. /agents asks again",
+pub(super) const fn outcome(said: Said, answered: bool, kind: Kind) -> &'static str {
+    match (said, kind) {
+        (Said::Use, Kind::Move) => "yes",
+        (_, Kind::Move) => "no, the chat stays where it is",
+        (Said::LeaveOut, Kind::Skill) => "left out. Type its name and it asks again",
+        (Said::Later, Kind::Skill) => "not used now. Type its name and it asks again",
+        (Said::LeaveOut, Kind::Agent) => "left out. Name it and it asks again",
+        (Said::Later, Kind::Agent) => "not used now. Name it and it asks again",
+        (Said::Later, _) if answered => "left as it was",
+        (Said::Use, _) => "used in chats here, until it changes",
+        (Said::LeaveOut, _) => "left out, until it changes. /agents asks again",
+        (Said::Later, _) => "left out of this chat. /agents asks again",
     }
 }
 
