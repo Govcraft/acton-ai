@@ -47,4 +47,5 @@ pub use keeper::{
     AnswerAboutAgent, LookAtAgents, RemoveAgent, SaveAgent,
 };
 pub use list::{AgentList, AgentProblem, AgentSource, FoundAgent, WhyNoAgent};
+pub(crate) use ran_as::if_known;
 pub use ran_as::{AgentFrom, ChosenAgent, RanAs};

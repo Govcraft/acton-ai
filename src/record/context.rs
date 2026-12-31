@@ -15,6 +15,7 @@
 //! Only the request's total is counted by the provider. The parts are
 //! estimates, and a screen that shows them should say so.
 
+use crate::agents::RanAs;
 use crate::memory::{
     ContextWindow, COMPACTION_NOTICE, EARLIER_REQUESTS_NOTICE, OVERSIZED_TOOL_RESULT_PLACEHOLDER,
 };
@@ -36,6 +37,8 @@ const SHORTENED_RESULT: &str = "characters left out here: this tool output was t
 pub struct ContextFigures {
     /// The turn the request belongs to.
     pub turn: TurnId,
+    /// The agent the turn ran as.
+    pub agent: Option<RanAs>,
     /// The request's number within its turn, from 1.
     pub request: usize,
     /// What the model no longer had.
@@ -262,6 +265,7 @@ impl ContextFigures {
 
         Some(Self {
             turn: turn.clone(),
+            agent: RanAs::of_meta(&record.meta),
             request: own.len(),
             lost,
             room: last

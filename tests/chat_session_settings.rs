@@ -1195,6 +1195,10 @@ async fn a_chat_runs_as_an_agent_with_its_model_tools_and_instructions() {
     let settings = session.view().settings;
     assert_eq!(settings.own.agent(), Some(&agent));
     assert_eq!(*settings.tools_not_there, ["no_such_tool".to_string()]);
+    // All the chat has, and not only those the agent is held to.
+    let mut has = everything.clone();
+    has.sort_unstable();
+    assert_eq!(*settings.tools, has);
     say(&session, "is it right?").await;
     // A note tells the model of it, ahead of the question.
     let by = answered(&session, 5).await.answered_by.expect("it says so");

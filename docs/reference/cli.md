@@ -487,6 +487,7 @@ One answer is an anecdote. `/again 5` runs the conversation's last recorded turn
   /context earlier the turn before
 ```
 
+- In a chat that [runs as an agent](#run-a-chat-as-an-agent), the line with the turn names the one it was sent as: `request 1 of turn …0ayx37, as agent pirate`.
 - `/context earlier` shows the same of the turn before, headed by what you wrote in it, and `/context later` goes the other way. So you can go back to where the model still had what it later lost. `/context` alone, and any new turn, bring you back to the last one. `/context summary` is of the turn shown.
 - A summary takes the place of older messages when a history nears its room. `/context summary` prints the summary as the model reads it.
 - Messages are left out, with nothing but a note in their place, when a history does not fit even so. A row that says "older parts" means a message was shortened and none was removed.

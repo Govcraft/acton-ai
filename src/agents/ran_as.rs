@@ -17,6 +17,16 @@ pub struct AgentFrom {
     pub path: PathBuf,
 }
 
+/// Reads where an agent is from, or nothing where a later version wrote what
+/// this one doesn't know: whatever stands beside it still counts.
+pub(crate) fn if_known<'de, D>(from: D) -> Result<Option<AgentFrom>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let written = serde_json::Value::deserialize(from)?;
+    Ok(serde_json::from_value(written).ok())
+}
+
 /// An agent to run a conversation as, with the file it is from when it is
 /// from one.
 ///
@@ -65,9 +75,14 @@ pub struct RanAs {
     /// Which version of it: made of all that its file says, so the same file
     /// has the same one everywhere.
     pub id: AgentFileId,
-    /// Where it was taken from. `None` for an agent that code made, and for
-    /// a chat that took its agent before this was kept.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Where it was taken from. `None` for an agent that code made, for a
+    /// chat that took its agent before this was kept, and where a later
+    /// version wrote a place that this one doesn't know.
+    #[serde(
+        default,
+        deserialize_with = "if_known",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub from: Option<AgentFrom>,
 }
 

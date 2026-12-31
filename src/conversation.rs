@@ -1257,6 +1257,19 @@ impl Conversation {
                 .any(|tool| tool == name)
     }
 
+    /// The names of the tools that are there for the model, sorted, whether
+    /// or not the agent it runs as may use them. One that the runtime's
+    /// policy always refuses isn't.
+    pub(crate) fn tools_there(&self) -> Vec<String> {
+        let mut names = self.runtime.injected_tool_names();
+        names.extend(self.own_tools.iter().cloned());
+        let policy = self.runtime.tool_policy();
+        names.retain(|name| policy.is_none_or(|policy| policy.permits_name(name)));
+        names.sort_unstable();
+        names.dedup();
+        names
+    }
+
     /// Waits until every operation issued before this call has been applied.
     ///
     /// [`clear`](Self::clear) and [`set_system_prompt`](Self::set_system_prompt)
