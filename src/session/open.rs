@@ -25,7 +25,8 @@
 use super::note::{self, new_place, AnsweredBy, Kept, NewPlace};
 use super::row::{self, Row};
 use super::turn::Saved;
-use crate::config::conversation::{ConversationSettings, Finds, OpensOn};
+use crate::agents::AgentFile;
+use crate::config::conversation::{ConversationSettings, Finds, NotChosen, OpensOn};
 use crate::conversation::ConversationBuilder;
 use crate::facade::ActonAI;
 use crate::memory::persistence::BUSY_WAIT;
@@ -36,6 +37,7 @@ use crate::memory::{
     ResolveSession, SessionClaim, SessionInfo,
 };
 use crate::messages::Message;
+use crate::providers::ProviderInfo;
 use crate::types::{AgentId, ConversationId};
 use acton_reactive::prelude::*;
 use std::collections::HashSet;
@@ -193,9 +195,37 @@ pub struct OpenedChat {
     pub unsaved: usize,
     /// The settings that were chosen for this chat.
     pub settings: ConversationSettings,
+    /// Those settings as the store has them, once they are others here.
+    pub(crate) stored: Option<ConversationSettings>,
 }
 
 impl OpenedChat {
+    /// Has the chat run as `agent` when it goes on, with `providers` those of
+    /// the runtime. The store keeps that once a
+    /// [session](super::sessions::OpenSession) is open on it.
+    ///
+    /// The agent's provider can be somebody new to the chat, so look at
+    /// [`new_place`](Self::new_place) afterwards.
+    ///
+    /// # Errors
+    ///
+    /// As [`ConversationSettings::running_as`]. The chat is as it was.
+    pub fn run_as(
+        &mut self,
+        agent: &AgentFile,
+        providers: &[ProviderInfo],
+    ) -> Result<(), NotChosen> {
+        let settings = self.settings.clone().running_as(agent, providers)?;
+        let stored = std::mem::replace(&mut self.settings, settings);
+        self.stored.get_or_insert(stored);
+        Ok(())
+    }
+
+    /// The settings as the store has them.
+    pub(crate) fn stored_settings(&self) -> &ConversationSettings {
+        self.stored.as_ref().unwrap_or(&self.settings)
+    }
+
     /// How far the chat is saved, which is all of it but what is
     /// [`unsaved`](Self::unsaved). The store then takes each later turn for
     /// its own place only, so a turn that is sent twice is saved once.
@@ -752,6 +782,7 @@ async fn read(store: &ActorHandle, found: Found) -> Result<OpenedChat, OpenError
         added,
         unsaved,
         settings: ConversationSettings::read(settings.as_deref()),
+        stored: None,
     })
 }
 

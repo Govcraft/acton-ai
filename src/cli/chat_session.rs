@@ -459,6 +459,7 @@ mod tests {
             added: Vec::new(),
             unsaved: 0,
             settings: Default::default(),
+            stored: None,
         }
     }
 

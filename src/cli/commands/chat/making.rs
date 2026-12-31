@@ -9,6 +9,7 @@ use acton_reactive::prelude::*;
 
 use super::place::{self, who_answers};
 use super::{with_screen_note, AskedFor, ChatArgs, Listed};
+use crate::cli::agents::AgentDesk;
 use crate::cli::chat_changes::ChatChanges;
 use crate::cli::chat_records::{Chat, ChatRecords};
 use crate::cli::chat_session::{self, SessionChoice};
@@ -44,6 +45,8 @@ pub(super) struct Making<'a> {
     pub(super) trust: &'a Trust,
     pub(super) project: &'a Project,
     pub(super) store: &'a ActorHandle,
+    /// The agents a chat can run as.
+    pub(super) desk: &'a AgentDesk,
     /// The `[cli]` section.
     pub(super) defaults: &'a CliFileConfig,
     /// `--provider`.
@@ -89,6 +92,8 @@ pub(super) struct Open {
     pub(super) rows: Arc<[Row]>,
     /// That the chat is not on the provider it would be expected on.
     pub(super) moved_note: Option<String>,
+    /// Who the chat runs as.
+    pub(super) agent_note: Option<String>,
     /// What there is to say of the project's memory.
     pub(super) memory_note: Option<String>,
     /// The new place the person agreed to when it was opened.
@@ -255,7 +260,21 @@ impl Going {
         let finds = standing.finds(opened);
         let opens_on = own.opens_on(&finds);
         let default = standing.default.as_str();
+        let is_empty = opened.history.is_empty();
         let moved_note = match &opens_on {
+            // Its provider was picked for what the agent does. In a chat in
+            // which nothing was said there was nothing to ask about yet.
+            OpensOn::AskFirst { gone, .. } if own.agent().is_some() && (is_empty || !agreed) => {
+                let agent = own
+                    .agent()
+                    .map(|agent| agent.name.as_str())
+                    .unwrap_or_default();
+                return Err(CliError::request(format!(
+                    "the agent '{agent}' answers on {}. Nothing was sent. {}",
+                    standing.gone(gone),
+                    place::another(&opened.session.name)
+                )));
+            }
             // They agreed to what answers now, so it is the chat's own from
             // here on.
             OpensOn::AskFirst { gone, by, .. } if agreed => {
@@ -449,6 +468,10 @@ impl Making<'_> {
         } else {
             None
         };
+        let agent_note = match settled.own.agent() {
+            Some(agent) => Some(self.desk.said_of(agent, &conv).await),
+            None => None,
+        };
         Ok(Open {
             opened,
             conv,
@@ -464,6 +487,7 @@ impl Making<'_> {
             typed,
             rows,
             moved_note: settled.moved_note,
+            agent_note,
             memory_note,
             agreed,
         })

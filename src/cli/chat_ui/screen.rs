@@ -385,8 +385,8 @@ enum About {
     File {
         /// Whether an answer about it stands already.
         answered: bool,
-        /// Whether it is a skill the person started.
-        is_skill: bool,
+        /// What it is.
+        kind: agents_md::Kind,
     },
 }
 
@@ -1564,7 +1564,7 @@ impl Screen {
             chosen: None,
             about: About::File {
                 answered: question.answered,
-                is_skill: question.is_skill,
+                kind: question.kind,
             },
             opens,
             saying: false,
@@ -1622,8 +1622,8 @@ impl Screen {
         }
         self.let_go_of_whole(asking.ticket);
         let answer = match (choice, asking.about) {
-            (choice, About::File { answered, is_skill }) => {
-                let done = |said| agents_md::outcome(said, answered, is_skill);
+            (choice, About::File { answered, kind }) => {
+                let done = |said| agents_md::outcome(said, answered, kind);
                 self.answer_about_file(asking.ticket, choice, done, now);
                 return;
             }
@@ -2991,7 +2991,15 @@ impl Screen {
             || self.facts.model.clone(),
             |by| format!("{}, for {}", by.model, self.facts.provider),
         );
-        let mut parts = vec![session.as_str(), model.as_str(), setup.as_str(), safety];
+        // Who the chat runs as goes before the model, which came with it.
+        let agent = self.chat.agent().unwrap_or_default();
+        let mut parts = vec![
+            session.as_str(),
+            agent,
+            model.as_str(),
+            setup.as_str(),
+            safety,
+        ];
         parts.retain(|part| !part.is_empty());
         Line::dim(format!("  {}", parts.join(" · ")))
     }
@@ -3314,18 +3322,31 @@ fn push_say_why(row: &mut Line, room: usize) {
 
 /// The row that asks about a project's instruction file, with its keys.
 fn file_row(asking: &Asking, room: usize) -> Line {
+    let kind = match asking.about {
+        About::File { kind, .. } => kind,
+        _ => agents_md::Kind::Instructions,
+    };
+    let moves = kind == agents_md::Kind::Move;
     let mut row = Line::plain("  ")
         .with(Tone::Busy, "?")
-        .with(Tone::Plain, " Use ")
+        .with(Tone::Plain, if moves { " Go on with " } else { " Use " })
         .with(Tone::Strong, asking.tool.clone())
         .with(Tone::Plain, "?   ");
     if let Some((choice, _)) = asking.chosen {
         let said = match choice {
+            Choice::Answer(Answer::No) if moves => "no",
             Choice::Answer(Answer::No) => "leave it out",
             Choice::Answer(_) => "yes",
             Choice::Later => "later",
         };
         row.push(Tone::Accent, said);
+        return row;
+    }
+    if moves {
+        for (key, does) in [("y", " yes, all of this chat goes there   "), ("n", " no")] {
+            row.push(Tone::Accent, key);
+            row.push(Tone::Plain, does);
+        }
         return row;
     }
     let wide = room >= 72;
@@ -5877,7 +5898,7 @@ mod tests {
         let text: Vec<String> = all.iter().take(20).cloned().collect();
         FileQuestion {
             called: "AGENTS.md".to_string(),
-            is_skill: false,
+            kind: agents_md::Kind::Instructions,
             why: "from this project has instructions for the model",
             places: vec!["/work/AGENTS.md".to_string()],
             whole: (text != all).then_some(all),

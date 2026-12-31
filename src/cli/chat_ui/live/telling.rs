@@ -21,6 +21,7 @@ use super::super::text::{Line, Tone};
 use super::super::{pictures, sources};
 use super::{failure_lines, word_about, Say, Seen};
 use crate::agreements::FileShown;
+use crate::cli::agents::AgentDesk;
 use crate::cli::chat_records::ChatRecords;
 use crate::cli::output::CUT_OFF_IN_CHAT;
 use crate::cli::setup;
@@ -44,6 +45,8 @@ pub(super) struct Sources {
     pub(super) memory: bool,
     /// The project's instruction files, when the chat uses them.
     pub(super) agents: Option<AgentsDesk>,
+    /// The agents the chat can run as.
+    pub(super) runs_as: AgentDesk,
     /// Who keeps this chat's settings.
     pub(super) keeper: Option<ActorHandle>,
     /// Held while the person is asked about files, so that they are asked

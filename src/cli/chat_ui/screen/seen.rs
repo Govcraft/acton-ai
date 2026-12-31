@@ -45,6 +45,8 @@ pub(super) struct Chat {
     pictures: Vec<(Sent, Vec<Line>)>,
     /// Why something is not saved, as long as it is not.
     unsaved: Option<Arc<str>>,
+    /// The name of the agent that the chat runs as.
+    agent: Option<String>,
     /// The message the person took back last, and the pictures that came
     /// with it. It may have gone all the same.
     taken_back: Option<(Sent, Vec<Image>)>,
@@ -67,6 +69,10 @@ impl Sent {
 impl Chat {
     pub(super) fn taken_back(&mut self, row: RowId, text: Arc<str>, pictures: Vec<Image>) {
         self.taken_back = Some((Sent { row, text }, pictures));
+    }
+
+    pub(super) fn agent(&self) -> Option<&str> {
+        self.agent.as_deref()
     }
 
     pub(super) fn unsaved(&self) -> Option<&str> {
@@ -231,6 +237,8 @@ impl Screen {
         self.seen_plan(view);
         self.context(view.room);
         self.stand_in.clone_from(&view.stand_in);
+        let agent = view.settings.own.agent();
+        self.chat.agent = agent.map(|agent| agent.name.clone());
         self.seen_errand_over(view, did);
         if !self.seen_command_over(view, now) {
             return false;

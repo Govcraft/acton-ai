@@ -14,6 +14,7 @@ pub(crate) use self::making::Going;
 use self::making::{Before, Making, Open, Word};
 use super::sampling::SamplingArgs;
 use crate::approval::make_safe;
+use crate::cli::agents::{can_run, cannot_run, AgentDesk};
 use crate::cli::chat_session::{self, SessionChoice};
 use crate::cli::chat_ui::skills::Skills;
 use crate::cli::chat_ui::{outcome_lines, Left};
@@ -56,6 +57,12 @@ pub struct ChatArgs {
     /// images. The images stay in the session.
     #[arg(long = "image", value_name = "PATH")]
     pub images: Vec<PathBuf>,
+
+    /// The agent to run the chat as, by its name: its provider and model,
+    /// its effort, its instructions and only the tools it names. The chat
+    /// stays with it. `acton-ai agent list` shows which there are.
+    #[arg(long, value_name = "NAME")]
+    pub agent: Option<String>,
 
     /// System prompt override.
     #[arg(long)]
@@ -291,6 +298,27 @@ pub async fn execute<'a>(
     )
     .await?;
 
+    // Who the chat is to run as. Settled before a session is touched.
+    let desk = AgentDesk::open(&mut rt.ai.runtime().clone(), &trust.workspace).await;
+    let agent = match &args.agent {
+        Some(name) => {
+            let providers = rt.ai.providers();
+            let found = if interactive {
+                desk.agreed_or_asked(name, &providers).await?
+            } else {
+                Some(desk.agreed(name).await?)
+            };
+            let Some(found) = found else {
+                eprintln!("Not used now. No chat was started.");
+                rt.shutdown().await?;
+                return Ok(());
+            };
+            can_run(&found.agent, &providers)?;
+            Some(found.agent)
+        }
+        None => None,
+    };
+
     // The session named for this invocation or in the config, or else the
     // chat of the project this was started in. The store actor owns the
     // session database for the run: which session there is, and whether one
@@ -310,7 +338,12 @@ pub async fn execute<'a>(
         .unwrap_or(DEFAULT_SYSTEM_PROMPT);
     // Claimed until the store stops: the session is this process's alone
     // for as long as it writes to it.
-    let opened = chat_session::open(&store, &choice, &project, new_chat_prompt).await?;
+    let mut opened = chat_session::open(&store, &choice, &project, new_chat_prompt).await?;
+    if let Some(agent) = &agent {
+        let providers = rt.ai.providers();
+        let runs = opened.run_as(agent, &providers);
+        runs.map_err(|why| cannot_run(agent, &why, &providers))?;
+    }
     let earlier_chat_note = if opened.created && opened.session.project.is_some() {
         chat_session::earlier_chat_note(
             &opened,
@@ -365,6 +398,7 @@ pub async fn execute<'a>(
         trust: &trust,
         project: &project,
         store: &store,
+        desk: &desk,
         defaults: &defaults,
         provider_override,
         going: Going {
@@ -416,8 +450,10 @@ pub async fn execute<'a>(
             }
             rt.warn_of_instructions_left_out();
             // Which provider answers is not what the configuration says.
-            if let Some(note) = open.moved_note.as_deref().filter(|_| !output.is_quiet()) {
-                output.status(note)?;
+            for note in [&open.moved_note, &open.agent_note].into_iter().flatten() {
+                if !output.is_quiet() {
+                    output.status(note)?;
+                }
             }
             // Single-shot mode: send one message and output response
             let content = super::message_with_images(&msg, &args.images)?;
@@ -584,6 +620,7 @@ pub async fn execute<'a>(
                     notify: defaults.notify.unwrap_or(true),
                     last,
                     agents: agents.clone(),
+                    runs_as: desk.clone(),
                     records: open.records.take(),
                     went_back: went_back.take(),
                     others: crate::cli::chat_ui::chats::Finding {
@@ -762,6 +799,7 @@ async fn say_of(
     let notes = [
         &unprotected_note(&open.opened),
         &open.moved_note,
+        &open.agent_note,
         &plan_note,
         &open.memory_note,
     ];

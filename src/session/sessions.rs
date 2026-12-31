@@ -608,7 +608,8 @@ impl OpenSession {
             .as_ref()
             .map(|(opened, _)| opened.settings.clone())
             .unwrap_or_default();
-        let written = kept.written();
+        let opened = self.saved.as_ref().map(|(opened, _)| opened);
+        let written = opened.and_then(|opened| opened.stored_settings().written());
         let settings = self.settings.unwrap_or(kept);
         let stands_in = self.opening.standing_in.as_ref();
         if let Some(name) = stands_in.filter(|name| !self.ai.has_provider(name)) {

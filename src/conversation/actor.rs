@@ -675,10 +675,6 @@ impl Dialogue {
         if let Some(system) = system {
             prompt = prompt.system(system);
         }
-        if let Some(tools) = agent.as_ref().and_then(|agent| agent.tools.as_ref()) {
-            let tools: Vec<_> = tools.iter().map(String::as_str).collect();
-            prompt = prompt.only_tools(&tools);
-        }
         if !self.sampling.is_empty() {
             prompt = prompt.sampling(self.sampling.clone());
         }
@@ -691,6 +687,11 @@ impl Dialogue {
                     Ok(serde_json::json!({"status": "goodbye"}))
                 }
             });
+        }
+        // After every tool there is, the one that ends the chat too.
+        if let Some(tools) = agent.as_ref().and_then(|agent| agent.tools.as_ref()) {
+            let tools: Vec<_> = tools.iter().map(String::as_str).collect();
+            prompt = prompt.only_tools(&tools);
         }
         if let Some(target) = token_target {
             prompt = prompt.token_target(target);

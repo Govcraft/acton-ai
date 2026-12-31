@@ -58,6 +58,9 @@ pub enum SlashAction<'a> {
     /// A command that takes nothing was given something, so it is not
     /// done. Carries the line that says what the command does.
     TakesNothing(&'static str),
+    /// `/agent` — list the agents, or have the chat run as one. Carries what
+    /// follows the command: nothing, a name, or `none`.
+    Agent(&'a str),
     /// `/agents` — ask about the project's `AGENTS.md` files again.
     Agents,
     /// `/exit`, `/quit`, or `/q`.
@@ -115,6 +118,7 @@ pub fn parse(input: &str) -> SlashAction<'_> {
         "/logout" if rest.is_empty() => SlashAction::Logout,
         "/login" => SlashAction::TakesNothing(LOGIN_USAGE),
         "/logout" => SlashAction::TakesNothing(LOGOUT_USAGE),
+        "/agent" => SlashAction::Agent(rest),
         "/agents" if rest.is_empty() => SlashAction::Agents,
         "/agents" => SlashAction::TakesNothing(AGENTS_USAGE),
         "/exit" | "/quit" | "/q" if rest.is_empty() => SlashAction::Exit,
@@ -205,6 +209,10 @@ pub const HELP_TEXT: &str = "Commands:\n  \
      /model            choose another model of your providers\n  \
      /model NAME       move this session to it, from your next message.\n  \
      \x20                 PROVIDER/MODEL adds one you haven't configured\n  \
+     /agent            list the agents this chat can run as\n  \
+     /agent NAME       run this chat as that one, from your next message:\n  \
+     \x20                 its model, its instructions and only its tools.\n  \
+     \x20                 /agent none goes back\n  \
      /receipt          show what the last turn took and where its record is.\n  \
      \x20                 The oldest records are removed past a size limit.\n  \
      /agents           read this project's AGENTS.md files again, and use them\n  \
@@ -256,6 +264,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("/new", "start another chat"),
     ("/settings", "show the settings and change one"),
     ("/model", "move this session to another model"),
+    ("/agent", "run this chat as one of your agents"),
     ("/receipt", "show what the last turn took"),
     ("/case", "keep the last turn as a test case"),
     ("/context", "show what the model no longer has"),

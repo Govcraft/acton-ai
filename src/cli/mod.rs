@@ -8,6 +8,7 @@
 //! between releases: anything in it can change or go in any version. Build
 //! an application on the rest of the crate.
 
+mod agents;
 mod chat_session;
 pub mod chat_ui;
 pub mod commands;
@@ -284,6 +285,24 @@ pub enum Commands {
     )]
     Memory(commands::memory::MemoryArgs),
 
+    /// List, make, change and remove agents for chats to run as.
+    #[command(
+        long_about = "An agent is a name, a provider and model, a reasoning effort, tools and \
+                            instructions, kept in one Markdown file. Yours are in \
+                            ~/.agents/agents and a project's in its .agents/agents. Start a \
+                            chat as one with `chat --agent NAME`.\n\n\
+                            EXAMPLES:\n  \
+                              acton-ai agent new reviewer --description \"Looks for faults.\" \\\n    \
+                                --provider claude --effort high --tools read_file,grep,glob \\\n    \
+                                --instructions \"Name the line that is wrong.\"\n  \
+                              acton-ai agent edit reviewer --provider local\n  \
+                              acton-ai agent edit reviewer\n\n\
+                            Without options, `agent edit` opens the file in your $VISUAL or \
+                            $EDITOR. A change that somebody else made to the file meanwhile is \
+                            never overwritten."
+    )]
+    Agent(commands::agent::AgentArgs),
+
     /// Show the resolved configuration file and effective values.
     #[command(long_about = "Display which configuration file the CLI loaded (or \
                             was overridden to load via --config), the full search \
@@ -413,6 +432,9 @@ pub async fn run(mut cli: Cli) -> i32 {
         }
         Commands::Memory(args) => {
             on_heap(|| commands::memory::execute(args, &output, source, &cli.trust)).await
+        }
+        Commands::Agent(args) => {
+            on_heap(|| commands::agent::execute(args, &output, source, provider, &cli.trust)).await
         }
         Commands::Config(args) => commands::config::execute(args, &output, source, provider),
         Commands::Settings(args) => {
