@@ -74,6 +74,7 @@ pub mod accounting;
 pub mod actor_host;
 pub mod again;
 pub mod agent;
+pub mod agents;
 pub mod agreements;
 pub mod approval;
 pub mod attention;

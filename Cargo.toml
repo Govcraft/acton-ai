@@ -135,6 +135,8 @@ same-file = "1"
 url = "2.5.9"
 
 agent-skills = "0.2.0"
+# The front matter of an agent's file. `agent-skills` reads its own with it too.
+serde_yaml = "0.9.34"
 clap = { version = "4.6.0", features = ["derive", "env"] }
 tempfile = "3"
 tracing-journald = "0.3.2"
