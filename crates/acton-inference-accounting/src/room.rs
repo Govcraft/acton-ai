@@ -18,6 +18,12 @@ pub enum CapOn {
     Tokens(String),
     /// The cap of this name, in tokens, that several providers share.
     SharedTokens(String),
+    /// The limit in dollars of the [`Allowance`](crate::Allowance) of this
+    /// name. Its figures are in micro-USD.
+    AllowanceDollars(String),
+    /// The limit in tokens of the [`Allowance`](crate::Allowance) of this
+    /// name.
+    AllowanceTokens(String),
 }
 
 /// Why a request does not fit beside others: they could use up what is left
@@ -40,7 +46,7 @@ impl RoomTaken {
     /// Whether the others are the reason that the request could cross the
     /// cap. One that is alone is never refused for its own size, and one that
     /// costs nothing under the cap is never refused for theirs.
-    fn is_so(&self) -> bool {
+    pub(crate) fn is_so(&self) -> bool {
         let most = self
             .spent
             .saturating_add(self.on_their_way)

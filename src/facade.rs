@@ -92,6 +92,7 @@ use crate::messages::{Content, Message, ToolDefinition};
 use crate::prompt::PromptBuilder;
 use crate::tools::builtins::BuiltinTools;
 use crate::tools::sandbox::{ProcessSandboxConfig, ProcessSandboxFactory, SandboxFactory};
+use crate::types::AllowanceId;
 use acton_reactive::prelude::*;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -268,6 +269,8 @@ pub(crate) struct ActonAIInner {
     /// Whether the accountant is asked before every request: there is a
     /// cap, or the configuration can be given one while the runtime runs.
     pub(crate) asks_before_requests: bool,
+    /// What this runtime works for, which its requests count under too.
+    allowances: Arc<[AllowanceId]>,
     /// Whether the caps came from the configuration and so follow it
     /// while the runtime runs.
     pub(crate) caps_follow_config: bool,
@@ -1226,6 +1229,12 @@ impl ActonAI {
         self.limits().pricing.get(name).is_some()
     }
 
+    /// The actor that counts what this runtime uses. `None` when it was
+    /// built without usage tracking.
+    pub(crate) fn accountant(&self) -> Option<&ActorHandle> {
+        self.inner.accountant.as_ref()
+    }
+
     /// The books to pre-flight against, or `None` when nothing is
     /// capped and no cap can be set while the runtime runs.
     ///
@@ -1234,8 +1243,12 @@ impl ActonAI {
     pub(crate) fn books(&self) -> Option<Books> {
         let accountant =
             (self.inner.accountant.clone()).filter(|_| self.inner.asks_before_requests)?;
-        let relay = self.inner.spend_relay.clone();
-        Some(Books { accountant, relay })
+        Some(Books {
+            accountant,
+            relay: self.inner.spend_relay.clone(),
+            allowances: Arc::clone(&self.inner.allowances),
+            roster: self.inner.roster.clone(),
+        })
     }
 
     /// The tool-approval policy in force, or `None` when none was configured.
@@ -2973,6 +2986,8 @@ pub struct ActonAIBuilder {
     share_outages: Option<ShareOutages>,
     /// The runtime it works beside, set with [`beside`](Self::beside).
     beside: Option<ActonAI>,
+    /// See [`working_for`](Self::working_for).
+    works_for: Vec<AllowanceId>,
     spend_carried: crate::accounting::SpendCarried,
     /// Callback registered with [`on_budget_event`](Self::on_budget_event).
     budget_event_callback: Option<Arc<dyn Fn(BudgetEvent) + Send + Sync>>,
@@ -3081,6 +3096,8 @@ struct SharedSpend {
     /// settings of the other, and the caps and the other prices follow them
     /// there.
     own_prices: Option<PricingTable>,
+    /// What that runtime works for, and so this one.
+    allowances: Arc<[AllowanceId]>,
 }
 
 impl SharedSpend {
@@ -3090,6 +3107,7 @@ impl SharedSpend {
             accountant: other.inner.accountant.clone()?,
             budget: other.inner.budget.clone(),
             asks_before_requests: other.inner.asks_before_requests,
+            allowances: Arc::clone(&other.inner.allowances),
             own_prices: None,
         })
     }
@@ -5444,7 +5462,7 @@ impl ActonAIBuilder {
             || caps_follow_config
             || shared_spend
                 .as_ref()
-                .is_some_and(|shared| shared.asks_before_requests);
+                .is_some_and(|shared| shared.asks_before_requests || !shared.allowances.is_empty());
         // What code fixed on the builder, a setting does not move: a window
         // handed over or refused, a summaries policy, a round limit.
         let limits_follow = limits::Follows {
@@ -6226,8 +6244,15 @@ impl ActonAIBuilder {
             );
         }
         let mut spend_relay = None;
-        let accountant = if let Some(SharedSpend { accountant, .. }) = shared_spend {
-            let relay = crate::accounting::SpendRelay::spawn(&mut runtime, accountant.clone());
+        let mut allowances = Arc::default();
+        let accountant = if let Some(shared) = shared_spend {
+            let accountant = shared.accountant;
+            allowances = shared.allowances;
+            let relay = crate::accounting::SpendRelay::spawn(
+                &mut runtime,
+                accountant.clone(),
+                Arc::clone(&allowances),
+            );
             spend_relay = Some(relay.await);
             Some(accountant)
         } else if self.usage_tracking.unwrap_or(true) {
@@ -6553,6 +6578,7 @@ impl ActonAIBuilder {
                 spend_journal,
                 budget,
                 asks_before_requests,
+                allowances,
                 caps_follow_config,
                 own_prices,
                 settings_are_shared: joins_with.is_some(),

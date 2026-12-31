@@ -12,23 +12,31 @@ use std::sync::Arc;
 use acton_reactive::prelude::*;
 use tokio::sync::watch;
 
-use super::files::{Changed, TaskFiles, TaskList, UnreadableTask};
+use super::files::{Changed, ReadTasks, TaskFiles, TaskList, TasksRead, UnreadableTask};
 use super::runs::{
-    works_in_folder, End, SaidToTask, Say, Setup, TaskBegan, TaskEnded, TaskIs, TaskWork, GIT_LIMIT,
+    works_in_folder, End, SaidToTask, Say, Setup, TaskBegan, TaskEnded, TaskIs, TaskSpent,
+    TaskUses, TaskWork, GIT_LIMIT,
 };
 use super::steps::{change, hand_out};
 use super::task::{title_of, Task, TaskStage};
 use super::{
     FollowUp, FollowedUp, HandOut, HandedOut, LeaveProject, LookAtTask, LookAtTasks, OpenTask,
-    ProjectLeft, ReadTaskDiff, RenameTask, SettleTask, StartTask, StopTask, TaskChangeLooked,
-    TaskDiffRead, TaskOpened, TaskSaid, TasksLooked, WatchTasks, WatchingTasks,
+    ProjectLeft, ReadTaskDiff, RenameTask, SetTaskBudget, SettleTask, StartTask, StopTask,
+    TaskChangeLooked, TaskDiffRead, TaskOpened, TaskSaid, TasksLooked, WatchTasks, WatchingTasks,
 };
-use super::{ProjectView, QueuedFor, Settle, TaskError, TaskNow, TaskRuns, TaskView, WorkConfig};
+use super::{
+    ProjectView, QueuedFor, Settle, Spending, TaskError, TaskNow, TaskRuns, TaskView, WorkConfig,
+};
+use crate::accounting::allowances::{
+    AllowanceOpened, ChangeAllowance, CloseAllowance, OpenAllowance, Used,
+};
+use crate::accounting::{Allowance, SpendCarried};
 use crate::agents::ChosenAgent;
 use crate::projects::{FoundProject, ProjectsChanged};
+use crate::prompt::BackgroundTurn;
 use crate::providers::ProviderLocation;
 use crate::tell;
-use crate::types::WorktreeId;
+use crate::types::{AllowanceId, WorktreeId};
 use crate::worktrees::{LookAtChange, NotMade, ReadDiff, Worktrees};
 
 /// How many tasks are at work at once where the project doesn't say.
@@ -73,6 +81,15 @@ pub(super) struct HasWorktrees {
     pub(super) worktrees: ActorHandle,
 }
 
+/// To itself: the tasks used something.
+#[acton_message]
+struct ProjectUses;
+
+/// To itself: the tasks as their files are now, for what other programs
+/// spent.
+#[acton_message]
+struct SpentElsewhere(Arc<TaskList>);
+
 // =============================================================================
 // The actor
 // =============================================================================
@@ -89,6 +106,7 @@ pub(super) struct HasWorktrees {
 ///         agent: Some("builder".to_string()),
 ///         words: "Add streaming percentiles.".to_string(),
 ///         writes: true,
+///         budget: None,
 ///     })
 ///     .await?
 ///     .result?;
@@ -123,7 +141,40 @@ pub struct ProjectWork {
     adding: usize,
     /// Who waits for everything to be closed. Until then nothing begins.
     leaving: Vec<OutboundEnvelope>,
+    spend: Spend,
     view: watch::Sender<ProjectView>,
+}
+
+/// What the project's tasks used, and what the accountant was told.
+#[derive(Debug, Default)]
+struct Spend {
+    /// The accountant, and whose limit the project's is there.
+    books: Option<(ActorHandle, AllowanceId)>,
+    /// What all tasks used, as the accountant counts it.
+    used: Option<watch::Receiver<Used>>,
+    /// Waits until that is more.
+    counting: Option<BackgroundTurn>,
+    /// What runs that are over added to the files of tasks. The accountant
+    /// counted it when it was used.
+    kept_here: SpendCarried,
+    /// What tasks used that another program has, by number, with how often
+    /// their files had changed then.
+    elsewhere: BTreeMap<u32, (u32, SpendCarried)>,
+    /// What the project may use, and what it used before or elsewhere, as
+    /// the accountant was told last.
+    told: Option<(Allowance, SpendCarried)>,
+    /// How often the accountant was told something.
+    nth: u64,
+}
+
+impl Spend {
+    /// Counts what a run wrote down with the rest, now that its task is what
+    /// its file says.
+    fn run_is_over(&mut self, entry: &mut Entry) {
+        if let Some(uses) = entry.uses.take() {
+            self.kept_here.add(&uses.kept);
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -147,6 +198,22 @@ struct Entry {
     opening: Vec<Asker>,
     /// What is to be done once it has let go.
     after: Vec<(Option<Settle>, OutboundEnvelope)>,
+    /// What it uses, while the accountant counts it.
+    uses: Option<Uses>,
+}
+
+/// What a run of a task uses.
+#[derive(Debug)]
+struct Uses {
+    /// Whose limit the task's is for the accountant.
+    id: AllowanceId,
+    used: Used,
+    /// What the task had used when the run began.
+    before: SpendCarried,
+    /// What the run added to the task's file.
+    kept: SpendCarried,
+    /// What it may use, as the accountant was told last.
+    told: Option<Allowance>,
 }
 
 #[derive(Clone, Debug)]
@@ -181,6 +248,7 @@ impl Entry {
             agreed: false,
             opening: Vec::new(),
             after: Vec::new(),
+            uses: None,
         }
     }
 
@@ -225,12 +293,39 @@ impl ProjectWork {
         work.model.how = Some(Arc::new(how.clone()));
         work.model.files = Some(files);
         work.model.project = Some(Arc::new(project.clone()));
+        if let Some(accountant) = how.ai.accountant() {
+            let open = OpenAllowance {
+                name: format!("the project {}", project.project.name),
+                may_use: project.project.budget,
+                before: SpendCarried::new(),
+            };
+            let opened: Result<AllowanceOpened, _> = accountant.ask(open).await;
+            match opened {
+                Ok(AllowanceOpened { id, used }) => {
+                    work.model.spend.books = Some((accountant.clone(), id));
+                    work.model.spend.used = Some(used);
+                }
+                Err(error) => tracing::warn!(%error, "nobody counts what a project uses"),
+            }
+        }
         from_the_person(&mut work);
         from_the_tasks(&mut work);
         from_itself(&mut work);
         work.after_start(|actor| {
             let me = actor.handle().clone();
-            Reply::pending(async move { me.subscribe::<ProjectsChanged>().await })
+            Reply::pending(async move {
+                me.subscribe::<ProjectsChanged>().await;
+                me.send(ProjectUses).await;
+            })
+        });
+        work.after_stop(|actor| {
+            let books = actor.model.spend.books.clone();
+            Reply::pending(async move {
+                if let Some((accountant, id)) = books {
+                    // One that has stopped counts for nobody.
+                    let _ = accountant.ask(CloseAllowance { id }).await;
+                }
+            })
         });
         let work: ActorHandle = work.start().await.into();
         if let Err(error) = work.ask(LookAtTasks).await {
@@ -245,11 +340,22 @@ impl ProjectWork {
     }
 
     fn view(&self) -> ProjectView {
+        let pricing = self.how.as_ref().map(|how| how.ai.pricing());
+        let pricing = pricing.unwrap_or_default();
+        let project_may = (self.project.as_ref()).map(|project| project.project.budget);
+        let uses = |entry: &Entry| match &entry.uses {
+            Some(uses) => Spending::new(&uses.used, self.may_use(&entry.task)),
+            None => {
+                let used = Used::of(&entry.task.spent, &pricing);
+                Spending::new(&used, self.may_use(&entry.task))
+            }
+        };
         let tasks = self.tasks.values().map(|entry| TaskView {
             task: Arc::new(entry.task.clone()),
             now: entry.now.clone(),
             runs: entry.runs.clone(),
             chat_is_gone: entry.chat_is_gone,
+            spending: uses(entry),
         });
         ProjectView {
             project: self.project.clone(),
@@ -258,7 +364,44 @@ impl ProjectWork {
             no_worktrees: self
                 .folder()
                 .and_then(|folder| self.without.get(&folder).cloned()),
+            spending: Spending::new(&self.all_used(), project_may.unwrap_or_default()),
         }
+    }
+
+    /// What a task may use.
+    fn may_use(&self, task: &Task) -> Allowance {
+        let given = self.project.as_ref();
+        let given = given.map(|project| project.project.task_budget);
+        task.budget.or(given).unwrap_or_default()
+    }
+
+    /// What all tasks used together.
+    fn all_used(&self) -> Used {
+        let used = self.spend.used.as_ref();
+        used.map_or_else(Used::default, |used| used.borrow().clone())
+    }
+
+    /// What the files say that all tasks used, without what the accountant
+    /// counted here.
+    ///
+    /// A run writes down what it uses while it works, and the file can be
+    /// read before the run has said so. So a task that is counted here is
+    /// taken as it was when its run began, until that is over.
+    fn spent_before(&self) -> SpendCarried {
+        let mut all = SpendCarried::new();
+        for (number, entry) in &self.tasks {
+            if let Some(uses) = &entry.uses {
+                all.add(&uses.before);
+                continue;
+            }
+            let later = self.spend.elsewhere.get(number);
+            let later = later.filter(|(revision, _)| *revision > entry.task.revision);
+            all.add(later.map_or(&entry.task.spent, |(_, spent)| spent));
+        }
+        let unseen = self.spend.elsewhere.iter();
+        let unseen = unseen.filter(|(number, _)| !self.tasks.contains_key(number));
+        unseen.for_each(|(_, (_, spent))| all.add(spent));
+        all.beyond(&self.spend.kept_here)
     }
 
     fn publish(&self) {
@@ -275,6 +418,13 @@ impl ProjectWork {
     /// What keeps a task from beginning. `None` when it can.
     fn waits_for(&self, number: u32) -> Option<QueuedFor> {
         let entry = self.tasks.get(&number)?;
+        let budget = self.project.as_ref()?.project.budget;
+        // One that has begun can be opened to be read, which costs nothing.
+        // Whatever it asks a model for is refused.
+        let has_begun = entry.task.conversation.is_some();
+        if !has_begun && Spending::new(&self.all_used(), budget).is_used_up() {
+            return Some(QueuedFor::Budget);
+        }
         let at_work = || {
             let at_work = self.tasks.values();
             at_work.filter(|other| other.now.is_at_work() && other.task.number != number)
@@ -385,20 +535,12 @@ fn from_the_person(work: &mut ManagedActor<Idle, ProjectWork, Supervising>) {
     });
     work.mutate_on_sync::<RenameTask>(|actor, ctx| {
         let RenameTask { number, title } = ctx.message().clone();
-        let asker = ctx.reply_envelope();
-        let Some(files) = actor.model.files.clone() else {
-            return;
-        };
-        let me = actor.handle().clone();
-        actor.handle().tracker().spawn(async move {
-            let result = change(&files, number, Changed::Title(title_of(&title))).await;
-            let renamed = Settled {
-                number,
-                result,
-                asker,
-            };
-            tell::while_running(&me, renamed).await;
-        });
+        let title = Changed::Title(title_of(&title));
+        change_task(actor, number, title, ctx.reply_envelope());
+    });
+    work.mutate_on_sync::<SetTaskBudget>(|actor, ctx| {
+        let SetTaskBudget { number, budget } = *ctx.message();
+        change_task(actor, number, Changed::Budget(budget), ctx.reply_envelope());
     });
     work.mutate_on_sync::<LookAtTask>(|actor, ctx| {
         let (number, asker) = (ctx.message().number, ctx.reply_envelope());
@@ -497,6 +639,7 @@ fn from_the_tasks(work: &mut ManagedActor<Idle, ProjectWork, Supervising>) {
             Err(why) => why.clone(),
         };
         let child = entry.child.take();
+        actor.model.spend.run_is_over(entry);
         entry.now = match why {
             TaskError::OpenElsewhere => TaskNow::Elsewhere,
             _ => TaskNow::AtRest,
@@ -543,6 +686,53 @@ fn from_the_tasks(work: &mut ManagedActor<Idle, ProjectWork, Supervising>) {
         }
         go_on(actor);
     });
+    work.mutate_on_sync::<TaskUses>(|actor, ctx| {
+        let TaskUses {
+            number,
+            run,
+            id,
+            before,
+            used,
+        } = ctx.message().clone();
+        let entry = actor.model.tasks.get_mut(&number);
+        let Some(entry) = entry.filter(|entry| entry.is_run(run)) else {
+            return;
+        };
+        match &mut entry.uses {
+            Some(uses) => uses.used = used,
+            none => {
+                *none = Some(Uses {
+                    id,
+                    used,
+                    before,
+                    kept: SpendCarried::new(),
+                    told: None,
+                });
+            }
+        }
+        go_on(actor);
+    });
+    work.mutate_on_sync::<TaskSpent>(|actor, ctx| {
+        let TaskSpent { more, task } = ctx.message().clone();
+        if let Some(entry) = actor.model.tasks.get_mut(&task.number) {
+            if let Some(uses) = &mut entry.uses {
+                uses.kept.add(&more);
+            }
+            if task.revision > entry.task.revision {
+                entry.task = task;
+            }
+        }
+        go_on(actor);
+        // Another program may have written down something too.
+        let (files, me) = (actor.model.files.clone(), actor.handle().clone());
+        actor.handle().tracker().spawn(async move {
+            let Some(files) = files else { return };
+            let read: Result<TasksRead, _> = files.ask(ReadTasks).await;
+            if let Some(list) = read.ok().and_then(|read| read.result.ok()) {
+                tell::while_running(&me, SpentElsewhere(list)).await;
+            }
+        });
+    });
     work.mutate_on_sync::<TaskEnded>(|actor, ctx| {
         let TaskEnded { number, run, task } = ctx.message().clone();
         let Some(entry) = actor.model.tasks.get_mut(&number) else {
@@ -555,6 +745,7 @@ fn from_the_tasks(work: &mut ManagedActor<Idle, ProjectWork, Supervising>) {
             entry.task = task;
         }
         entry.runs = None;
+        actor.model.spend.run_is_over(entry);
         entry.now = TaskNow::AtRest;
         let child = entry.child.take();
         let_go_of(actor, child);
@@ -618,6 +809,29 @@ fn from_itself(work: &mut ManagedActor<Idle, ProjectWork, Supervising>) {
         actor.model.worktrees.entry(folder).or_insert(worktrees);
         go_on(actor);
     });
+    work.mutate_on_sync::<ProjectUses>(|actor, _| {
+        if let Some(used) = &mut actor.model.spend.used {
+            used.mark_unchanged();
+            let mut used = used.clone();
+            let changed = async move {
+                if used.changed().await.is_err() {
+                    // The accountant has stopped.
+                    std::future::pending::<()>().await;
+                }
+                ProjectUses
+            };
+            let counting = BackgroundTurn::start(actor.handle(), changed);
+            actor.model.spend.counting = Some(counting);
+        }
+        go_on(actor);
+    });
+    work.mutate_on_sync::<SpentElsewhere>(|actor, ctx| {
+        for task in &ctx.message().0.tasks {
+            let spent = (task.revision, task.spent.clone());
+            actor.model.spend.elsewhere.insert(task.number, spent);
+        }
+        go_on(actor);
+    });
     work.mutate_on_sync::<ProjectsChanged>(|actor, ctx| {
         let key = actor.model.project.as_ref().map(|project| &project.key);
         let now = key.and_then(|key| ctx.message().now.get(key));
@@ -625,6 +839,67 @@ fn from_itself(work: &mut ManagedActor<Idle, ProjectWork, Supervising>) {
         if let Some(now) = now.cloned() {
             actor.model.project = Some(Arc::new(now));
             go_on(actor);
+        }
+    });
+}
+
+/// Writes something else into a task's file.
+fn change_task(actor: &Work, number: u32, to: Changed, asker: OutboundEnvelope) {
+    let Some(files) = actor.model.files.clone() else {
+        return;
+    };
+    let me = actor.handle().clone();
+    actor.handle().tracker().spawn(async move {
+        let result = change(&files, number, to).await;
+        let changed = Settled {
+            number,
+            result,
+            asker,
+        };
+        tell::while_running(&me, changed).await;
+    });
+}
+
+/// Tells the accountant what the project and each open task may use, and what
+/// was used elsewhere, where that is different now.
+fn tell_the_books(actor: &mut Work) {
+    let model = &mut actor.model;
+    let Some((accountant, id)) = model.spend.books.clone() else {
+        return;
+    };
+    let mut changes = Vec::new();
+    let mut nth = model.spend.nth;
+    let mut change = |id, may_use, before| {
+        nth += 1;
+        changes.push(ChangeAllowance {
+            id,
+            nth,
+            may_use,
+            before,
+        });
+    };
+    let budget = model.project.as_ref().map(|project| project.project.budget);
+    let now = (budget.unwrap_or_default(), model.spent_before());
+    if model.spend.told.as_ref() != Some(&now) {
+        change(id, now.0, Some(now.1.clone()));
+        model.spend.told = Some(now);
+    }
+    let given = (model.project.as_ref()).map(|project| project.project.task_budget);
+    for entry in model.tasks.values_mut() {
+        let may_use = entry.task.budget.or(given).unwrap_or_default();
+        let uses = entry.uses.as_mut();
+        if let Some(uses) = uses.filter(|uses| uses.told != Some(may_use)) {
+            change(uses.id.clone(), may_use, None);
+            uses.told = Some(may_use);
+        }
+    }
+    model.spend.nth = nth;
+    if changes.is_empty() {
+        return;
+    }
+    actor.handle().tracker().spawn(async move {
+        for change in changes {
+            tell::while_running(&accountant, change).await;
         }
     });
 }
@@ -674,6 +949,7 @@ fn let_go_of(actor: &Work, child: Option<(usize, SupervisedChild)>) {
 
 /// Begins what can begin, and shows how everything stands.
 fn go_on(actor: &mut Work) {
+    tell_the_books(actor);
     let is_leaving = !actor.model.leaving.is_empty();
     let waiting = actor.model.tasks.values().filter(|_| !is_leaving);
     let waiting = waiting.filter(|entry| entry.is_queued && entry.child.is_none());
@@ -787,6 +1063,8 @@ fn begin(actor: &mut Work, number: u32) {
         agreed: entry.agreed,
         in_folder,
         runs: runtime::sync::watch::Sender::new(None),
+        project_may: model.spend.books.as_ref().map(|(_, id)| id.clone()),
+        counted: runtime::sync::watch::Sender::new(None),
     };
     let config = ActorConfig::for_supervised_child(
         format!("task-{number}-{run}"),
@@ -974,4 +1252,87 @@ fn take_in(model: &mut ProjectWork, found: &Found) {
         }
     }
     model.unreadable = found.list.unreadable.clone().into();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::files::tests::a_task;
+    use super::*;
+    use crate::agreements::FileShown;
+    use crate::messages::Usage;
+    use crate::projects::ProjectFile;
+    use crate::types::ConversationId;
+
+    fn spent(input_tokens: u64) -> SpendCarried {
+        let usage = Usage {
+            input_tokens,
+            ..Usage::default()
+        };
+        let mut spent = SpendCarried::new();
+        spent.providers.insert("local".to_string(), usage);
+        spent
+    }
+
+    #[test]
+    fn what_a_run_wrote_down_is_not_counted_twice() {
+        let mut work = ProjectWork::default();
+        let mut task = a_task("One");
+        task.number = 1;
+        task.spent = spent(100);
+        let mut entry = Entry::new(task);
+        entry.uses = Some(Uses {
+            id: AllowanceId::new(),
+            used: Used::default(),
+            before: spent(100),
+            kept: SpendCarried::new(),
+            told: None,
+        });
+        work.tasks.insert(1, entry);
+        assert_eq!(work.spent_before(), spent(100));
+
+        // Its file is read again before the run has said what it wrote.
+        work.spend.elsewhere.insert(1, (1, spent(160)));
+        assert_eq!(work.spent_before(), spent(100));
+
+        let entry = work.tasks.get_mut(&1).expect("it is there");
+        entry.uses.as_mut().expect("it runs").kept.add(&spent(60));
+        work.spend.run_is_over(entry);
+        assert_eq!(work.spent_before(), spent(100));
+
+        // Another program goes on with it.
+        work.spend.elsewhere.insert(1, (2, spent(200)));
+        assert_eq!(work.spent_before(), spent(140));
+    }
+    #[test]
+    fn only_a_task_that_has_not_begun_waits_for_the_budget() {
+        let mut project = ProjectFile::new("Shop");
+        project.budget.tokens = Some(1_000);
+        let used = Used {
+            tokens: 1_200,
+            ..Used::default()
+        };
+        let mut work = ProjectWork {
+            project: Some(Arc::new(FoundProject {
+                key: "shop".to_string(),
+                project,
+                shown: FileShown {
+                    path: "shop.md".into(),
+                    leads_to: None,
+                    content_hash: String::new(),
+                },
+                text: "".into(),
+            })),
+            ..ProjectWork::default()
+        };
+        work.spend.used = Some(watch::channel(used).1);
+        let mut task = a_task("One");
+        task.number = 1;
+        work.tasks.insert(1, Entry::new(task));
+        assert_eq!(work.waits_for(1), Some(QueuedFor::Budget));
+
+        // The person can always read its chat. A request is refused anyway.
+        let entry = work.tasks.get_mut(&1).expect("it is there");
+        entry.task.conversation = Some(ConversationId::new());
+        assert_eq!(work.waits_for(1), None);
+    }
 }

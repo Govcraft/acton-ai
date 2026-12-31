@@ -1,6 +1,7 @@
 //! Waiting for room under a spending cap, and saying so.
 
 use super::tool_call::Deliberating;
+use crate::accounting::allowances::Under;
 use crate::accounting::{BudgetDecision, ReserveBudget, ReserveIfRoom, ReserveInTurn};
 use crate::facade::ActonAI;
 use crate::messages::TurnLifecycle;
@@ -48,13 +49,16 @@ impl RoomWait {
         &self,
         accountant: &ActorHandle,
         request: ReserveBudget,
+        under: Under,
     ) -> Result<BudgetDecision, AskError> {
-        let at_once = accountant.ask(ReserveIfRoom(request.clone())).await?;
+        let at_once = accountant
+            .ask(ReserveIfRoom(request.clone(), under.clone()))
+            .await?;
         if !matches!(at_once, BudgetDecision::OthersOnTheirWay(_)) {
             return Ok(at_once);
         }
         self.began().await;
-        let in_turn = ReserveInTurn(request);
+        let in_turn = ReserveInTurn(request, under);
         let answer = accountant.ask_with_timeout(in_turn, PATIENCE).await;
         self.is_over().await;
         answer

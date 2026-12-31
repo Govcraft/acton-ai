@@ -20,6 +20,7 @@ use crate::config::keeper::{mode_in, ConfigNow, Join, Joined, Kept, ReadConfig};
 use crate::config::ApprovalMode;
 use crate::error::ActonAIError;
 use crate::llm::outages::ShareOutages;
+use crate::types::AllowanceId;
 use acton_reactive::prelude::*;
 use std::sync::Arc;
 
@@ -123,6 +124,15 @@ impl ActonAIBuilder {
         self
     }
 
+    /// Has every request of this runtime count under `allowances` too: it
+    /// works for a part of the work alone. The accountant of the runtime it is
+    /// launched [`beside`](Self::beside) has them open. The smallest part
+    /// comes first.
+    pub(crate) fn working_for(mut self, allowances: Vec<AllowanceId>) -> Self {
+        self.works_for = allowances;
+        self
+    }
+
     /// Takes from `other` what both have once. What was set on this builder
     /// in code stays as it is.
     pub(super) async fn take_from(&mut self, other: &ActonAI) -> Result<Taken, ActonAIError> {
@@ -131,7 +141,9 @@ impl ActonAIBuilder {
         }
         if self.shared_spend.is_none() {
             self.shared_spend = SharedSpend::of(other);
-            if self.shared_spend.is_some() {
+            if let Some(shared) = &mut self.shared_spend {
+                let above = shared.allowances.iter().cloned();
+                shared.allowances = self.works_for.drain(..).chain(above).collect();
                 if self.budget.is_some() {
                     return Err(ActonAIError::configuration(
                         "budget",

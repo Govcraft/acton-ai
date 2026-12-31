@@ -1,12 +1,14 @@
 #![doc = include_str!("../README.md")]
 #![forbid(unsafe_code)]
 
+mod allowance;
 pub mod budget;
 pub mod ledger;
 pub mod pricing;
 mod room;
 
 pub use acton_llm::Usage;
+pub use allowance::Allowance;
 pub use budget::{
     counted_tokens, crossings, decide, status, Budget, BudgetConfig, BudgetDecision, BudgetError,
     BudgetEvent, BudgetScope, BudgetStatus, DollarCap, ScopeStatus, SharedTokenCap, Spend,

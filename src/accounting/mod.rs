@@ -61,6 +61,7 @@
 //! See [`budget`] for the fail-closed rules around unpriced usage.
 
 pub(crate) mod actor;
+pub(crate) mod allowances;
 pub mod budget;
 mod journal;
 mod plan;
@@ -68,6 +69,7 @@ pub(crate) mod prices;
 pub(crate) mod unpriced;
 pub use acton_inference_accounting::ledger;
 pub use acton_inference_accounting::pricing;
+pub use acton_inference_accounting::Allowance;
 
 pub(crate) use actor::{
     stop_in_order, stop_relay, Books, BudgetEventListener, DurableLedger, Follows, ReserveIfRoom,

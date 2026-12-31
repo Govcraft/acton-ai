@@ -11,6 +11,8 @@
 //! team: [builder, reviewer]
 //! providers: [local, chatgpt]
 //! tasks_at_once: 3
+//! budget_usd: 20
+//! task_budget_usd: 2.50
 //! ---
 //! One change for each pull request. Never touch the public API without
 //! asking me.

@@ -8,6 +8,7 @@ use acton_reactive::prelude::*;
 use tokio::sync::watch;
 
 use super::{ProjectView, Settle, Task, TaskError, TaskRuns};
+use crate::accounting::Allowance;
 use crate::types::ChangeId;
 use crate::worktrees::{Change, FileDiff};
 
@@ -55,6 +56,8 @@ pub struct HandOut {
     pub words: String,
     /// Whether it may change files.
     pub writes: bool,
+    /// What it may use. `None` for what the project gives each task.
+    pub budget: Option<Allowance>,
 }
 
 /// Reply to [`HandOut`].
@@ -128,7 +131,8 @@ pub struct StopTask {
     pub number: u32,
 }
 
-/// Reply to [`StopTask`], [`StartTask`], [`SettleTask`] and [`RenameTask`].
+/// Reply to [`StopTask`], [`StartTask`], [`SettleTask`], [`RenameTask`] and
+/// [`SetTaskBudget`].
 #[acton_message]
 pub struct TaskSaid {
     /// The task as it is now, or why nothing was done.
@@ -211,6 +215,24 @@ pub struct RenameTask {
 }
 
 impl Request for RenameTask {
+    type Response = TaskSaid;
+}
+
+/// Lets a task use more or less than before, from its next request on. What
+/// waited for room goes on at once. A turn that failed for it goes on when
+/// the agent is [told](FollowUp) to.
+///
+/// Send it for the person, and never for a model.
+#[acton_message]
+pub struct SetTaskBudget {
+    /// Its number.
+    pub number: u32,
+    /// What it may use from its first request on. `None` for what the project
+    /// gives each task.
+    pub budget: Option<Allowance>,
+}
+
+impl Request for SetTaskBudget {
     type Response = TaskSaid;
 }
 
