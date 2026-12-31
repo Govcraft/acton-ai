@@ -44,7 +44,11 @@ pub async fn run(cli: Cli) -> i32 {
     #[cfg(unix)]
     {
         let is_chat = is_interactive_chat(&cli.command, OutputWriter::stdin_is_tty());
-        let has_runs = matches!(cli.command, Commands::RunJob(_) | Commands::Eval(_));
+        let has_runs = match &cli.command {
+            Commands::RunJob(_) | Commands::Eval(_) => true,
+            Commands::Task(args) => args.runs(),
+            _ => false,
+        };
         let is_message = !is_chat && matches!(cli.command, Commands::Chat(_));
         let says_so = is_message && !cli.quiet && !cli.json;
         let (signals, grace) = match (is_chat, has_runs) {

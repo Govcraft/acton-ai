@@ -204,12 +204,11 @@ impl Chat<'_> {
 async fn ask(
     session: &Session,
     asked: Question,
-    mut arriving: Option<&mut Arriving<Stdout>>,
+    arriving: Option<&mut Arriving<Stdout>>,
 ) -> Result<(Arc<EndedTurn>, View), CliError> {
     let Some(chat) = session.running().await else {
         return Err(gone());
     };
-    let mut views = session.watch();
     let before = session.view();
     let stands =
         before.retry() == Some(Retry::TryAgain) && last_question(&before.rows) == Some(&asked);
@@ -222,6 +221,17 @@ async fn ask(
             return Err(not_taken(&refused));
         }
     }
+    until_answered(session, arriving).await
+}
+
+/// Waits until the turn that was asked for in `session` has ended, and what
+/// it did is saved or can't be. Meanwhile what there is of its answer is
+/// written to `arriving`. No turn may have ended there before.
+pub(in crate::cli) async fn until_answered(
+    session: &Session,
+    mut arriving: Option<&mut Arriving<Stdout>>,
+) -> Result<(Arc<EndedTurn>, View), CliError> {
+    let mut views = session.watch();
     let ended = |view: &View| {
         let kept = view.unsaved.rows.is_empty() || view.unsaved.why.is_some();
         view.last_turn.is_some() && view.turn.is_none() && kept
@@ -247,7 +257,8 @@ fn last_question(rows: &[Row]) -> Option<&Question> {
     })
 }
 
-fn answer_in<'a>(view: &'a View, last: &EndedTurn) -> Option<&'a Answer> {
+/// The answer that the turn `last` ended with.
+pub(in crate::cli) fn answer_in<'a>(view: &'a View, last: &EndedTurn) -> Option<&'a Answer> {
     view.rows.iter().rev().find_map(|row| match &row.what {
         What::Answer(answer) if row.id == last.row => Some(&**answer),
         _ => None,

@@ -1,0 +1,772 @@
+//! The `task` command: work that agents do in a project.
+//!
+//! The library's [`ProjectWork`](crate::projects::work::ProjectWork) has the
+//! tasks, as it does for any front end. Here is what a person types for each
+//! step, and what a terminal says about it. A command that waits for an
+//! answer is the only one that has the task open meanwhile, so whatever ends
+//! the command stops the agent.
+
+mod words;
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use serde_json::{json, Value};
+
+use self::words::{
+    after, amount, changed, diff_line, left, listed, not_done, not_fitting, row, settled, shown,
+};
+use super::chat::{answer_in, until_answered, Arriving};
+use super::project::parse_dollars;
+use crate::accounting::{dollars_to_microusd, Allowance};
+use crate::approval::make_safe;
+use crate::cli::error::{CliError, SENT_NOTHING};
+use crate::cli::output::{OutputMode, OutputWriter, ResponseMetadata};
+use crate::cli::program_name;
+use crate::cli::runtime::show_failed_requests;
+use crate::cli::stopping::{runs_end, unless, RunsEnded};
+use crate::cli::tasks::TaskDesk;
+use crate::cli::trust::TrustArgs;
+use crate::cli::ConfigSource;
+use crate::error::ActonAIError;
+use crate::projects::work::{
+    FollowUp, HandOut, LookAtTask, OpenTask, QueuedFor, ReadTaskDiff, RenameTask, SetTaskBudget,
+    Settle, SettleTask, StartTask, StopTask, Task, TaskError, TaskNow, TaskRuns, TaskStage,
+    TaskView, WatchTasks,
+};
+use crate::worktrees::{Change, ChangedFile, HowChanged, MergeAs};
+
+/// Options for the task command.
+#[derive(Debug, clap::Args)]
+pub struct TaskArgs {
+    /// The project, as `project list` names it. Without this it is the one
+    /// about the folder you are in.
+    #[arg(long, value_name = "PROJECT")]
+    pub project: Option<String>,
+    #[command(subcommand)]
+    pub command: TaskCommand,
+}
+
+impl TaskArgs {
+    /// Whether an agent works while the command runs, and has to be stopped
+    /// when the command is.
+    pub(crate) const fn runs(&self) -> bool {
+        matches!(
+            self.command,
+            TaskCommand::New { .. } | TaskCommand::Start { .. } | TaskCommand::Say { .. }
+        )
+    }
+}
+
+/// What a task may use. A limit that is not named stays as it is.
+#[derive(Debug, clap::Args)]
+pub struct Budget {
+    /// The most dollars it may cost, in place of what the project gives each
+    /// task. A limit in tokens holds beside it.
+    #[arg(long, value_name = "DOLLARS", value_parser = parse_dollars)]
+    pub budget_usd: Option<f64>,
+    /// The most tokens it may use, in place of what the project gives each
+    /// task. A limit in dollars holds beside it.
+    #[arg(long, value_name = "NUMBER", value_parser = clap::value_parser!(u64).range(1..))]
+    pub budget_tokens: Option<u64>,
+}
+
+impl Budget {
+    /// The limits, with those of `now` where none was named. `None` when
+    /// neither was.
+    fn over(&self, now: Allowance) -> Option<Allowance> {
+        let (dollars, tokens) = (self.budget_usd, self.budget_tokens);
+        (dollars.is_some() || tokens.is_some()).then(|| Allowance {
+            microusd: dollars.map(dollars_to_microusd).or(now.microusd),
+            tokens: tokens.or(now.tokens),
+        })
+    }
+}
+
+/// What to do with the tasks.
+#[derive(Debug, clap::Subcommand)]
+pub enum TaskCommand {
+    /// List the tasks that you have not decided about yet.
+    List {
+        /// List those that you are done with too.
+        #[arg(long)]
+        all: bool,
+    },
+    /// Show one task: what was asked, the answer, and what it changed.
+    Show {
+        /// Its number, as `list` gives it.
+        task: u32,
+    },
+    /// Hand out work, wait for the answer, and write it.
+    New {
+        /// What is to be done.
+        words: String,
+        /// Who does it, as `agent list` names them. Without this it is an
+        /// agent without a role, on your default provider.
+        #[arg(long, value_name = "NAME")]
+        agent: Option<String>,
+        /// Have it look only: it gets no tool that changes files.
+        #[arg(long)]
+        read_only: bool,
+        #[command(flatten)]
+        budget: Budget,
+    },
+    /// Begin a task that was handed out and could not begin.
+    Start {
+        /// Its number, as `list` gives it.
+        task: u32,
+    },
+    /// Tell a task's agent something more, and write what it answers.
+    Say {
+        /// Its number, as `list` gives it.
+        task: u32,
+        /// What to tell it.
+        words: String,
+        /// Send the task's chat to a provider that has not seen it.
+        #[arg(long)]
+        elsewhere: bool,
+    },
+    /// Show line by line what a task changed.
+    Diff {
+        /// Its number, as `list` gives it.
+        task: u32,
+        /// Only these files, by their way from the top of the repository.
+        files: Vec<PathBuf>,
+    },
+    /// Bring what a task changed to your folder. The task is done then.
+    Merge {
+        /// Its number, as `list` gives it.
+        task: u32,
+        /// The message of the commit. Without this it is the task's title.
+        #[arg(long, short, value_name = "TEXT", conflicts_with = "as_edits")]
+        message: Option<String>,
+        /// Commit nothing: your files get the change, and you commit it.
+        #[arg(long)]
+        as_edits: bool,
+    },
+    /// Keep what a task changed as a branch, for later. The task is done
+    /// then.
+    Keep {
+        /// Its number, as `list` gives it.
+        task: u32,
+        /// The new branch.
+        branch: String,
+        /// The message of its commit. Without this it is the task's title.
+        #[arg(long, short, value_name = "TEXT")]
+        message: Option<String>,
+    },
+    /// Delete what a task changed. This cannot be undone.
+    ThrowAway {
+        /// Its number, as `list` gives it.
+        task: u32,
+        /// Delete it. Without this, nothing is deleted.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Be done with a task that changed nothing.
+    Close {
+        /// Its number, as `list` gives it.
+        task: u32,
+    },
+    /// Let a task use more or less than before. A limit that you don't name
+    /// stays as it is.
+    Limit {
+        /// Its number, as `list` gives it.
+        task: u32,
+        #[command(flatten)]
+        budget: Budget,
+        /// Give it what the project gives each task.
+        #[arg(long, conflicts_with_all = ["budget_usd", "budget_tokens"])]
+        as_project: bool,
+    },
+    /// Give a task another title.
+    Rename {
+        /// Its number, as `list` gives it.
+        task: u32,
+        /// The title.
+        title: String,
+    },
+}
+
+/// Execute the task command.
+pub async fn execute<'a>(
+    args: &TaskArgs,
+    output: &OutputWriter,
+    config_path: impl Into<ConfigSource<'a>>,
+    provider: Option<&str>,
+    trust: &TrustArgs,
+) -> Result<(), CliError> {
+    // Before anything begins, so that no agent is left without a word when
+    // the command is stopped early.
+    let ended = args.runs().then(runs_end);
+    let desk = TaskDesk::open(config_path.into(), provider, trust, args.project.as_deref());
+    let command = Command {
+        desk: desk.await?,
+        output,
+    };
+    let done = command.run(&args.command, ended.as_ref()).await;
+    // Everybody lets go whether or not the command worked, and what the
+    // command said is what is reported.
+    let closed = command.desk.close().await;
+    done?;
+    closed
+}
+
+/// One run of the command.
+struct Command<'a> {
+    desk: TaskDesk,
+    output: &'a OutputWriter,
+}
+
+impl Command<'_> {
+    async fn run(&self, command: &TaskCommand, ended: Option<&RunsEnded>) -> Result<(), CliError> {
+        match command {
+            TaskCommand::List { all } => self.list(*all).await,
+            TaskCommand::Show { task } => self.show(*task).await,
+            TaskCommand::New {
+                words,
+                agent,
+                read_only,
+                budget,
+            } => {
+                let hand_out = HandOut {
+                    agent: agent.clone(),
+                    words: words.clone(),
+                    writes: !read_only,
+                    budget: budget.over(self.desk.project.project.task_budget),
+                };
+                let handed = self.desk.ask(hand_out).await?.result;
+                let task = handed.map_err(|why| self.refused(None, &why))?;
+                self.aside(&format!("This is task {}.", task.number))?;
+                self.wait_for(task.number, ended).await
+            }
+            TaskCommand::Start { task: number } => {
+                let started = self.desk.ask(StartTask { number: *number }).await?;
+                let started = started.result;
+                let task = started.map_err(|why| self.refused(Some(*number), &why))?;
+                self.wait_for(task.number, ended).await
+            }
+            TaskCommand::Say {
+                task: number,
+                words,
+                elsewhere,
+            } => {
+                let words = words.clone();
+                let agreed = *elsewhere;
+                let number = *number;
+                let follow = self.desk.ask(FollowUp {
+                    number,
+                    words,
+                    agreed,
+                });
+                let Some(told) = self.unless_stopped(ended, follow).await else {
+                    return self.stopped(number, ended).await;
+                };
+                let told = told?.result;
+                told.map_err(|why| self.refused(Some(number), &why))?;
+                self.wait_for(number, ended).await
+            }
+            TaskCommand::Diff { task, files } => self.diff(*task, files).await,
+            TaskCommand::Merge {
+                task,
+                message,
+                as_edits,
+            } => self.merge(*task, message.as_deref(), *as_edits).await,
+            TaskCommand::Keep {
+                task: number,
+                branch,
+                message,
+            } => {
+                let task = self.task(*number).await?.task;
+                let change = self.change(*number).await?;
+                self.about_what_is_left(&change)?;
+                let how = Settle::KeepAsBranch {
+                    change: change.id.clone(),
+                    branch: branch.clone(),
+                    message: message.clone().unwrap_or_else(|| task.title.clone()),
+                };
+                self.settle(*number, how).await
+            }
+            TaskCommand::ThrowAway { task, force } => self.throw_away(*task, *force).await,
+            TaskCommand::Close { task } => self.settle(*task, Settle::Close).await,
+            TaskCommand::Limit {
+                task: number,
+                budget,
+                as_project,
+            } => {
+                let number = *number;
+                let now = self.task(number).await?.spending.budget;
+                let budget = budget.over(now);
+                if budget.is_none() && !as_project {
+                    return Err(CliError::request(
+                        "say what it may use with --budget-usd or --budget-tokens, or give it \
+                         what the project gives each task with --as-project",
+                    ));
+                }
+                let set = SetTaskBudget { number, budget };
+                self.say_of(number, self.desk.ask(set).await?.result)?;
+                let view = self.task(number).await?;
+                let may = amount(&view.spending);
+                self.output.status(&format!("Task {number}: {may}."))?;
+                Ok(())
+            }
+            TaskCommand::Rename {
+                task: number,
+                title,
+            } => {
+                let (number, title) = (*number, title.clone());
+                let renamed = self.desk.ask(RenameTask { number, title }).await?;
+                let task = self.say_of(number, renamed.result)?;
+                let title = make_safe(&task.title);
+                self.output
+                    .status(&format!("Task {number} is called {title}."))?;
+                Ok(())
+            }
+        }
+    }
+
+    /// Something beside the answer, for a person who watches.
+    fn aside(&self, words: &str) -> Result<(), CliError> {
+        if !self.output.is_quiet() && self.output.mode() == OutputMode::Plain {
+            self.output.status(words)?;
+        }
+        Ok(())
+    }
+
+    fn refused(&self, number: Option<u32>, why: &TaskError) -> CliError {
+        CliError::request(not_done(&self.desk.project, number, why))
+    }
+
+    fn say_of(&self, number: u32, result: Result<Task, TaskError>) -> Result<Task, CliError> {
+        result.map_err(|why| self.refused(Some(number), &why))
+    }
+
+    /// The task with this number, as it is now.
+    async fn task(&self, number: u32) -> Result<TaskView, CliError> {
+        let view = self.desk.look().await?;
+        if let Some(task) = view.task(number) {
+            return Ok(task.clone());
+        }
+        let mut unreadable = view.unreadable.iter();
+        let why =
+            unreadable
+                .find(|one| one.number == number)
+                .map_or(TaskError::NoSuchTask, |one| TaskError::NotReadable {
+                    why: one.why.clone(),
+                });
+        Err(self.refused(Some(number), &why))
+    }
+
+    /// What the task changed.
+    async fn change(&self, number: u32) -> Result<Arc<Change>, CliError> {
+        let looked = self.desk.ask(LookAtTask { number }).await?.result;
+        looked.map_err(|why| self.refused(Some(number), &why))
+    }
+
+    async fn list(&self, all: bool) -> Result<(), CliError> {
+        let view = self.desk.look().await?;
+        let is_listed = |one: &&TaskView| all || !one.task.stage.is_over();
+        let tasks: Vec<_> = view.tasks.iter().filter(is_listed).collect();
+        let hidden = view.tasks.len() - tasks.len();
+        if self.output.mode() == OutputMode::Json {
+            let unreadable = view.unreadable.iter();
+            let unreadable = unreadable
+                .map(|one| json!({ "task": one.number, "path": one.path, "why": one.why }));
+            self.output.write_json(&json!({
+                "project": self.desk.project.key,
+                "tasks": tasks.into_iter().map(told).collect::<Vec<_>>(),
+                "unreadable": unreadable.collect::<Vec<_>>(),
+            }))?;
+            return Ok(());
+        }
+        for line in listed(&tasks) {
+            self.output.write_line(&line)?;
+        }
+        for one in view.unreadable.iter() {
+            let why = make_safe(&one.why);
+            let line = format!(
+                "Task {} can't be read, and stays as it is: {why}",
+                one.number
+            );
+            self.output.status(&line)?;
+        }
+        let name = make_safe(&self.desk.project.project.name);
+        let program = program_name();
+        if tasks.is_empty() {
+            self.output.status(&format!(
+                "No task of {name} is open. `{program} task new \"...\"` hands one out."
+            ))?;
+        } else {
+            let used = amount(&view.spending);
+            self.output
+                .status(&format!("All tasks of {name} together {used}."))?;
+        }
+        if hidden > 0 {
+            let some = match hidden {
+                1 => "1 task that you are done with is".to_string(),
+                many => format!("{many} tasks that you are done with are"),
+            };
+            self.output
+                .status(&format!("{some} not listed. `--all` lists them too."))?;
+        }
+        Ok(())
+    }
+
+    async fn show(&self, number: u32) -> Result<(), CliError> {
+        let view = self.task(number).await?;
+        let has_change = view.task.worktree.is_some() && !view.task.stage.is_over();
+        let change = match has_change {
+            true => Some(self.desk.ask(LookAtTask { number }).await?.result),
+            false => None,
+        };
+        if self.output.mode() == OutputMode::Json {
+            let mut told = told(&view);
+            if let Some(change) = &change {
+                told["change"] = match change {
+                    Ok(change) => told_change(change),
+                    Err(why) => json!({ "why": why.to_string() }),
+                };
+            }
+            self.output.write_json(&told)?;
+            return Ok(());
+        }
+        for line in shown(&view) {
+            self.output.write_line(&line)?;
+        }
+        match change {
+            Some(Ok(change)) => {
+                self.output.write_line("")?;
+                for line in changed(&change.files) {
+                    self.output.write_line(&line)?;
+                }
+                if let Some(next) = after(number, &change) {
+                    self.output.status(&next)?;
+                }
+            }
+            Some(Err(why)) => {
+                let why = not_done(&self.desk.project, Some(number), &why);
+                let said = format!("What it changed can't be looked at: {why}");
+                self.output.status(&said)?;
+            }
+            None => {}
+        }
+        Ok(())
+    }
+
+    async fn diff(&self, number: u32, wanted: &[PathBuf]) -> Result<(), CliError> {
+        let change = self.change(number).await?;
+        let is_wanted = |file: &&ChangedFile| {
+            wanted.is_empty() || wanted.iter().any(|one| file.path.starts_with(one))
+        };
+        let files: Vec<_> = change.files.iter().filter(is_wanted).collect();
+        let strange = |one: &&PathBuf| !change.files.iter().any(|file| file.path.starts_with(one));
+        if let Some(strange) = wanted.iter().find(strange) {
+            return Err(CliError::request(format!(
+                "task {number} changed nothing in {}. `{} task show {number}` lists what it \
+                 changed",
+                make_safe(&strange.to_string_lossy()),
+                program_name()
+            )));
+        }
+        if files.is_empty() {
+            self.output.status("It changed no files.")?;
+        }
+        let is_seen = OutputWriter::stdout_is_tty();
+        let mut told = Vec::new();
+        for file in files {
+            let read = ReadTaskDiff {
+                number,
+                change: change.id.clone(),
+                path: file.path.clone(),
+            };
+            let read = self.desk.ask(read).await?.result;
+            let diff = read.map_err(|why| self.refused(Some(number), &why))?;
+            if self.output.mode() == OutputMode::Json {
+                told.push(json!({
+                    "path": file.path, "diff": &*diff.text, "is_cut": diff.is_cut,
+                }));
+                continue;
+            }
+            if is_seen {
+                for line in diff.text.lines() {
+                    self.output.write_line(&diff_line(line))?;
+                }
+            } else {
+                // As git wrote it, for whatever reads it.
+                self.output.write_response(&diff.text)?;
+            }
+            if diff.is_cut {
+                let name = make_safe(&file.path.to_string_lossy());
+                self.output
+                    .status(&format!("{name} has more changes than are shown."))?;
+            }
+        }
+        if self.output.mode() == OutputMode::Json {
+            self.output
+                .write_json(&json!({ "task": number, "files": told }))?;
+        }
+        Ok(())
+    }
+
+    /// Says what of the agent's files no merge and no branch has. It goes
+    /// with the worktree.
+    fn about_what_is_left(&self, change: &Change) -> Result<(), CliError> {
+        for line in left(change) {
+            self.output.status(&line)?;
+        }
+        Ok(())
+    }
+
+    async fn merge(
+        &self,
+        number: u32,
+        message: Option<&str>,
+        as_edits: bool,
+    ) -> Result<(), CliError> {
+        let task = self.task(number).await?.task;
+        let change = self.change(number).await?;
+        let how = match as_edits {
+            true => MergeAs::Edits,
+            false => MergeAs::Commit(message.unwrap_or(&task.title).to_string()),
+        };
+        let Some(onto) = change.goes_to(&how).map(str::to_string) else {
+            return Err(CliError::request(not_fitting(number, &change)));
+        };
+        self.about_what_is_left(&change)?;
+        if !as_edits && change.wants_signing {
+            self.output.status(
+                "Your git settings ask for signed commits, and this one is not signed. \
+                 `--as-edits` leaves the commit to you.",
+            )?;
+        }
+        let change = change.id.clone();
+        self.settle(number, Settle::Merge { change, onto, how })
+            .await
+    }
+
+    async fn throw_away(&self, number: u32, force: bool) -> Result<(), CliError> {
+        let view = self.task(number).await?;
+        let looked = self.desk.ask(LookAtTask { number }).await?.result;
+        if !force {
+            let goes = match &looked {
+                Ok(change) => changed(&change.files).join("\n"),
+                Err(TaskError::NoWorktree) => "It has no worktree of its own.".to_string(),
+                Err(why) => format!("What it changed can't be looked at: {why}"),
+            };
+            return Err(CliError::request(format!(
+                "refusing to throw away task {number} ({}) without --force. {goes}",
+                make_safe(&view.task.title)
+            )));
+        }
+        let change = looked.ok().map(|change| change.id.clone());
+        self.settle(number, Settle::ThrowAway { change }).await
+    }
+
+    /// Does what the person decided, and says what became of the task.
+    async fn settle(&self, number: u32, how: Settle) -> Result<(), CliError> {
+        let done = self.desk.ask(SettleTask { number, how }).await?;
+        let task = self.say_of(number, done.result)?;
+        if self.output.mode() == OutputMode::Json {
+            self.output.write_json(&told(&self.task(number).await?))?;
+        } else {
+            self.output.status(&settled(&task))?;
+        }
+        Ok(())
+    }
+
+    /// What `work` comes to, unless the command is stopped first.
+    async fn unless_stopped<T>(
+        &self,
+        ended: Option<&RunsEnded>,
+        work: impl std::future::Future<Output = T>,
+    ) -> Option<T> {
+        match ended {
+            Some(ended) => unless(&ended.token, work).await,
+            None => Some(work.await),
+        }
+    }
+
+    /// Stops the agent, as the person asked.
+    async fn stopped(&self, number: u32, ended: Option<&RunsEnded>) -> Result<(), CliError> {
+        if let Err(why) = self.desk.ask(StopTask { number }).await?.result {
+            tracing::warn!(%why, "the task may not be noted as stopped");
+        }
+        let program = program_name();
+        self.aside(&format!(
+            "Stopped. What task {number} did so far is kept, and `{program} task say {number} \
+             \"Go on.\"` has it go on."
+        ))?;
+        Err(ended.map_or_else(|| ActonAIError::turn_cancelled().into(), RunsEnded::error))
+    }
+
+    /// Waits until the task's agent has answered, and writes the answer.
+    async fn wait_for(&self, number: u32, ended: Option<&RunsEnded>) -> Result<(), CliError> {
+        let is_read = self.output.mode() == OutputMode::Plain && OutputWriter::stdout_is_tty();
+        let mut arriving = is_read.then(|| {
+            let aside = || Box::new(std::io::stderr()) as Box<dyn std::io::Write + Send>;
+            Arriving::on(std::io::stdout(), (!self.output.is_quiet()).then(aside))
+        });
+        let answered = async {
+            let runs = self.opened(number).await?;
+            if runs.lost_files {
+                self.aside(
+                    "Somebody deleted the files of its worktree. They are back as they were last \
+                     seen, so the agent may speak of changes that are not there.",
+                )?;
+            }
+            until_answered(&runs.session, arriving.as_mut()).await
+        };
+        let answered = self.unless_stopped(ended, answered).await;
+        let Some(answered) = answered else {
+            if let Some(arriving) = &mut arriving {
+                arriving.end_line()?;
+            }
+            return self.stopped(number, ended).await;
+        };
+        let (last, view) = answered?;
+        let response = match &last.result {
+            Ok(response) => response,
+            Err(error) => {
+                if let Some(arriving) = &mut arriving {
+                    arriving.end_line()?;
+                }
+                show_failed_requests();
+                if error.sent_nothing() {
+                    self.aside(SENT_NOTHING)?;
+                }
+                return Err(error.clone().into());
+            }
+        };
+        let answer = answer_in(&view, &last);
+        // The task's file says so a moment later.
+        let mut now = self.desk.ask(WatchTasks).await?.view;
+        let is_noted = now.wait_for(|now| {
+            let task = now.task(number);
+            task.is_none_or(|one| one.task.stage != TaskStage::Working)
+        });
+        let task = is_noted
+            .await
+            .ok()
+            .and_then(|now| now.task(number).cloned());
+        let has_change = task.is_some_and(|one| one.task.worktree.is_some());
+        let change = match has_change {
+            true => self.desk.ask(LookAtTask { number }).await?.result.ok(),
+            false => None,
+        };
+        if self.output.mode() == OutputMode::Json {
+            self.output.write_json(&Answered {
+                metadata: ResponseMetadata::from(response),
+                project: &self.desk.project.key,
+                task: number,
+                text: &response.text,
+                change: change.as_deref().map(told_change),
+            })?;
+            return Ok(());
+        }
+        match (arriving, answer) {
+            (Some(mut arriving), Some(answer)) => {
+                arriving.end(answer)?;
+                self.output.say_if_cut_off(response)?;
+            }
+            _ => self.output.write_answer(response)?,
+        }
+        if let Some(change) = change {
+            for line in changed(&change.files) {
+                self.aside(&line)?;
+            }
+            if let Some(next) = after(number, &change) {
+                self.aside(&next)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The task's chat, once its agent has begun.
+    async fn opened(&self, number: u32) -> Result<TaskRuns, CliError> {
+        let agreed = false;
+        let opens = self.desk.ask(OpenTask { number, agreed });
+        // Nothing else is at work in this program, so the one thing it could
+        // wait for is that the person raises the project's limit.
+        let mut now = self.desk.ask(WatchTasks).await?.view;
+        let used_up = now.wait_for(|now| {
+            let task = now.task(number);
+            task.is_some_and(|one| one.now == TaskNow::Queued(QueuedFor::Budget))
+        });
+        tokio::select! {
+            opened = opens => {
+                let opened = opened?.result;
+                opened.map_err(|why| self.refused(Some(number), &why))
+            }
+            Ok(now) = used_up => {
+                let program = program_name();
+                let key = &self.desk.project.key;
+                Err(CliError::request(format!(
+                    "task {number} has not begun, because the project has used up what it may: \
+                     {}. Raise that with `{program} project edit {key} --budget-usd DOLLARS`, and \
+                     begin the task with `{program} task start {number}`",
+                    amount(&now.spending)
+                )))
+            }
+        }
+    }
+}
+
+/// An answer as `--json` prints it.
+#[derive(serde::Serialize)]
+struct Answered<'a> {
+    #[serde(flatten)]
+    metadata: ResponseMetadata,
+    project: &'a str,
+    task: u32,
+    text: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    change: Option<Value>,
+}
+
+/// A task as `--json` prints it.
+fn told(view: &TaskView) -> Value {
+    let (task, spending) = (&view.task, &view.spending);
+    let dollars = |microusd: u64| microusd as f64 / 1_000_000.0;
+    json!({
+        "task": task.number,
+        "title": task.title,
+        "state": row(view).0,
+        "stage": task.stage,
+        "words": task.words,
+        "agent": task.agent,
+        "provider": task.provider,
+        "read_only": !task.writes,
+        "chat": task.chat,
+        "used_usd": dollars(spending.microusd),
+        "used_tokens": spending.tokens,
+        "is_unpriced": spending.is_unpriced,
+        "budget_usd": spending.budget.microusd.map(dollars),
+        "budget_tokens": spending.budget.tokens,
+    })
+}
+
+/// A change as `--json` prints it.
+fn told_change(change: &Change) -> Value {
+    let files = change.files.iter().map(|file| {
+        let (how, was) = match &file.how {
+            HowChanged::Added => ("added", None),
+            HowChanged::Edited => ("edited", None),
+            HowChanged::Deleted => ("deleted", None),
+            HowChanged::Renamed(was) => ("renamed", Some(was)),
+        };
+        json!({
+            "path": file.path,
+            "how": how,
+            "was": was,
+            "added": file.lines.map(|(added, _)| added),
+            "removed": file.lines.map(|(_, removed)| removed),
+        })
+    });
+    let fits = change.fits.as_ref();
+    json!({
+        "files": files.collect::<Vec<_>>(),
+        "merges_into": fits.ok().map(|into| &into.branch),
+        "why_not": fits.err().map(ToString::to_string),
+        "left_out": left(change).collect::<Vec<_>>(),
+    })
+}

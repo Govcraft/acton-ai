@@ -43,6 +43,61 @@ pub(super) struct TaskList {
     pub(super) unreadable: Vec<UnreadableTask>,
 }
 
+/// The tasks of a project that something is still to become of: each is
+/// counted once.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct UnfinishedTasks {
+    /// Those that an agent works on, or that wait for one. A task that was at
+    /// work when its program was killed is among them until the project is
+    /// opened again.
+    pub at_work: usize,
+    /// Others with a worktree that the person did not merge, keep or throw
+    /// away. There may be a change in it.
+    pub undecided: usize,
+    /// Those whose file this version can't read.
+    pub unreadable: usize,
+}
+
+impl UnfinishedTasks {
+    /// How many there are.
+    #[must_use]
+    pub const fn count(&self) -> usize {
+        self.at_work + self.undecided + self.unreadable
+    }
+}
+
+/// Does `then` unless a task kept in `folder` is unfinished. No program
+/// hands one out or changes one meanwhile.
+pub(in crate::projects) fn unless_unfinished<T>(
+    folder: &Path,
+    then: impl FnOnce() -> T,
+) -> io::Result<Result<T, UnfinishedTasks>> {
+    // Nothing is made for a project that never had a task.
+    let _held = folder.try_exists()?.then(|| lock(folder)).transpose()?;
+    let mut unfinished = UnfinishedTasks::default();
+    for (_, path) in numbered(folder)? {
+        match read(&path) {
+            Ok(task) if task.stage.is_over() => {}
+            Ok(task) if matches!(task.stage, TaskStage::Waiting | TaskStage::Working) => {
+                unfinished.at_work += 1;
+            }
+            Ok(task) => unfinished.undecided += usize::from(task.worktree.is_some()),
+            Err(TaskError::NoSuchTask) => {}
+            Err(_) => unfinished.unreadable += 1,
+        }
+    }
+    Ok(match unfinished.count() {
+        0 => Ok(then()),
+        _ => Err(unfinished),
+    })
+}
+
+/// Whether tasks are kept in `folder`, finished ones too.
+pub(in crate::projects) fn has_tasks(folder: &Path) -> io::Result<bool> {
+    Ok(!numbered(folder)?.is_empty())
+}
+
 /// To the [`TaskFiles`]: read them all.
 #[acton_message]
 pub(super) struct ReadTasks;
@@ -346,6 +401,51 @@ pub(super) mod tests {
         let list = read_all(&folder).expect("read");
         assert_eq!(list.tasks[0].stage, TaskStage::ThrownAway);
         assert_eq!(list.tasks[1], two);
+    }
+
+    #[test]
+    fn what_is_still_to_be_decided_is_counted() {
+        let dir = tempfile::tempdir().expect("a folder");
+        let folder = dir.path().join("shop");
+        let ask = || unless_unfinished(&folder, || "done").expect("read");
+        assert_eq!(ask(), Ok("done"));
+        assert!(!folder.exists(), "nothing is made for it");
+        assert!(!has_tasks(&folder).expect("read"));
+
+        let has_worktree = |number| {
+            let worktree = Changed::Worktree(WorktreeId::new());
+            make_change(&folder, number, worktree).expect("kept");
+        };
+        let is_now = |number, stage| {
+            make_change(&folder, number, Changed::Stage(stage)).expect("kept");
+        };
+        for number in 1..=5 {
+            add(&folder, a_task("One")).expect("kept");
+            has_worktree(number);
+        }
+        // It only looked, and has nothing to decide about.
+        add(&folder, a_task("Six")).expect("kept");
+        for number in [3, 6] {
+            let said = "Yes.".to_string();
+            is_now(number, TaskStage::Answered { said });
+        }
+        is_now(2, TaskStage::Working);
+        is_now(4, TaskStage::Stopped);
+        is_now(5, TaskStage::ThrownAway);
+        std::fs::write(file_of(&folder, 7), "{}").expect("written");
+        let unfinished = UnfinishedTasks {
+            at_work: 2,
+            undecided: 2,
+            unreadable: 1,
+        };
+        assert_eq!(ask(), Err(unfinished));
+
+        for number in 1..=4 {
+            is_now(number, TaskStage::ThrownAway);
+        }
+        std::fs::remove_file(file_of(&folder, 7)).expect("gone");
+        assert_eq!(ask(), Ok("done"));
+        assert!(has_tasks(&folder).expect("read"));
     }
 
     #[test]

@@ -54,6 +54,11 @@ impl AgentDesk {
         }
     }
 
+    /// The actor that knows them.
+    pub(crate) const fn keeper(&self) -> &ActorHandle {
+        &self.keeper
+    }
+
     /// Asks the keeper one thing.
     pub(crate) async fn ask<M>(&self, request: M) -> Result<M::Response, CliError>
     where

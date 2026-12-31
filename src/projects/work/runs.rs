@@ -23,7 +23,9 @@ use crate::config::conversation::Finds;
 use crate::config::ActonAIConfig;
 use crate::conversation::DEFAULT_SYSTEM_PROMPT;
 use crate::facade::{ActonAI, ActonAIBuilder};
-use crate::instructions::{InstructionFiles, InstructionFilesConfig, InstructionsView};
+use crate::instructions::{
+    AgentInstructions, InstructionFiles, InstructionFilesConfig, InstructionsView,
+};
 use crate::llm::SamplingParams;
 use crate::memory::ReleaseSession;
 use crate::projects::ProjectFile;
@@ -60,6 +62,16 @@ pub(super) const GIT_LIMIT: Duration = Duration::from_secs(30 * 60);
 type Starts = dyn Fn(SafeStart) -> SafeStart + Send + Sync;
 type Adds = dyn Fn(ActonAIBuilder) -> ActonAIBuilder + Send + Sync;
 
+/// What of the `AGENTS.md` files an agent is told.
+#[derive(Clone, Debug)]
+enum Instructs {
+    Nothing,
+    /// Those that the person agreed to. They are asked about others.
+    Asked(InstructionFilesConfig),
+    /// All of them.
+    Unasked,
+}
+
 /// What an application gives to the tasks of its projects.
 #[derive(Clone)]
 #[must_use]
@@ -73,7 +85,9 @@ pub struct WorkConfig {
     pub(super) home: PathBuf,
     system: String,
     records: Option<RecordsConfig>,
-    instructions: Option<InstructionFilesConfig>,
+    instructions: Instructs,
+    /// Whether somebody can answer what a task asks.
+    is_attended: bool,
     starts: Option<Arc<Starts>>,
     adds: Option<Arc<Adds>>,
     pub(super) time: TimeSource,
@@ -118,7 +132,8 @@ impl WorkConfig {
             home: dirs::home_dir().unwrap_or_default(),
             system: DEFAULT_SYSTEM_PROMPT.to_string(),
             records: None,
-            instructions: None,
+            instructions: Instructs::Nothing,
+            is_attended: true,
             starts: None,
             adds: None,
             time: ai.time_source().clone(),
@@ -149,7 +164,22 @@ impl WorkConfig {
     /// the project's own folder, also for an agent in a worktree, so that
     /// the person answers about each once.
     pub fn instructions(mut self, config: InstructionFilesConfig) -> Self {
-        self.instructions = Some(config);
+        self.instructions = Instructs::Asked(config);
+        self
+    }
+
+    /// The same without a question: the files are used as they are, as in a
+    /// run that nobody watches. The last of the two that is called holds.
+    pub fn instructions_unasked(mut self) -> Self {
+        self.instructions = Instructs::Unasked;
+        self
+    }
+
+    /// Says that nobody can answer what a task asks, as in a script. A call
+    /// that would have to be asked about is refused, and the agent is told
+    /// so. Without this, a question waits for the person in the task's chat.
+    pub fn unattended(mut self) -> Self {
+        self.is_attended = false;
         self
     }
 
@@ -230,8 +260,8 @@ pub struct TaskRuns {
     /// ([`Worktree::lost_files`]), so that the agent may speak of changes that
     /// aren't there.
     pub lost_files: bool,
-    /// Somebody can answer what the task asks, so its questions wait.
-    _person: Arc<Presence>,
+    /// While somebody can answer what the task asks, its questions wait.
+    _person: Option<Arc<Presence>>,
 }
 
 /// The instruction files that an agent at a task is given.
@@ -919,15 +949,30 @@ impl Setup {
 
         let mut runtime = ai.runtime().clone();
         let conversation = opened.conversation(&ai);
-        let system = self.system(has_own_folder, task.writes);
+        let mut system = self.system(has_own_folder, task.writes);
+        let mut sources = Vec::new();
+        if matches!(self.how.instructions, Instructs::Unasked) {
+            // Those of the person's own folder, as where they are asked.
+            let folder = task.folder.clone();
+            let found = move || AgentInstructions::discover(folder);
+            let found = runtime::task::spawn_blocking(found).await;
+            let found = found.map_err(not_started)?.map_err(not_started)?;
+            for file in found.left_out() {
+                let path = file.path.display();
+                tracing::warn!("{path} is not used: {}", file.reason);
+            }
+            system = found.after(&system);
+            sources = found.context_sources();
+        }
         let conversation = conversation.system(system).wait_for_room().build().await;
         let rows = opened.rows(&self.how.store).await.map_err(not_opened)?;
         let mut session = OpenSession::new(&ai, &conversation)
             .saved_as(&opened, &self.how.store)
             .with_rows(rows)
-            .with_settings(settings);
+            .with_settings(settings)
+            .with_sources(sources);
         let mut instructions = None;
-        if let Some(files) = self.how.instructions.clone() {
+        if let Instructs::Asked(files) = self.how.instructions.clone() {
             let files = files.for_folder(&task.folder);
             let (feed, view) = watch::channel(InstructionsView::default());
             let files = files.publishing_to(feed);
@@ -945,7 +990,10 @@ impl Setup {
         }
         let sessions = Sessions::start(&ai).await;
         let session = session.ask(&sessions).await.map_err(not_started)?;
-        let person = Arc::new(session.attend().await);
+        let person = match self.how.is_attended {
+            true => Some(Arc::new(session.attend().await)),
+            false => None,
+        };
         if let Some(words) = &self.words {
             if task.conversation.is_none() {
                 let begins = Changed::Begins(conversation.id().clone());
@@ -1008,6 +1056,9 @@ impl Setup {
         if !task.writes {
             let tools = BuiltinTools::available().into_iter();
             start = start.builtin_tools(tools.filter(|tool| !CHANGES_FILES.contains(tool)));
+        }
+        if !self.how.is_attended {
+            start = start.unattended();
         }
         if let Some(change) = &self.how.starts {
             start = change(start);

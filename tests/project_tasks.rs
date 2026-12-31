@@ -183,7 +183,8 @@ impl Machine {
 
         let folders = AgentFolders::new(root.join("agreed.jsonl")).with_own_in(root.join("agents"));
         let agents = AgentKeeper::spawn(&mut runtime, folders).await;
-        let projects = ProjectKeeper::spawn(&mut runtime, root.join("projects")).await;
+        let projects =
+            ProjectKeeper::spawn(&mut runtime, root.join("projects"), root.join("tasks")).await;
         let looked = projects.ask(LookAtProjects).await.expect("it answers").now;
         let project = match looked.get("shop") {
             Some(project) => project.clone(),

@@ -4,6 +4,7 @@
 //! [`ProjectKeeper`]. Here is how one is found by what the person typed or by
 //! the folder they are in, and what a terminal says about one.
 
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -15,6 +16,7 @@ use super::program_name;
 use super::settings::tilde;
 use crate::accounting::Allowance;
 use crate::approval::make_safe;
+use crate::projects::work::default_place;
 use crate::projects::{own_folder, FoundProject, LookAtProjects, ProjectKeeper, ProjectList};
 
 /// How long the keeper gets for a look or a change. The files are small and
@@ -37,8 +39,10 @@ impl ProjectDesk {
         let folder = own_folder().ok_or_else(|| {
             CliError::configuration("there is no home folder to keep projects in")
         })?;
+        let tasks = default_place()
+            .ok_or_else(|| CliError::configuration("there is no data folder to keep tasks in"))?;
         Ok(Self {
-            keeper: ProjectKeeper::spawn(runtime, folder).await,
+            keeper: ProjectKeeper::spawn(runtime, folder, tasks).await,
         })
     }
 
@@ -68,6 +72,40 @@ impl ProjectDesk {
         named(&now, name)
             .cloned()
             .ok_or_else(|| not_one(&now, name))
+    }
+
+    /// The project that the person calls `name`, or else the one that is
+    /// about `folder`, the folder they are in.
+    ///
+    /// # Errors
+    ///
+    /// Says why there is none, or that there are several.
+    pub(crate) async fn chosen(
+        &self,
+        name: Option<&str>,
+        folder: &Path,
+    ) -> Result<FoundProject, CliError> {
+        if let Some(name) = name {
+            return self.find(name).await;
+        }
+        let now = self.look().await?;
+        let home = dirs::home_dir().unwrap_or_default();
+        let here = make_safe(&tilde(folder));
+        match now.about(folder, &home)[..] {
+            [only] => Ok(only.clone()),
+            [] => Err(CliError::request(format!(
+                "no project is about {here}. Name one with --project, or make one here with \
+                 `{} project new NAME`",
+                program_name()
+            ))),
+            ref several => {
+                let keys: Vec<_> = several.iter().map(|found| found.key.as_str()).collect();
+                Err(CliError::request(format!(
+                    "several projects are about {here}. Say which with --project: {}",
+                    keys.join(", ")
+                )))
+            }
+        }
     }
 }
 

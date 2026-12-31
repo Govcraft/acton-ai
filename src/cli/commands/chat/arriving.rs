@@ -8,7 +8,7 @@ use std::io::{self, Write};
 /// Writes an answer piece by piece as it arrives. What the model wrote
 /// before it called a tool is a paragraph of its own. Instructions to the
 /// terminal are left out, as in the open chat.
-pub(super) struct Arriving<W> {
+pub(in crate::cli) struct Arriving<W> {
     to: W,
     /// Where it is said that the answer starts over, which is not a part of
     /// it. `None` when nobody wants to hear it.
@@ -32,7 +32,7 @@ impl<W: Write> Arriving<W> {
     /// The line breaks before a new paragraph.
     const PARAGRAPH: usize = 2;
 
-    pub(super) fn on(to: W, aside: Option<Box<dyn Write + Send>>) -> Self {
+    pub(in crate::cli) fn on(to: W, aside: Option<Box<dyn Write + Send>>) -> Self {
         Self {
             to,
             aside,
@@ -45,14 +45,14 @@ impl<W: Write> Arriving<W> {
     }
 
     /// Writes what `turn` has that is not written yet.
-    pub(super) fn show(&mut self, turn: &RunningTurn) -> io::Result<()> {
+    pub(in crate::cli) fn show(&mut self, turn: &RunningTurn) -> io::Result<()> {
         self.go_on(&turn.text, turn.tools.iter().map(|tool| tool.at))?;
         self.round_at = turn.round_at;
         Ok(())
     }
 
     /// Writes the rest of `answer`, and ends its line.
-    pub(super) fn end(&mut self, answer: &Answer) -> io::Result<()> {
+    pub(in crate::cli) fn end(&mut self, answer: &Answer) -> io::Result<()> {
         self.go_on(&answer.text, answer.tools.iter().map(|tool| tool.at))?;
         writeln!(self.to)?;
         self.to.flush()
@@ -60,7 +60,7 @@ impl<W: Write> Arriving<W> {
 
     /// Ends the line of an answer that does not go on, for the next word on
     /// the terminal to begin its own.
-    pub(super) fn end_line(&mut self) -> io::Result<()> {
+    pub(in crate::cli) fn end_line(&mut self) -> io::Result<()> {
         if self.breaks == 0 {
             self.put("\n")?;
             self.to.flush()?;

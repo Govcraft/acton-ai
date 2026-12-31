@@ -19,6 +19,8 @@ use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::tell;
+
 /// Length of the window requests are counted in.
 pub(super) const RATE_LIMIT_WINDOW: Duration = Duration::from_secs(60);
 
@@ -303,7 +305,8 @@ fn go_on(
         // own. The tracker ends these before the actor does.
         actor.handle().tracker().spawn(async move {
             for (asker, answer) in said {
-                asker.send(answer).await;
+                // A provider can stop while it waits for its turn.
+                tell::the_asker(&asker, answer).await;
             }
         });
     }

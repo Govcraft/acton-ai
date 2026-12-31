@@ -190,6 +190,18 @@ async fn what_is_no_project_is_refused_and_says_why() {
             "above zero",
         ),
         (
+            &["project", "new", "Tea", "--budget-usd", "0.0000001"],
+            "budget_usd",
+        ),
+        (
+            &["project", "new", "Tea", "--budget-tokens", "0"],
+            "budget_tokens",
+        ),
+        (
+            &["project", "new", "Tea", "--task-budget-tokens", "0"],
+            "task_budget_tokens",
+        ),
+        (
             &["project", "new", "Tea", "--at-once", "17"],
             "tasks_at_once",
         ),

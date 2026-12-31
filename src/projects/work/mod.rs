@@ -84,7 +84,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 pub use actor::ProjectWork;
-pub use files::UnreadableTask;
+pub(super) use files::{has_tasks, unless_unfinished};
+pub use files::{UnfinishedTasks, UnreadableTask};
 pub use messages::{
     FollowUp, FollowedUp, HandOut, HandedOut, LeaveProject, LookAtTask, LookAtTasks, OpenTask,
     ProjectLeft, ReadTaskDiff, RenameTask, SetTaskBudget, SettleTask, StartTask, StopTask,

@@ -1,0 +1,302 @@
+//! What a terminal says about tasks and what they changed.
+
+use std::path::Path;
+
+use crate::accounting::Allowance;
+use crate::approval::make_safe;
+use crate::cli::chat_ui::chats_view::{place_said, who_answers};
+use crate::cli::chat_ui::{grouped, usd};
+use crate::cli::program_name;
+use crate::cli::projects::limit;
+use crate::cli::settings::tilde;
+use crate::projects::work::{Spending, Task, TaskError, TaskNow, TaskStage, TaskView};
+use crate::projects::FoundProject;
+use crate::worktrees::{Change, ChangedFile, HowChanged, LeftOut, MergeAs, NotKept, NotMerged};
+
+/// `text` in one line that a terminal can show.
+fn line_of(text: &str) -> String {
+    let words: Vec<_> = text.split_whitespace().collect();
+    make_safe(&words.join(" "))
+}
+
+fn name(path: &Path) -> String {
+    line_of(&path.to_string_lossy())
+}
+
+/// How far a task is, in a word or two, and what there is to add.
+pub(super) fn row(view: &TaskView) -> (&'static str, Option<String>) {
+    match &view.now {
+        TaskNow::Elsewhere => return ("open elsewhere", None),
+        TaskNow::Asks(_) | TaskNow::Starting | TaskNow::Working | TaskNow::Stopping => {
+            return ("at work", None);
+        }
+        _ => {}
+    }
+    match &view.task.stage {
+        TaskStage::Waiting => ("not begun", None),
+        TaskStage::Working if view.now == TaskNow::Open => ("at work", None),
+        TaskStage::Working | TaskStage::BrokenOff => ("broken off", None),
+        TaskStage::Stopped => ("stopped", None),
+        TaskStage::Failed { why } => ("failed", Some(line_of(why))),
+        TaskStage::Answered { .. } => ("answered", None),
+        TaskStage::Merged {
+            branch,
+            commit: Some(commit),
+        } => {
+            let short = commit.get(..8).unwrap_or(commit);
+            let into = format!("into {} as {short}", line_of(branch));
+            ("merged", Some(into))
+        }
+        TaskStage::Merged { commit: None, .. } => ("merged", Some("as edits".to_string())),
+        TaskStage::Kept { branch } => ("kept", Some(format!("as {}", line_of(branch)))),
+        TaskStage::ThrownAway => ("thrown away", None),
+        TaskStage::Closed => ("closed", None),
+        TaskStage::WorktreeGone => ("worktree gone", None),
+    }
+}
+
+/// What was used and what may be, as in `used $0.21 of $2.50, 14,000 tokens`.
+pub(super) fn amount(spending: &Spending) -> String {
+    let most = spending.budget;
+    if spending.microusd == 0 && spending.tokens == 0 && most == Allowance::default() {
+        return "used nothing yet".to_string();
+    }
+    let of = |most: Option<String>| most.map_or_else(String::new, |most| format!(" of {most}"));
+    let dollars = format!("{}{}", usd(spending.microusd), of(most.microusd.map(usd)));
+    let tokens = format!(
+        "{}{} tokens",
+        grouped(spending.tokens),
+        of(most.tokens.map(grouped))
+    );
+    match (spending.is_unpriced, spending.microusd, most.microusd) {
+        // There is nothing to say in dollars.
+        (true, 0, None) => format!("used {tokens}, which have no price"),
+        (true, ..) => format!("used {dollars}, {tokens}, some of them without a price"),
+        (false, ..) => format!("used {dollars}, {tokens}"),
+    }
+}
+
+/// The tasks, a line for each.
+pub(super) fn listed(tasks: &[&TaskView]) -> Vec<String> {
+    let agent = |view: &TaskView| {
+        let agent = view.task.agent.as_deref();
+        agent.map_or_else(|| "-".to_string(), line_of)
+    };
+    let wide = |of: &dyn Fn(&TaskView) -> usize| {
+        let all = tasks.iter().map(|view| of(view));
+        all.max().unwrap_or_default()
+    };
+    let numbers = wide(&|view| view.task.number.to_string().len());
+    let stages = wide(&|view| row(view).0.len());
+    let agents = wide(&|view| agent(view).chars().count());
+    let line = |view: &TaskView| {
+        let (number, agent) = (view.task.number, agent(view));
+        let (stage, more) = row(view);
+        let title = line_of(&view.task.title);
+        let used = view.spending.microusd;
+        let used = (used > 0).then(|| usd(used));
+        let more = used.into_iter().chain(more);
+        let more: String = more.map(|more| format!(" · {more}")).collect();
+        format!("{number:>numbers$}  {stage:<stages$}  {agent:<agents$}  {title}{more}")
+    };
+    tasks.iter().map(|view| line(view)).collect()
+}
+
+/// One task, with what was asked and what the agent said.
+pub(super) fn shown(view: &TaskView) -> Vec<String> {
+    let task = &view.task;
+    let (stage, more) = row(view);
+    let more = more.map_or_else(String::new, |more| format!(" · {more}"));
+    let who = match &task.agent {
+        Some(agent) => format!("{} on {}", line_of(agent), line_of(&task.provider)),
+        None => format!("no agent, on {}", line_of(&task.provider)),
+    };
+    let folder = tilde(&task.folder);
+    let folder = line_of(&folder);
+    let place = match (task.writes, &task.worktree) {
+        (true, Some(_)) => format!("In a worktree of its own, made from {folder}"),
+        (true, None) => format!("In {folder}"),
+        (false, _) => format!("Only reads {folder}"),
+    };
+    let mut lines = vec![
+        format!("Task {}  {}", task.number, line_of(&task.title)),
+        format!("{stage}{more} · {who} · {}", amount(&view.spending)),
+        place,
+    ];
+    if let Some(own) = task.budget.and_then(limit) {
+        lines.push(format!("It has a limit of its own: {own}"));
+    }
+    if view.chat_is_gone {
+        lines.push("Its chat was deleted, so it can't go on.".to_string());
+    }
+    lines.push(String::new());
+    lines.push(make_safe(task.words.trim()));
+    if let TaskStage::Answered { said } = &task.stage {
+        lines.push(String::new());
+        lines.push("It answered:".to_string());
+        lines.push(make_safe(said.trim()));
+    }
+    lines
+}
+
+/// The files that differ, after a line that counts them.
+pub(super) fn changed(files: &[ChangedFile]) -> Vec<String> {
+    if files.is_empty() {
+        return vec!["It changed no files.".to_string()];
+    }
+    let count = match files.len() {
+        1 => "It changed 1 file:".to_string(),
+        many => format!("It changed {many} files:"),
+    };
+    let wide = files.iter().map(|file| name(&file.path).chars().count());
+    let wide = wide.max().unwrap_or_default();
+    let lines = files.iter().map(|file| {
+        let lines = file.lines.map(|(added, gone)| format!("+{added} -{gone}"));
+        let lines = lines.unwrap_or_else(|| "not text".to_string());
+        let how = match &file.how {
+            HowChanged::Added => ", new".to_string(),
+            HowChanged::Edited => String::new(),
+            HowChanged::Deleted => ", deleted".to_string(),
+            HowChanged::Renamed(was) => format!(", was {}", name(was)),
+        };
+        format!("  {:<wide$}  {lines}{how}", name(&file.path))
+    });
+    std::iter::once(count).chain(lines).collect()
+}
+
+/// What of the agent's files is in no merge and no branch.
+pub(super) fn left(change: &Change) -> impl Iterator<Item = String> + '_ {
+    change.left_out.iter().map(|left| match left {
+        LeftOut::Repository(at) => format!(
+            "{} is a repository of its own. It is no part of the change and goes with the \
+             worktree.",
+            name(at)
+        ),
+        LeftOut::TooLarge(at) => format!(
+            "{} is too large for git. It is no part of the change and goes with the worktree.",
+            name(at)
+        ),
+    })
+}
+
+/// What the person can do about a change.
+pub(super) fn after(number: u32, change: &Change) -> Option<String> {
+    let program = program_name();
+    if change.files.is_empty() {
+        return Some(format!("`{program} task close {number}` is done with it."));
+    }
+    Some(match &change.fits {
+        Ok(into) => {
+            let branch = line_of(&into.branch);
+            format!(
+                "`{program} task diff {number}` shows the lines, and `{program} task merge \
+                 {number}` commits them on {branch}."
+            )
+        }
+        Err(_) => {
+            let why = not_fitting(number, change);
+            format!("{}.", why.replacen("task", "Task", 1))
+        }
+    })
+}
+
+/// Why a change can't be committed on the branch as it is, and what can be
+/// done.
+pub(super) fn not_fitting(number: u32, change: &Change) -> String {
+    let program = program_name();
+    let Err(why) = &change.fits else {
+        return String::new();
+    };
+    let why_not = make_safe(&why.to_string());
+    let instead = match why {
+        NotMerged::Nothing if change.files.is_empty() => {
+            format!("`{program} task close {number}` is done with it")
+        }
+        _ if change.goes_to(&MergeAs::Edits).is_some() => {
+            format!("`{program} task merge {number} --as-edits` puts it in your files")
+        }
+        NotMerged::Clashes(_) => format!(
+            "`{program} task keep {number} BRANCH` keeps it as a branch, for you to merge with git"
+        ),
+        NotMerged::OtherBranch { now: None } => "Switch to a branch first".to_string(),
+        NotMerged::NobodyToCommitAs => {
+            "Set `user.name` and `user.email` in git, or merge with `--as-edits`".to_string()
+        }
+        NotMerged::InTheWay(_) => "Commit that or move it, and merge again".to_string(),
+        _ => "Put that right first. Nothing is lost meanwhile".to_string(),
+    };
+    format!("task {number} can't be merged as it is: {why_not}. {instead}")
+}
+
+/// What became of a task that the person decided about.
+pub(super) fn settled(task: &Task) -> String {
+    let number = task.number;
+    match &task.stage {
+        TaskStage::Merged {
+            branch,
+            commit: Some(commit),
+        } => format!(
+            "Task {number} is merged into {} as the commit {}.",
+            line_of(branch),
+            commit.get(..8).unwrap_or(commit)
+        ),
+        TaskStage::Merged { commit: None, .. } => {
+            format!("The change of task {number} is in your files now. Commit it yourself.")
+        }
+        TaskStage::Kept { branch } => {
+            format!("Task {number} is kept as the branch {}.", line_of(branch))
+        }
+        TaskStage::ThrownAway => format!("Task {number} is thrown away."),
+        _ => format!("Task {number} is closed."),
+    }
+}
+
+/// Why nothing was done, and what the person can do about it.
+pub(super) fn not_done(project: &FoundProject, number: Option<u32>, why: &TaskError) -> String {
+    let program = program_name();
+    let key = &project.key;
+    let number = number.map_or_else(|| "NUMBER".to_string(), |number| number.to_string());
+    let said = make_safe(&why.to_string());
+    match why {
+        TaskError::NoSuchTask => {
+            format!("{key} has no task {number}. `{program} task list --all` lists them")
+        }
+        TaskError::NoAgent { .. } => format!(
+            "{said}. `{program} agent list` lists your agents, and `{program} project show {key}` \
+             says who is on the team"
+        ),
+        TaskError::MayNotSee { .. } => {
+            format!("{said}. `{program} project edit {key} --providers NAMES` changes that")
+        }
+        TaskError::NewPlace(place) => {
+            let [was, _] = place_said(&format!("Task {number}"), place);
+            format!(
+                "{was} This message would take the whole chat to {}. Nothing was sent. \
+                 `--elsewhere` sends it there",
+                who_answers(place)
+            )
+        }
+        TaskError::OpenElsewhere => format!("{said}. Stop it there first"),
+        TaskError::IsOver => format!(
+            "you are done with task {number} already. `{program} task show {number}` says what \
+             became of it"
+        ),
+        TaskError::HasBegun => {
+            format!("{said}. `{program} task say {number} \"...\"` tells its agent more")
+        }
+        TaskError::HasChange => format!(
+            "{said}. `{program} task merge {number}`, `keep` or `throw-away` does one of these"
+        ),
+        TaskError::NotABranch(NotKept::NobodyToCommitAs)
+        | TaskError::NotMerged(NotMerged::NobodyToCommitAs) => {
+            format!("{said}. Set `user.name` and `user.email` in git")
+        }
+        _ => said,
+    }
+}
+
+/// A line of a difference, for a terminal.
+pub(super) fn diff_line(line: &str) -> String {
+    // A tab is one that is seen as such, and not a sign that nobody sees.
+    make_safe(&line.replace('\t', "    "))
+}

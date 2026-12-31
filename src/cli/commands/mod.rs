@@ -17,6 +17,7 @@ pub mod sampling;
 pub mod serve;
 pub mod session;
 pub mod settings;
+pub mod task;
 
 use crate::mention::{Attached, WhyLeftOut, MAX_PICTURE_BYTES};
 use crate::messages::Image;
