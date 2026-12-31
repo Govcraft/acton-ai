@@ -127,7 +127,7 @@ impl FileQuestion {
             } => "has changed since you left it out",
             Standing::Unread => "is here, and your earlier answers could not be read",
             Standing::Answered(Answer::Use) => "is in use, as you said",
-            Standing::Answered(Answer::LeaveOut) => "is left out, as you said",
+            Standing::Answered(Answer::LeaveOut) => "was left out when you were last asked",
             _ => "from this project has instructions for the model",
         };
         let place = |path: &Path| super::printable(&tilde(path));

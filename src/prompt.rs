@@ -782,13 +782,15 @@ fn fitted(runtime: &ActonAI, tools: &[ToolSpec], written: &str) -> String {
         .map(|tool| &tool.definition)
         .filter(|tool| permitted(&tool.name));
     let named = offered.clone().map(|tool| tool.name.as_str());
+    let has = |name: &str| offered.clone().any(|tool| tool.name == name);
+    let written = crate::memory::facts::fit_rule_to_tools(written.to_string(), has);
     let offered = crate::conversation::DefaultPromptTools {
         propose_settings: offered
             .into_iter()
             .any(crate::config::tool::may_propose_with),
         ..crate::conversation::DefaultPromptTools::offered(named)
     };
-    crate::conversation::fit_to_tools(written, offered).into_owned()
+    crate::conversation::fit_to_tools(&written, offered).into_owned()
 }
 
 /// The system message with `system`, and the date where it is told.

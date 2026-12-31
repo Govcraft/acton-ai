@@ -340,8 +340,8 @@ impl WorksWith {
         let is_theirs = match &to {
             SaveAgentTo::New(_) => true,
             SaveAgentTo::Over(over) => {
-                let mut usable = list.usable();
-                usable.any(|found| found.shown == *over)
+                let mut agreed = list.all().filter(|found| found.standing.in_force());
+                agreed.any(|found| found.shown == *over)
             }
         };
         let saved = self
@@ -361,7 +361,7 @@ impl WorksWith {
         };
         let now = self.look().await;
         let saved = saved.and_then(|shown| {
-            let saved = now.iter().find(|found| found.shown == shown);
+            let saved = now.all().find(|found| found.shown == shown);
             // Somebody else may have been at it since.
             saved.cloned().ok_or(AgentChangeError::NotFound)
         });
@@ -567,6 +567,56 @@ mod tests {
         place.write(OWN, "a.md", "---\ndescription: x\n---\nStop.\n");
         let now = place.look().await.get("a").expect("there").clone();
         assert!(now.differs_from(&kept));
+    }
+
+    #[tokio::test]
+    async fn a_chat_learns_that_a_projects_agent_waits_for_a_new_yes() {
+        let place = place().await;
+        place.write(PROJECT, "a.md", &says("a", "Ship."));
+        let shown = place.look().await.waiting().next().expect("it").clone();
+        place.say(&shown.shown, Answer::Use).await.expect("kept");
+        let list = place.look().await;
+        let kept = list.get("a").expect("agreed").agent.clone();
+        assert_eq!(list.changed_since(&kept), None);
+
+        place.write(PROJECT, "a.md", &says("a", "Ship it all."));
+        let list = place.look().await;
+        assert!(list.get("a").is_none());
+        let now = list.changed_since(&kept).expect("it has changed");
+        assert!(now.standing.asks());
+        assert_eq!(list.changed_since(&now.agent), None);
+        assert_eq!(list.changed_since(&AgentFile::new("b", "x")), None);
+    }
+
+    #[tokio::test]
+    async fn the_person_and_the_project_may_each_have_one_of_a_name() {
+        let place = place().await;
+        let of = SaveAgentTo::New;
+        let theirs = place
+            .save(of(AgentSource::Project), &says("a", "Theirs."))
+            .await
+            .expect("saved");
+        let mine = place
+            .save(of(AgentSource::Own), &says("a", "Mine."))
+            .await
+            .expect("saved");
+        let list = place.look().await;
+        assert_eq!(list.get("a").expect("mine").shown, mine.shown);
+        assert_eq!(list.problems()[0].path, theirs.shown.path);
+
+        // The hidden one can be changed all the same, and stays agreed to.
+        let over = SaveAgentTo::Over(theirs.shown);
+        let changed = place.save(over, &says("a", "Theirs, better.")).await;
+        let changed = changed.expect("saved");
+        assert_eq!(changed.source, AgentSource::Project);
+        assert!(changed.standing.in_force());
+        std::fs::remove_file(&mine.shown.path).expect("gone");
+        assert_eq!(place.look().await.get("a"), Some(&changed));
+
+        // In one place there is one of a name, whatever its file is called.
+        place.write(PROJECT, "other.md", &says("b", "x"));
+        let again = place.save(of(AgentSource::Project), &says("b", "y")).await;
+        assert!(matches!(again, Err(AgentChangeError::NameTaken { .. })));
     }
 
     #[tokio::test]

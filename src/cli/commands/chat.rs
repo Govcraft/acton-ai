@@ -404,6 +404,7 @@ pub async fn execute<'a>(
         going: Going {
             ai: rt.ai.clone(),
             provider_override: provider_override.map(ToString::to_string),
+            agent: args.agent.clone(),
             sampling: args.sampling.params(args.extra_body.as_ref()),
         },
         flags,
@@ -421,7 +422,8 @@ pub async fn execute<'a>(
         let place = making.going.new_place(&opened, &store, &standing).await;
         let place = place.map_err(chat_session::not_opened)?;
         if let Some(place) = &place {
-            if !place::ask(&opened.session.name, place).await {
+            let agent = making.going.takes_on(&opened);
+            if !place::ask(&opened.session.name, agent, place).await {
                 rt.shutdown().await?;
                 return Ok(());
             }

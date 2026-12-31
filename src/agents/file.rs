@@ -300,6 +300,9 @@ impl AgentFile {
             if provider.trim().is_empty() || !is_line(provider) {
                 return wrong(PROVIDER, Expects::Line);
             }
+            if provider.contains("://") {
+                return wrong(PROVIDER, Expects::Provider);
+            }
         }
         let names = self.tools.iter().flatten();
         let mut names = names.filter(|tool| !is_tool(tool));
@@ -310,12 +313,17 @@ impl AgentFile {
     }
 }
 
+/// What a person types in the place of an agent's name for a chat that is to
+/// run as none. No agent can be called that.
+pub const NO_AGENT: &str = "none";
+
 /// Whether `name` can be an agent's: what can be typed after `--agent` and
-/// be a file's name everywhere.
+/// be a file's name everywhere, and is not [`NO_AGENT`].
 #[must_use]
 pub fn is_name(name: &str) -> bool {
     let parts = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit();
     name.len() <= MOST_IN_A_NAME
+        && name != NO_AGENT
         && name
             .split('-')
             .all(|part| !part.is_empty() && part.chars().all(parts))
@@ -457,8 +465,9 @@ impl<'a> Parts<'a> {
         let read: Result<Option<Mapping>, _> = serde_yaml::from_str(self.settings);
         read.map(Option::unwrap_or_default).map_err(|error| {
             // The first line of the settings is the second of the file.
-            let line = error.location().map(|at| at.line() + 1);
             let reason = error.to_string();
+            let line = error.location().map(|at| at.line());
+            let line = opened_in(&reason).or(line).map(|line| line + 1);
             // It counts from where the settings begin, which nobody sees.
             let reason = reason.split(" at line ").next().unwrap_or("").to_string();
             AgentFileError {
@@ -501,6 +510,16 @@ impl<'a> Parts<'a> {
         }
         found
     }
+}
+
+/// The line in which something was opened that has no end, such as a list
+/// without its `]`. The reader notices that further down, and says both.
+fn opened_in(reason: &str) -> Option<usize> {
+    let (what, opened) = reason.split_once(", while ")?;
+    // Anything else is wrong where it was noticed.
+    let (_, at) = opened.rsplit_once(" at line ")?;
+    let number = at.split_whitespace().next()?;
+    what.contains("expected").then(|| number.parse().ok())?
 }
 
 /// Writes `value` for `name` in the lines `settings`, or takes the setting
@@ -612,6 +631,8 @@ pub enum Expects {
     Effort,
     /// The names of tools.
     Tools,
+    /// The name of a provider in the configuration, and not an address.
+    Provider,
 }
 
 impl AgentFileErrorKind {
@@ -635,7 +656,7 @@ impl fmt::Display for Expects {
             Self::Name => write!(
                 f,
                 "lowercase letters, digits and single hyphens between them, \
-                 at most {MOST_IN_A_NAME} characters"
+                 at most {MOST_IN_A_NAME} characters, and not `{NO_AGENT}`"
             ),
             Self::Line => f.write_str("a short text in one line"),
             Self::Effort => {
@@ -643,6 +664,7 @@ impl fmt::Display for Expects {
                 write!(f, "one of {}", levels.join(", "))
             }
             Self::Tools => f.write_str("a list of tool names, such as [read_file, grep]"),
+            Self::Provider => f.write_str("the name of one of your providers, not an address"),
         }
     }
 }
@@ -736,6 +758,29 @@ Leave style alone.
         assert!(named(Some("chatgpt")).provider_among(&there).is_some());
         assert_eq!(named(Some("gone")).provider_among(&there), None);
         assert_eq!(named(None).provider_among(&there), None);
+    }
+
+    #[test]
+    fn what_is_wrong_is_said_with_the_line_it_is_in() {
+        let line = |settings: &str| {
+            let text = format!("---\nname: a\ndescription: x\n{settings}\neffort: low\n---\n");
+            let error = AgentFile::parse(&text, "a").expect_err("it is wrong");
+            error.line
+        };
+        // The reader notices these three in the line after.
+        assert_eq!(line("tools: [glob, grep"), Some(4));
+        assert_eq!(line("tools: \"glob"), Some(4));
+        assert_eq!(line("just words"), Some(4));
+        assert_eq!(line("tools: a: b"), Some(4));
+        assert_eq!(line("color: red\n\ttools: glob"), Some(5));
+        assert_eq!(line("provider: https://models.example.com"), Some(4));
+    }
+
+    #[test]
+    fn nobody_is_called_none() {
+        assert!(!is_name(NO_AGENT) && is_name("none-of-it"));
+        let error = AgentFile::new(NO_AGENT, "x").to_text().expect_err("no");
+        assert!(error.to_string().contains("and not `none`"), "{error}");
     }
 
     #[test]

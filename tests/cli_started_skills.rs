@@ -214,7 +214,10 @@ async fn a_projects_skill_starts_once_the_person_has_read_it_and_said_yes() {
                 &["Not sent, because the skill deploy"],
                 Then::Enter("/deploy v2"),
             ),
-            (&["is left out, as you said"], Then::Answer(b"y")),
+            (
+                &["was left out when you were last asked"],
+                Then::Answer(b"y"),
+            ),
             (&["Shipped.", "recorded"], Then::Enter("/help")),
             (&["has the same name"], Then::Enter("/notes milk")),
             (&["Noted."], CTRL_D),
@@ -260,7 +263,7 @@ async fn the_line_prompt_asks_about_a_projects_skill_too() {
             (&["You"], Then::Enter("/deploy v1")),
             (&["the skill deploy", "[esc] later"], Then::Answer(b"n")),
             (&["not sent", "You"], Then::Enter("/deploy v2")),
-            (&["as you said", "[esc] later"], Then::Answer(b"y")),
+            (&["when you were last asked", "[esc] later"], Then::Answer(b"y")),
             (&["Shipped.", "You"], Then::Enter("/exit")),
         ],
     )

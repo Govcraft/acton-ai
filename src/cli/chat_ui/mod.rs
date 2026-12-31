@@ -62,6 +62,7 @@ use reedline::{DefaultPrompt, DefaultPromptSegment, Signal};
 
 use crate::approval::desk::Guard;
 use crate::cli::agents::AgentDesk;
+use crate::cli::output::{fitted, room_on};
 use crate::cli::settings::keeper::{AttachChat, Confirm, Look, Outcome, Pending, Withdraw};
 use crate::cli::settings::Id;
 use crate::cli::stopping::{chat_is_ended, CHAT_SAVES_WITHIN};
@@ -753,8 +754,9 @@ pub(crate) async fn run(
                 program = crate::cli::program_name()
             ),
             slash::SlashAction::Agent(rest) => {
+                let room = room_on(&std::io::stdout());
                 for line in runs_as.told(rest, &session, ai, ask_about_file).await {
-                    println!("{line}");
+                    println!("{}", fitted(&line, room, 0));
                 }
             }
             slash::SlashAction::Agents => line::ask_about_files_again(&agents, &skills).await,

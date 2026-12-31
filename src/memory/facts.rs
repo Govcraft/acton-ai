@@ -826,6 +826,31 @@ pub const PROMPT_FACTS_RULE: &str = "Only a memory tool changes this list. When 
 something that contradicts a fact in it, call memory_update or memory_forget before you \
 answer. Never say something is noted, saved, remembered or updated until the tool has said so.";
 
+/// The rule in a request that offers no tool to correct a fact, as when the
+/// chat runs as an agent that may not use one. A model that was told to call
+/// one all the same said that it had.
+const PROMPT_FACTS_RULE_WITHOUT: &str = "You have no tool that corrects this list. When the user \
+says something that contradicts a fact in it, go by what the user says. Never say something is \
+noted, saved, remembered or updated unless a tool has said so.";
+
+/// A system prompt as a request is sent it that offers the tools of which
+/// `offers` says so: its rule about the facts names no other.
+pub(crate) fn fit_rule_to_tools(system: String, offers: impl Fn(&str) -> bool) -> String {
+    use super::fact_tools::{MEMORY_FORGET_TOOL, MEMORY_UPDATE_TOOL};
+
+    let rule = match (offers(MEMORY_UPDATE_TOOL), offers(MEMORY_FORGET_TOOL)) {
+        (true, true) => return system,
+        (false, false) => PROMPT_FACTS_RULE_WITHOUT.to_string(),
+        (true, false) => only_naming(MEMORY_UPDATE_TOOL),
+        (false, true) => only_naming(MEMORY_FORGET_TOOL),
+    };
+    system.replacen(PROMPT_FACTS_RULE, &rule, 1)
+}
+
+fn only_naming(tool: &str) -> String {
+    PROMPT_FACTS_RULE.replace("memory_update or memory_forget", tool)
+}
+
 /// A project's facts as they go into a system prompt.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PromptFacts {

@@ -20,6 +20,7 @@ use crate::approval::{
     call_fields, call_parts, fields_text, make_safe, ChangeKind, ChangeRow, Extent, Limits,
     QuestionParts, Showing,
 };
+use crate::cli::output::{fitted, room_on};
 use crate::config::tool::{ProposalPart, ProposalParts, ProposeSetting};
 use crate::session::asked::{AskedCall, SettingAnswer};
 
@@ -573,12 +574,22 @@ fn read_word(file: &FileQuestion, stop: &AtomicBool) -> Said {
     } else {
         "  Use it? [y] yes   [n] leave it out   [esc] later  "
     };
-    let _ = write!(stderr, "\n  {} {}\n", file.called, file.why);
+    let room = room_on(&stderr);
+    let fits = |text: String| fitted(&text, room, 0);
+    let _ = writeln!(
+        stderr,
+        "\n{}",
+        fits(format!("  {} {}", file.called, file.why))
+    );
     for place in &file.places {
-        let _ = writeln!(stderr, "    {place}");
+        let _ = writeln!(stderr, "{}", fits(format!("    {place}")));
     }
     for line in &file.text {
-        let _ = writeln!(stderr, "    | {line}");
+        // Each row has the mark: none of the file's words may look like ours.
+        let inner = room.map(|room| room.saturating_sub(6).max(20));
+        for row in fitted(line, inner, 0).lines() {
+            let _ = writeln!(stderr, "    | {row}");
+        }
     }
     if file.whole.is_some() {
         let _ = writeln!(stderr, "    This is not all of it.");

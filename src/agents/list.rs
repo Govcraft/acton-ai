@@ -107,6 +107,8 @@ impl fmt::Display for WhyNoAgent {
 pub struct AgentList {
     pub(super) agents: Vec<FoundAgent>,
     pub(super) problems: Vec<AgentProblem>,
+    /// Those whose name another has. Each is among the problems too.
+    pub(super) hidden: Vec<FoundAgent>,
 }
 
 impl AgentList {
@@ -129,9 +131,25 @@ impl AgentList {
         self.agents.iter().filter(|found| found.standing.in_force())
     }
 
+    /// The agent that has the name of `kept` by now, when it
+    /// [differs](FoundAgent::differs_from) from what a chat took. It need not
+    /// be usable: a project's waits for the person's word again once its file
+    /// has changed.
+    #[must_use]
+    pub fn changed_since(&self, kept: &AgentFile) -> Option<&FoundAgent> {
+        let mut agents = self.iter();
+        let now = agents.find(|found| found.agent.name == kept.name);
+        now.filter(|now| now.differs_from(kept))
+    }
+
     /// Those of the project that the person is still to be asked about.
     pub fn waiting(&self) -> impl Iterator<Item = &FoundAgent> {
         self.agents.iter().filter(|found| found.standing.asks())
+    }
+
+    /// Every agent, also one whose name another has.
+    pub(super) fn all(&self) -> impl Iterator<Item = &FoundAgent> {
+        self.agents.iter().chain(&self.hidden)
     }
 
     /// The files that no agent came of.
@@ -153,8 +171,9 @@ impl AgentList {
                     source: found.source,
                     path: found.shown.path.clone(),
                     why: WhyNoAgent::NameTaken { by },
-                    read: Some((found.shown, found.text)),
+                    read: Some((found.shown.clone(), Arc::clone(&found.text))),
                 });
+                self.hidden.push(found);
             }
         }
     }

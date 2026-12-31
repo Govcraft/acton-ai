@@ -17,17 +17,19 @@ use super::error::CliError;
 use super::settings::tilde;
 use crate::agents::{
     AgentFile, AgentFolders, AgentKeeper, AgentList, AgentSource, AnswerAboutAgent, FoundAgent,
-    LookAtAgents,
+    LookAtAgents, NO_AGENT,
 };
 use crate::agreements::Answer;
-use crate::approval::make_safe;
+use crate::approval::{make_safe, SETTINGS_TOOL};
 use crate::config::conversation::{ConversationChoice, ConversationSettings, NotChosen};
-use crate::conversation::Conversation;
+use crate::conversation::{Conversation, EXIT_CONVERSATION_TOOL};
 use crate::facade::ActonAI;
 use crate::instructions::AnswerError;
+use crate::memory::{MEMORY_FORGET_TOOL, MEMORY_SAVE_TOOL, MEMORY_SEARCH_TOOL, MEMORY_UPDATE_TOOL};
 use crate::providers::{ProviderInfo, ProviderLocation};
 use crate::session::choices::{ChoiceMade, ChooseForConversation};
 use crate::session::sessions::Session;
+use crate::tools::builtins::{BuiltinTools, ACTIVATE_SKILL_TOOL, LIST_SKILLS_TOOL};
 
 /// How long the keeper gets for a look or a change. The files are small and
 /// on this machine.
@@ -74,10 +76,14 @@ impl AgentDesk {
         let mut said = vec![format!("This session runs as the agent {}.", agent.name)];
         // That nobody could look is no news: the chat has the agent whole.
         let now = self.look().await.unwrap_or_default();
-        let found = now.get(&agent.name);
-        if found.is_some_and(|found| found.differs_from(agent)) {
+        if let Some(found) = now.changed_since(agent) {
+            let takes = if found.standing.in_force() {
+                "takes it as it is now"
+            } else {
+                "shows it as it is now, and asks"
+            };
             said.push(format!(
-                "It has changed since. `--agent {}` takes it as it is now.",
+                "It has changed since. `--agent {}` {takes}.",
                 agent.name
             ));
         }
@@ -137,9 +143,6 @@ impl AgentDesk {
     }
 }
 
-/// What `/agent` takes for a chat that is to run as nobody in particular.
-const NOBODY: &str = "none";
-
 impl AgentDesk {
     /// Does what `/agent` was entered with, and returns what to say of it.
     /// `ask` puts a question to the person.
@@ -155,7 +158,7 @@ impl AgentDesk {
     {
         let told = match rest {
             "" => self.listed(chat, ai).await,
-            NOBODY => self.nobody(chat).await,
+            NO_AGENT => self.nobody(chat).await,
             name => self.runs_as(name, chat, ai, ask).await,
         };
         told.unwrap_or_else(|why| vec![format!("{why}.")])
@@ -166,30 +169,27 @@ impl AgentDesk {
         let settings = chat.view().settings;
         let current = settings.own.agent();
         let providers = ai.providers();
-        let names = now.iter().map(|found| found.agent.name.len());
-        let wide = names.max().unwrap_or_default();
         let mut lines: Vec<String> = Vec::new();
         for found in now.iter() {
             let agent = &found.agent;
             let is_current = current.is_some_and(|current| current.name == agent.name);
             let mark = if is_current { "●" } else { " " };
-            let mut about = vec![make_safe(&agent.description)];
+            let mut about = vec![format!("{mark} {}", agent.name)];
             if found.source == AgentSource::Project {
                 about.push("project".to_string());
             }
             if !found.standing.in_force() {
                 about.push("asks first".to_string());
             }
-            about.push(answers_on(agent, &providers));
-            lines.push(format!(
-                "{mark} {:<wide$}  {}",
-                agent.name,
-                about.join(" · ")
-            ));
+            // A line for each, set in under the name. What goes on in the
+            // next row is then no name either.
+            lines.push(about.join(" · "));
+            lines.push(format!("      {}", make_safe(&agent.description)));
+            lines.push(format!("      {}", answers_on(agent, &providers)));
         }
         if let Some(current) = current {
             lines.push(match now.get(&current.name) {
-                Some(found) if found.differs_from(current) => format!(
+                _ if now.changed_since(current).is_some() => format!(
                     "{name} has changed since this chat took it. /agent {name} takes it as it is \
                      now.",
                     name = current.name
@@ -360,6 +360,31 @@ pub(crate) fn tools_of(agent: &AgentFile) -> String {
         Some([]) => "no tools".to_string(),
         Some(tools) => make_safe(&tools.join(", ")),
     }
+}
+
+/// The tools `agent` names that are none of acton-ai's own, said in a line.
+/// Only a chat knows what its MCP servers bring.
+pub(crate) fn not_built_in(agent: &AgentFile) -> Option<String> {
+    let own = [
+        MEMORY_SAVE_TOOL,
+        MEMORY_SEARCH_TOOL,
+        MEMORY_UPDATE_TOOL,
+        MEMORY_FORGET_TOOL,
+        LIST_SKILLS_TOOL,
+        ACTIVATE_SKILL_TOOL,
+        SETTINGS_TOOL,
+        EXIT_CONVERSATION_TOOL,
+    ];
+    let own = [BuiltinTools::available(), own.to_vec()].concat();
+    let others = agent.tools.iter().flatten();
+    let others = others.filter(|tool| !own.contains(&tool.as_str()));
+    let others: Vec<_> = others.map(String::as_str).collect();
+    (!others.is_empty()).then(|| {
+        format!(
+            "Not among acton-ai's own tools, so only there when an MCP server brings it: {}.",
+            make_safe(&others.join(", "))
+        )
+    })
 }
 
 /// What the person agrees to with an agent, a line for each.

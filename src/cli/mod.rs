@@ -165,7 +165,8 @@ pub struct Cli {
     #[command(flatten)]
     pub overrides: ConfigOverrides,
 
-    /// Override the job or default LLM provider for this invocation.
+    /// Use this provider and not the default or the job's. For `agent new` and
+    /// `agent edit` it is the one the agent answers on.
     #[arg(long, global = true)]
     pub provider: Option<String>,
 

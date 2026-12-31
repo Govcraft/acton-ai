@@ -625,16 +625,17 @@ tools: [read_file, grep, glob]
 Name the line and the input that breaks it.
 ```
 
-- `provider` is the name of one of your providers, or `NAME/MODEL` for another model of it. It is never an address. An agent without a provider answers on the one the chat is on.
-- `tools` can only take tools away. Your approvals and tool rules count as in any chat. Without the line, the agent has every tool the chat has. The chat says when the agent names a tool that isn't there.
+- `name` can be anything but `none`, which `/agent` takes for no agent.
+- `provider` is the name of one of your providers, or `NAME/MODEL` for another model of it. It is never an address, and a file with one is refused. An agent without a provider answers on the one the chat is on.
+- `tools` can only take tools away. Your approvals and tool rules count as in any chat. Without the line, the agent has every tool the chat has. The chat says when the agent names a tool that isn't there, and `agent new`, `edit` and `show` name the tools that aren't acton-ai's own: those need an MCP server. The model is told only of tools the agent may use.
 - The instructions follow the chat's system prompt.
-- The chat stays with its agent when you open it again, also when the file has changed since. The chat says so, and `--agent` with the same name takes the file as it is now.
+- The chat stays with its agent when you open it again, also when the file has changed since. The chat says so each time it opens, and `--agent` with the same name takes the file as it is now. For a project's agent that asks you again first.
 - When the agent's provider isn't configured, the chat doesn't start on another one. It says which provider is missing.
-- `agent edit` never overwrites a change that somebody else made to the file in the meantime. It keeps what you wrote in a file and says where.
+- `agent edit` never overwrites a change that somebody else made to the file in the meantime. It keeps what you wrote in acton-ai's data folder and says where, also when your editor ends with an error, as Vim does with `:cq`.
 
 **In an open chat,** `/agent` lists the agents and marks the one that answers. `/agent reviewer` runs the chat as that one from your next message, and `/agent none` puts it back on what it was on before. The status row shows the agent's name before the model. (`/agents` is another command: it asks about the project's instruction files again.)
 
-**Where agents are kept.** Yours are in `~/.agents/agents`, and count in every project. A project's are in its `.agents/agents`, from the folder you are in up to the root of its checkout. `agent new --project` puts one there. When two have one name, yours is used and `agent list` names the other.
+**Where agents are kept.** Yours are in `~/.agents/agents`, and count in every project. A project's are in its `.agents/agents`, from the folder you are in up to the root of its checkout. `agent new --project` puts one there. You and a project can each have one of the same name. Yours is used then, and `agent list` names the other.
 
 **A project's agent asks first.** Somebody else may have written it. `chat --agent NAME` shows you its text, where it would send your chat and which tools it may use, and starts on your yes. The answer holds until the file changes. `chat -m` has nobody to ask and refuses it until then. One you make with `agent new --project` needs no further yes, and neither does a change you make with `agent edit` to one you agreed to.
 
