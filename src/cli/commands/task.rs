@@ -58,26 +58,28 @@ impl TaskArgs {
     }
 }
 
-/// What a task may use.
+/// What a task may use. A limit that is not named stays as it is.
 #[derive(Debug, clap::Args)]
 pub struct Budget {
     /// The most dollars it may cost, in place of what the project gives each
-    /// task.
+    /// task. A limit in tokens holds beside it.
     #[arg(long, value_name = "DOLLARS", value_parser = parse_dollars)]
     pub budget_usd: Option<f64>,
     /// The most tokens it may use, in place of what the project gives each
-    /// task.
+    /// task. A limit in dollars holds beside it.
     #[arg(long, value_name = "NUMBER", value_parser = clap::value_parser!(u64).range(1..))]
     pub budget_tokens: Option<u64>,
 }
 
 impl Budget {
-    fn allowance(&self) -> Option<Allowance> {
-        let budget = Allowance {
-            microusd: self.budget_usd.map(dollars_to_microusd),
-            tokens: self.budget_tokens,
-        };
-        (budget != Allowance::default()).then_some(budget)
+    /// The limits, with those of `now` where none was named. `None` when
+    /// neither was.
+    fn over(&self, now: Allowance) -> Option<Allowance> {
+        let (dollars, tokens) = (self.budget_usd, self.budget_tokens);
+        (dollars.is_some() || tokens.is_some()).then(|| Allowance {
+            microusd: dollars.map(dollars_to_microusd).or(now.microusd),
+            tokens: tokens.or(now.tokens),
+        })
     }
 }
 
@@ -166,7 +168,8 @@ pub enum TaskCommand {
         /// Its number, as `list` gives it.
         task: u32,
     },
-    /// Let a task use more or less than before.
+    /// Let a task use more or less than before. A limit that you don't name
+    /// stays as it is.
     Limit {
         /// Its number, as `list` gives it.
         task: u32,
@@ -230,7 +233,7 @@ impl Command<'_> {
                     agent: agent.clone(),
                     words: words.clone(),
                     writes: !read_only,
-                    budget: budget.allowance(),
+                    budget: budget.over(self.desk.project.project.task_budget),
                 };
                 let handed = self.desk.ask(hand_out).await?.result;
                 let task = handed.map_err(|why| self.refused(None, &why))?;
@@ -291,14 +294,15 @@ impl Command<'_> {
                 budget,
                 as_project,
             } => {
-                let budget = budget.allowance();
+                let number = *number;
+                let now = self.task(number).await?.spending.budget;
+                let budget = budget.over(now);
                 if budget.is_none() && !as_project {
                     return Err(CliError::request(
                         "say what it may use with --budget-usd or --budget-tokens, or give it \
                          what the project gives each task with --as-project",
                     ));
                 }
-                let number = *number;
                 let set = SetTaskBudget { number, budget };
                 self.say_of(number, self.desk.ask(set).await?.result)?;
                 let view = self.task(number).await?;

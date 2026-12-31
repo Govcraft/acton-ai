@@ -290,7 +290,6 @@ async fn a_task_waits_for_a_limit_that_the_person_raises() {
     for zero in [
         &["task", "new", "x", "--budget-tokens", "0"][..],
         &["task", "new", "x", "--budget-usd", "0"],
-        &["task", "limit", "1"],
     ] {
         let refused = place.refused(zero).await;
         assert!(refused.contains("budget"), "{refused}");
@@ -315,10 +314,44 @@ async fn a_task_waits_for_a_limit_that_the_person_raises() {
     let limit = ["task", "limit", "2", "--budget-usd", "1.50"];
     let limit = place.run(&limit).await;
     assert!(limit.contains("$0.00 of $1.50"), "{limit}");
+    let nothing = place.refused(&["task", "limit", "2"]).await;
+    assert!(nothing.contains("--budget-usd or"), "{nothing}");
     place.run(&["task", "rename", "2", "Look at milk"]).await;
     let shown = place.run(&["task", "show", "2"]).await;
     assert!(
         shown.contains("Task 2  Look at milk") && shown.contains("limit of its own: $1.50"),
         "{shown}"
     );
+}
+
+/// Naming one limit takes no other away.
+#[tokio::test]
+async fn a_limit_that_is_not_named_stays() {
+    let server = MockServer::start(vec![
+        Round::text("There is tea."),
+        Round::text("There is milk."),
+    ])
+    .await;
+    let place = place(&server);
+    let new = ["project", "new", "Shop", "--task-budget-tokens", "90000"];
+    place.run(&new).await;
+    let limits = async |task: &str| {
+        let shown = place.json(&["task", "show", task]).await;
+        (shown["budget_usd"].clone(), shown["budget_tokens"].clone())
+    };
+    // What the project gives each task, for one that is handed out.
+    let new = ["task", "new", "What is sold?", "--budget-usd", "2"];
+    place.run(&new).await;
+    assert_eq!(limits("1").await, (json!(2.0), json!(90000)));
+    // What the task has by then, whoever gave it.
+    let less = ["task", "limit", "1", "--budget-tokens", "50000"];
+    place.run(&less).await;
+    assert_eq!(limits("1").await, (json!(2.0), json!(50000)));
+    place.run(&["task", "new", "What else?"]).await;
+    place
+        .run(&["task", "limit", "2", "--budget-usd", "1"])
+        .await;
+    assert_eq!(limits("2").await, (json!(1.0), json!(90000)));
+    place.run(&["task", "limit", "2", "--as-project"]).await;
+    assert_eq!(limits("2").await, (Value::Null, json!(90000)));
 }

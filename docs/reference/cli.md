@@ -709,14 +709,14 @@ The project is the one about the folder you are in. `--project KEY`, before the 
 
 | Command | What it does |
 |---|---|
-| `task new "WORDS"` | Hands out work. `--agent NAME` says to whom, `--read-only` gives it no tool that changes files, and `--budget-usd` or `--budget-tokens` limits it in place of what the project gives each task |
+| `task new "WORDS"` | Hands out work. `--agent NAME` says to whom, `--read-only` gives it no tool that changes files, and `--budget-usd` or `--budget-tokens` limits it in place of what the project gives each task. The one you don't name stays what the project gives |
 | `task start N` | Begins one that could not begin, as when the project's limit was used up |
 | `task say N "WORDS"` | Tells the agent more. When its provider is another one by now, that is refused unless you add `--elsewhere` |
 | `task merge N` | Commits the change on the branch you are on, with the task's title or `--message`. `--as-edits` puts it in your files and leaves the commit to you |
 | `task keep N BRANCH` | Keeps the change as a branch |
 | `task throw-away N --force` | Deletes the change. Nothing brings it back |
 | `task close N` | Is done with a task that changed nothing |
-| `task limit N` | Lets it use more or less, or with `--as-project` what the project gives each |
+| `task limit N` | Lets it use more or less, with `--budget-usd`, `--budget-tokens` or both. The one you don't name stays as it is. `--as-project` gives it what the project gives each task |
 | `task rename N "TITLE"` | Gives it another title |
 
 - Edits of yours that are not committed stay as they are in a merge. Where your branch changed in the same places, nothing is merged and `task merge` says which files clash.
