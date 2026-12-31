@@ -330,6 +330,12 @@ impl Entry {
         }
     }
 
+    /// Whether somebody stops it and nothing else was decided about it yet.
+    fn only_lets_go(&self) -> bool {
+        let is_only_stopped = self.after.iter().all(|(how, _)| how.is_none());
+        self.now == TaskNow::Stopping && !self.after.is_empty() && is_only_stopped
+    }
+
     /// Has it wait for nothing any more, and says who waited for it.
     fn leaves_queue(&mut self) -> Vec<Asker> {
         self.is_queued = false;
@@ -1274,6 +1280,11 @@ fn end(
     let Some(entry) = actor.model.tasks.get_mut(&number) else {
         return said(actor, asker, Err(TaskError::NoSuchTask));
     };
+    if entry.only_lets_go() {
+        // A front end closes one that rests, and the person can decide about
+        // it in that moment.
+        return entry.after.push((how, asker));
+    }
     if let Some(why) = why_not(entry) {
         return said(actor, asker, Err(why));
     }
