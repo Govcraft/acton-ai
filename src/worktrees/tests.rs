@@ -861,7 +861,15 @@ async fn files_that_somebody_took_away_are_said_to_be_lost() {
     let text = std::fs::read_to_string(back.folder.join("short.txt"));
     assert_eq!(text.expect("there"), "by the agent\n");
     // It stays true: nobody can bring them back.
+    steps.look(&tree.id).await.expect("looked at");
+    steps.fold(&tree.id).await.expect("folded");
+    let back = steps.take_up(&tree.id).await.expect("taken up");
+    assert!(back.lost_files);
+
+    // Also from one that nobody works in any more.
+    let tree = shop.begin().await;
     steps.rest(&tree.id, 2).expect("it rests");
+    std::fs::remove_dir_all(&tree.top).expect("taken away");
     let back = steps.take_up(&tree.id).await.expect("taken up");
     assert!(back.lost_files);
 }
