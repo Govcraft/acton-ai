@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: The desktop app
+    url: https://github.com/Govcraft/acton-ai-desktop/issues
+    about: The window has a repository of its own.
+  - name: A security problem
+    url: https://github.com/Govcraft/acton-ai/security/advisories/new
+    about: Report it privately. SECURITY.md says what helps.

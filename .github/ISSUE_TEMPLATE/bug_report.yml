@@ -1,0 +1,42 @@
+name: Something is wrong
+description: The command or the library did something it should not, or did not do what it says.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please leave out keys, tokens and anything private. A configuration file, a run record and a log can each hold some.
+  - type: textarea
+    id: happened
+    attributes:
+      label: What happened, and what you expected
+      description: The exact words of the error help.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: How to see it again
+      description: The command you ran, or a small program that shows it, with the part of your configuration that matters.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: What `acton-ai --version` prints, or the version of the crate.
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: System
+      placeholder: Ubuntu 24.04, or macOS 15 on an M2
+    validations:
+      required: true
+  - type: input
+    id: model
+    attributes:
+      label: Provider and model
+      description: If a model was answering.
+      placeholder: Ollama, qwen3:4b-instruct

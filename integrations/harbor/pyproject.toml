@@ -4,7 +4,7 @@ version = "0.1.0"
 description = "Run acton-ai as an agent in Harbor"
 readme = "README.md"
 requires-python = ">=3.12"
-license = "MIT OR Apache-2.0"
+license = "MIT"
 dependencies = ["harbor>=0.31", "litellm"]
 
 [project.optional-dependencies]

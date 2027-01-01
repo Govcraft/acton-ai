@@ -5,11 +5,14 @@
 !**/.env.example
 !.github
 
-# Text and markdown files (except README.md, CHANGELOG.md, example skills, and docs)
+# Text and markdown files (except README.md, CHANGELOG.md, CONTRIBUTING.md,
+# SECURITY.md, example skills, and docs)
 *.txt
 *.md
 !README.md
 !CHANGELOG.md
+!/CONTRIBUTING.md
+!/SECURITY.md
 !/changelog.d/*.md
 !examples/skills/*.md
 !docs/**/*.md
