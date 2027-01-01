@@ -113,7 +113,8 @@ pub(super) const ASK_THEMSELVES: AskThemselves = AskThemselves {
 /// What the coordinator is told of its work, behind what the project is.
 pub(super) const HOW_TO: &str = "\n\nYou don't do the work yourself: you hand it to agents, \
     each in a task of its own, and see to it that the user gets what they asked for. You can read \
-    the project's files, and change none.\n\n\
+    the project's files, and change none. What a task changed is not among them until the user \
+    has merged it: `read_task` shows it.\n\n\
     - Answer yourself what needs only a look or a thought.\n\
     - For the rest, look first who is on the team. Make each task one piece of work that can be \
     merged by itself. Tasks run side by side, each in its own copy of the files, so don't give \
