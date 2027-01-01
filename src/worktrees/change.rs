@@ -131,13 +131,23 @@ impl Change {
 
 /// Something new in a worktree that is no part of the change, by its way from
 /// the top.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub enum LeftOut {
     /// A folder that the agent made a repository of its own.
     Repository(PathBuf),
     /// A file that is too large to keep in git.
     TooLarge(PathBuf),
+}
+
+impl LeftOut {
+    /// Its way from the top.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        match self {
+            Self::Repository(path) | Self::TooLarge(path) => path,
+        }
+    }
 }
 
 /// Where a change would go.
@@ -221,6 +231,19 @@ pub enum WorktreeError {
     /// A merge was cut off, and what it left can't be put in order yet. Holds
     /// why. Until that works nothing is merged, made or thrown away.
     CutOffMerge(String),
+    /// The agent's change is out of the worktree for a moment, because a
+    /// command runs without it: [`TakeChangeOut`](super::TakeChangeOut).
+    ChangeIsOut,
+    /// The agent's change was taken out of the worktree and could not be put
+    /// back. Nothing is done with the worktree until that works, which every
+    /// step tries again. Git has the files in `commit`.
+    NotPutBack {
+        /// The commit with what the agent had changed. Git keeps it for as
+        /// long as the worktree is there.
+        commit: String,
+        /// What was in the way.
+        why: String,
+    },
     /// A step failed. Holds what to tell the person.
     Failed(String),
 }
@@ -332,6 +355,14 @@ impl std::fmt::Display for WorktreeError {
             Self::CutOffMerge(why) => {
                 write!(f, "a merge that was cut off can't be put in order: {why}")
             }
+            Self::ChangeIsOut => {
+                f.write_str("a command runs in the worktree without the change at the moment")
+            }
+            Self::NotPutBack { commit, why } => write!(
+                f,
+                "the agent's files were set aside and could not be put back: {why}. Git has them \
+                 in the commit {commit}"
+            ),
             Self::Failed(why) => f.write_str(why),
         }
     }

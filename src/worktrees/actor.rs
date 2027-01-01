@@ -6,7 +6,7 @@
 //! the command can work on one repository at once. And it first puts in
 //! order what a program that was killed left behind.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::fs::TryLockError;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -14,8 +14,9 @@ use std::time::{Duration, Instant};
 
 use acton_reactive::prelude::*;
 
+use super::aside::Out;
 use super::change::{
-    BeganWith, Change, FileDiff, MergeAs, Merged, NotKept, NotMade, NotMerged, Worktree,
+    BeganWith, Change, FileDiff, LeftOut, MergeAs, Merged, NotKept, NotMade, NotMerged, Worktree,
     WorktreeError,
 };
 use super::from::Gone;
@@ -344,6 +345,61 @@ impl Request for ThrowAway {
     type Response = ThrownAway;
 }
 
+/// Takes the agent's change out of its worktree for a while, so that the files
+/// are those that it began with. It is for running a command once without the
+/// change, in the folder that has what git ignores: installed packages, and
+/// what was built.
+///
+/// Send it when nobody works in the worktree, and [`PutChangeBack`] however
+/// the command ends, also when the person stops it. Until then every other
+/// step with the worktree says [`WorktreeError::ChangeIsOut`], in other
+/// programs too.
+///
+/// Git has the change meanwhile. When this program is killed, the next
+/// [`Worktrees`] for the folder puts it back before anything else.
+#[acton_message]
+pub struct TakeChangeOut {
+    /// Which one.
+    pub worktree: WorktreeId,
+}
+
+/// Reply to [`TakeChangeOut`].
+#[acton_message]
+pub struct ChangeTakenOut {
+    /// Why the change is still in the worktree, if it is. It is then as it
+    /// was, unless this is [`WorktreeError::NotPutBack`].
+    pub result: Result<(), WorktreeError>,
+}
+
+impl Request for TakeChangeOut {
+    type Response = ChangeTakenOut;
+}
+
+/// Puts the change back that [`TakeChangeOut`] took out, and compares what is
+/// there with what git has of it.
+///
+/// What came meanwhile is taken away. Files that git ignores stay as the
+/// command left them. Files that come back have the time of now, so that what
+/// was built from others is built again. To a worktree whose change is in it,
+/// this does nothing.
+#[acton_message]
+pub struct PutChangeBack {
+    /// Which one.
+    pub worktree: WorktreeId,
+}
+
+/// Reply to [`PutChangeBack`].
+#[acton_message]
+pub struct ChangePutBack {
+    /// What was new in the worktree, in no commit, and is gone: the command
+    /// took it away. Mostly none. An error says why the change is not back.
+    pub result: Result<Vec<LeftOut>, WorktreeError>,
+}
+
+impl Request for PutChangeBack {
+    type Response = ChangePutBack;
+}
+
 /// Asks which worktrees there are.
 #[acton_message]
 pub struct ListWorktrees {
@@ -400,6 +456,8 @@ struct TidyDue;
 struct StepDone {
     answer: Option<(OutboundEnvelope, Said)>,
     settled: Vec<MergeSettled>,
+    /// A change that it took out.
+    took_out: Option<(WorktreeId, Arc<Out>)>,
     /// The worktrees after it, where the step came so far.
     now: Option<(PathBuf, Vec<Worktree>)>,
 }
@@ -417,6 +475,9 @@ enum Asked {
     Merge(MergeChange),
     Keep(KeepAsBranch),
     Throw(ThrowAway),
+    TakeOut(TakeChangeOut),
+    /// With the lock, where this program took the change out.
+    PutBack(PutChangeBack, Option<Arc<Out>>),
     List(ListWorktrees),
     Tidy,
 }
@@ -433,6 +494,8 @@ enum Said {
     Merged(ChangeMerged),
     Kept(BranchKept),
     Thrown(ThrownAway),
+    TakenOut(ChangeTakenOut),
+    PutBack(ChangePutBack),
     Listed(WorktreesListed),
     Tidied,
 }
@@ -464,6 +527,9 @@ pub struct Worktrees {
     now: Vec<Worktree>,
     waiting: VecDeque<(Asked, Option<OutboundEnvelope>)>,
     is_at_work: bool,
+    /// The changes that are out of their worktrees. Whoever holds these has
+    /// to put them back, and when this actor ends, others may.
+    out: HashMap<WorktreeId, Arc<Out>>,
 }
 
 impl Worktrees {
@@ -513,6 +579,14 @@ impl Worktrees {
                 let asked = Asked::Throw(ctx.message().clone());
                 take(actor, asked, Some(ctx.reply_envelope()));
             })
+            .mutate_on_sync::<TakeChangeOut>(|actor, ctx| {
+                let asked = Asked::TakeOut(ctx.message().clone());
+                take(actor, asked, Some(ctx.reply_envelope()));
+            })
+            .mutate_on_sync::<PutChangeBack>(|actor, ctx| {
+                let asked = Asked::PutBack(ctx.message().clone(), None);
+                take(actor, asked, Some(ctx.reply_envelope()));
+            })
             .mutate_on_sync::<ListWorktrees>(|actor, ctx| {
                 let asked = Asked::List(ctx.message().clone());
                 take(actor, asked, Some(ctx.reply_envelope()));
@@ -525,8 +599,10 @@ impl Worktrees {
                 let StepDone {
                     answer,
                     settled,
+                    took_out,
                     now,
                 } = ctx.message().clone();
+                actor.model.out.extend(took_out);
                 let news = now.filter(|(_, now)| *now != actor.model.now);
                 if let Some((_, now)) = &news {
                     actor.model.now.clone_from(now);
@@ -564,6 +640,8 @@ async fn tell_asker(asker: &OutboundEnvelope, said: Said) {
         Said::Merged(merged) => tell::the_asker(asker, merged).await,
         Said::Kept(kept) => tell::the_asker(asker, kept).await,
         Said::Thrown(thrown) => tell::the_asker(asker, thrown).await,
+        Said::TakenOut(taken) => tell::the_asker(asker, taken).await,
+        Said::PutBack(back) => tell::the_asker(asker, back).await,
         Said::Listed(listed) => tell::the_asker(asker, listed).await,
         Said::Tidied => {}
     }
@@ -587,18 +665,22 @@ fn go_on(actor: &mut ManagedActor<Started, Worktrees>) {
     let Some(config) = model.config.clone() else {
         return;
     };
-    let Some((asked, asker)) = model.waiting.pop_front() else {
+    let Some((mut asked, asker)) = model.waiting.pop_front() else {
         return;
     };
+    if let Asked::PutBack(PutChangeBack { worktree }, held) = &mut asked {
+        *held = model.out.remove(worktree);
+    }
     model.is_at_work = true;
     let me = actor.handle().clone();
     actor.handle().tracker().spawn(async move {
-        let mut settled = Vec::new();
-        let (said, now) = config.step(asked, &mut settled).await;
+        let (mut settled, mut took_out) = (Vec::new(), None);
+        let (said, now) = config.step(asked, &mut settled, &mut took_out).await;
         let answer = asker.map(|asker| (asker, said));
         let done = StepDone {
             answer,
             settled,
+            took_out,
             now,
         };
         tell::while_running(&me, done).await;
@@ -610,7 +692,12 @@ impl Asked {
     const fn needs_order(&self) -> bool {
         matches!(
             self,
-            Self::Make(_) | Self::MakeFrom(_) | Self::Merge(_) | Self::Keep(_) | Self::Throw(_)
+            Self::Make(_)
+                | Self::MakeFrom(_)
+                | Self::Merge(_)
+                | Self::Keep(_)
+                | Self::Throw(_)
+                | Self::TakeOut(_)
         )
     }
 
@@ -642,6 +729,12 @@ impl Asked {
             Self::Throw(_) => Said::Thrown(ThrownAway {
                 result: Err(why.into()),
             }),
+            Self::TakeOut(_) => Said::TakenOut(ChangeTakenOut {
+                result: Err(why.into()),
+            }),
+            Self::PutBack(..) => Said::PutBack(ChangePutBack {
+                result: Err(why.into()),
+            }),
             Self::List(_) => Said::Listed(WorktreesListed {
                 result: match why {
                     NotMade::Failed(error) => Err(error),
@@ -659,6 +752,7 @@ impl WorktreesConfig {
         &self,
         asked: Asked,
         settled: &mut Vec<MergeSettled>,
+        took_out: &mut Option<(WorktreeId, Arc<Out>)>,
     ) -> (Said, Option<(PathBuf, Vec<Worktree>)>) {
         let steps = match Steps::over(&self.folder, &self.all, &self.closed).await {
             Ok(steps) => steps,
@@ -672,7 +766,7 @@ impl WorktreesConfig {
             // The next merge would write over what is written down of this
             // one, and a worktree would begin with half of it.
             Err(why) if asked.needs_order() => asked.refused(why.into()),
-            unsettled => self.do_it(&steps, asked, unsettled).await,
+            unsettled => self.do_it(&steps, asked, unsettled, took_out).await,
         };
         let now = steps.list(false).await.ok();
         (said, now.map(|now| (steps.theirs.top.clone(), now)))
@@ -684,6 +778,7 @@ impl WorktreesConfig {
         steps: &Steps,
         asked: Asked,
         unsettled: Result<(), WorktreeError>,
+        took_out: &mut Option<(WorktreeId, Arc<Out>)>,
     ) -> Said {
         match asked {
             Asked::Make(MakeWorktree { made_for }) => Said::Made(WorktreeMade {
@@ -732,6 +827,17 @@ impl WorktreesConfig {
             }),
             Asked::Throw(throw) => Said::Thrown(ThrownAway {
                 result: throw_away(steps, &throw).await,
+            }),
+            Asked::TakeOut(TakeChangeOut { worktree }) => Said::TakenOut(ChangeTakenOut {
+                result: steps.take_out(&worktree).await.map(|out| {
+                    *took_out = Some((worktree, Arc::new(out)));
+                }),
+            }),
+            Asked::PutBack(PutChangeBack { worktree }, held) => Said::PutBack(ChangePutBack {
+                result: match held {
+                    Some(out) => steps.bring_back(&worktree, &out).await,
+                    None => steps.in_one_piece(&worktree).await,
+                },
             }),
             Asked::List(ListWorktrees { with_room }) => Said::Listed(WorktreesListed {
                 result: steps.list(with_room).await,
@@ -824,6 +930,8 @@ async fn throw_away(steps: &Steps, throw: &ThrowAway) -> Result<(), WorktreeErro
     let mut about = match (steps.look(&throw.worktree).await, &throw.change) {
         (Ok(looked), Some(seen)) if looked.id == *seen => looked.about,
         (Ok(_), _) => return Err(WorktreeError::ChangedSince),
+        // Somebody runs a command in it. What can't be put back is no reason.
+        (Err(why @ WorktreeError::ChangeIsOut), _) => return Err(why),
         (Err(_), None) => steps.about(&throw.worktree)?,
         (Err(why), Some(_)) => return Err(why),
     };
@@ -862,6 +970,13 @@ impl Steps {
                         tracing::warn!(id = %about.id, %error, "a merge waits to be settled");
                         unsettled = Err(WorktreeError::CutOffMerge(error.to_string()));
                     }
+                }
+                continue;
+            }
+            if about.aside.is_some() && is_there(&about) {
+                match self.in_one_piece(&about.id).await {
+                    Ok(_) | Err(WorktreeError::ChangeIsOut) => {}
+                    Err(error) => tracing::warn!(id = %about.id, %error, "a change is not back"),
                 }
                 continue;
             }

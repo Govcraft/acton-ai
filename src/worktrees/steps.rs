@@ -49,6 +49,12 @@ pub(super) enum Cut {
     BranchMoved,
     FilesGoing,
     FilesComing,
+    #[cfg(test)]
+    AsideNoted,
+    #[cfg(test)]
+    AsideGoing,
+    #[cfg(test)]
+    AsideComing,
 }
 
 /// What a look found, by git's names for it.
@@ -170,6 +176,7 @@ impl Steps {
             lost_files: false,
             rests_since: None,
             goes: false,
+            aside: None,
         }
     }
 
@@ -185,7 +192,7 @@ impl Steps {
             head.to_string()
         } else {
             let message = "Uncommitted files, as an agent found them";
-            commit(&self.theirs, &tree, head, message).await?
+            commit(&self.theirs, &tree, &[head], message).await?
         };
         self.fill_with(about, start, left_out).await
     }
@@ -249,6 +256,7 @@ impl Steps {
     /// Gives a worktree that lost its files its files back, and has it in
     /// use.
     pub(super) async fn take_up(&self, id: &WorktreeId) -> Result<Worktree, WorktreeError> {
+        self.in_one_piece(id).await?;
         let mut about = self.about(id)?;
         let start = about.start.clone().ok_or(WorktreeError::NoSuchWorktree)?;
         if !self.has_files(&about) {
@@ -344,6 +352,7 @@ impl Steps {
 
     /// Finds what is in the worktree now, and has git hold on to it.
     pub(super) async fn look(&self, id: &WorktreeId) -> Result<Looked, WorktreeError> {
+        self.in_one_piece(id).await?;
         let (mut about, began) = self.in_order(id).await?;
         let Some(start) = about.start.clone() else {
             return Err(WorktreeError::NoSuchWorktree);
@@ -367,7 +376,7 @@ impl Steps {
             (Some(change), Some(was)) if was == tree => change.clone(),
             _ => {
                 let message = "What an agent changed";
-                let change = commit(&self.theirs, &tree, &start, message).await?;
+                let change = commit(&self.theirs, &tree, &[&start], message).await?;
                 about.change = Some(change.clone());
                 self.place.save(&about)?;
                 change
@@ -886,10 +895,13 @@ impl Index {
 pub(super) async fn commit(
     checkout: &Checkout,
     tree: &str,
-    parent: &str,
+    parents: &[&str],
     message: &str,
 ) -> Result<String, GitFailed> {
-    let mut git = checkout.git(["commit-tree", tree, "-p", parent]);
+    let mut git = checkout.git(["commit-tree", tree]);
+    for parent in parents {
+        git = git.arg("-p").arg(parent);
+    }
     for who in ["AUTHOR", "COMMITTER"] {
         git = git
             .env(&format!("GIT_{who}_NAME"), "acton-ai")
@@ -910,7 +922,7 @@ pub(super) struct Files {
 
 /// Adds what is new and changed in `checkout` to the index at `index`,
 /// without what is `closed` and what can't be added, which it returns.
-async fn add_all(
+pub(super) async fn add_all(
     checkout: &Checkout,
     index: &Path,
     closed: &[PathBuf],

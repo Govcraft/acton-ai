@@ -222,7 +222,8 @@ impl Steps {
         let now = async {
             let about = self.about(&after.id)?;
             let start = about.start.clone().unwrap_or_else(|| after.start.clone());
-            let tree = match self.has_files(&about) {
+            // While the change is out of it, the files are not the agent's.
+            let tree = match self.has_files(&about) && about.aside.is_none() {
                 true => self.agents_files(&about, &start).await?.0,
                 false => self.tree_of(&about.change.unwrap_or(start)).await?,
             };
