@@ -227,8 +227,12 @@ impl Way {
                     "state": "It begins as soon as there is a place for it. You hear when it has \
                               answered, so don't wait or look for it.",
                 });
+                // It has begun, whether or not the others can be named.
                 let not_merged = match tool {
-                    super::START_TASK_TOOL => not_seen_by(&task, &self.view().await?),
+                    super::START_TASK_TOOL => {
+                        let view = self.view().await;
+                        view.map_or_else(|_| Vec::new(), |view| not_seen_by(&task, &view))
+                    }
                     _ => Vec::new(),
                 };
                 if !not_merged.is_empty() {

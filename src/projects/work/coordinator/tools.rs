@@ -120,8 +120,9 @@ impl Kind {
                 "Gives an agent a task of its own, beside the others. It knows the project's \
                  instructions and nothing of this conversation, so say all that it needs. Nor does \
                  it see what other tasks changed before the user has merged that: to finish or \
-                 put right the work of a task, use `tell_task` with that one. It returns at once, and you hear when the agent has answered. The user merges what \
-                 it changed: you can't."
+                 put right the work of a task, use `tell_task` with that one. It returns at once, \
+                 and you hear when the agent has answered. The user merges what it changed: you \
+                 can't."
             }
             Self::TellTask => {
                 "Tells the agent of a task more, so that it goes on with what it knows and has \

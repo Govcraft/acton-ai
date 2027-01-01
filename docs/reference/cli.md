@@ -2040,7 +2040,9 @@ and in the tasks of a project, and 10 in `run-job`, `eval`, `heartbeat` and
 `serve`. When a chat or a task reaches it, what it did is kept, and it goes on
 when you write to it. `/retry` does that as well. Change it with
 `max_tool_rounds` under `[defaults]`, which counts for all of them, or with
-`/settings rounds 400`.
+`/settings rounds 400`. `eval chat` gives a kept turn as many rounds as the chat
+does. A baseline made before version 0.45 had 10, so a case that failed there
+only for want of rounds can pass now.
 
 In `eval` results, a trial stopped for repeating itself has `error.kind` set to
 `no_progress`. In the interactive chat the turn ends with the message and the

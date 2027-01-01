@@ -12,6 +12,7 @@ use super::error::{AnswerFileHolds, JobError, JobErrorKind};
 use crate::config::{ActonAIConfig, JobConfig};
 use crate::extract::{AnswerSpec, StructuredSpec};
 use crate::llm::SamplingParams;
+use crate::prompt::CHAT_MAX_TOOL_ROUNDS;
 use crate::tools::builtins::{BuiltinTools, CHANGES_BY_THE_DAY};
 
 /// The job name that stands for the interactive chat, where the config
@@ -113,6 +114,9 @@ pub(crate) struct Rules {
     pub(crate) answer: Option<AnswerSpec>,
     /// The most tool rounds, when the job or the run says.
     pub(crate) max_rounds: Option<usize>,
+    /// The most when the configuration doesn't say either, where that is not
+    /// the library's own.
+    pub(crate) rounds_unless_set: Option<usize>,
     /// Which of the tools whose [answers change from day to
     /// day](CHANGES_BY_THE_DAY) the job named, and so has.
     pub(crate) names_live: Vec<&'static str>,
@@ -138,6 +142,7 @@ impl Rules {
         date: bool,
     ) -> Result<Self, JobError> {
         let job = definition(config, name)?;
+        let is_the_chat = name == CHAT_JOB && !names_a_job(config, name);
         let answer = match over.answer.or_else(|| own_answer_file(&job, folder)) {
             Some(file) => Some(file.read().await?),
             None => None,
@@ -192,6 +197,9 @@ impl Rules {
             tools,
             answer,
             max_rounds: over.max_rounds.or(job.max_tool_rounds),
+            // A turn of a chat that was kept as a case gets as far as it did
+            // there.
+            rounds_unless_set: is_the_chat.then_some(CHAT_MAX_TOOL_ROUNDS),
             names_live,
             template: job.message_template,
         })
@@ -210,6 +218,12 @@ impl Rules {
             None => input.map(str::to_string),
         }
     }
+}
+
+/// Whether the configuration has a job called `name`.
+fn names_a_job(config: &ActonAIConfig, name: &str) -> bool {
+    let jobs = config.jobs.as_ref();
+    jobs.is_some_and(|jobs| jobs.contains_key(name))
 }
 
 /// The definition of the job `name`.
@@ -563,5 +577,8 @@ mod tests {
             crate::conversation::DEFAULT_SYSTEM_PROMPT
         );
         assert_eq!(chat.tools, None);
+        assert_eq!(chat.rounds_unless_set, Some(CHAT_MAX_TOOL_ROUNDS));
+        let it = settled(&mut config, "it").await.expect("it settles");
+        assert_eq!(it.rounds_unless_set, None);
     }
 }
