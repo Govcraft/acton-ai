@@ -219,13 +219,28 @@ impl Way {
         // As long as a person takes to answer.
         let handed = self.work.ask_with_timeout(wish, PERSON_REPLY).await;
         match handed.map_err(|error| error.to_string())?.result {
-            Ok(task) => Ok(json!({
-                "task": task.number,
-                "agent": task.agent,
-                "provider": task.provider,
-                "state": "It begins as soon as there is a place for it. You hear when it has \
-                          answered, so don't wait or look for it.",
-            })),
+            Ok(task) => {
+                let mut says = json!({
+                    "task": task.number,
+                    "agent": task.agent,
+                    "provider": task.provider,
+                    "state": "It begins as soon as there is a place for it. You hear when it has \
+                              answered, so don't wait or look for it.",
+                });
+                let not_merged = match tool {
+                    super::START_TASK_TOOL => not_seen_by(&task, &self.view().await?),
+                    _ => Vec::new(),
+                };
+                if !not_merged.is_empty() {
+                    says["does_not_see"] = json!({
+                        "tasks": not_merged,
+                        "because": "What these change is not merged, so its copy of the files \
+                                    doesn't have it. If it needs that, the user merges first, or \
+                                    `tell_task` gives the work to the one that has it.",
+                    });
+                }
+                Ok(says)
+            }
             Err(TaskError::SaidNo { words: Some(words) }) => {
                 Ok(Value::from(declined_saying(tool, &words)))
             }
@@ -300,6 +315,17 @@ impl Way {
         }
         text
     }
+}
+
+/// The tasks whose changes `task` begins without, by number and title.
+fn not_seen_by(task: &Task, view: &ProjectView) -> Vec<Value> {
+    let others = view.tasks.iter().map(|one| one.task.as_ref());
+    let others = others.filter(|other| {
+        // One that waits has no worktree yet, and nothing changed.
+        other.number != task.number && other.worktree.is_some() && !other.stage.is_over()
+    });
+    let named = others.map(|other| json!({ "task": other.number, "title": other.title }));
+    named.collect()
 }
 
 fn files_of(change: &Change) -> Value {

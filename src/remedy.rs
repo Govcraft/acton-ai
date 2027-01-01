@@ -82,6 +82,14 @@ pub enum Remedy {
         /// configuration.
         setting: Vec<String>,
     },
+    /// Let a turn take more rounds of tool calls before it is stopped. What
+    /// it did in a chat is kept, so that sending the message again goes on
+    /// with it.
+    AllowMoreRounds {
+        /// The setting that holds the limit, as the steps of its key in the
+        /// configuration.
+        setting: Vec<String>,
+    },
     /// Go on with another model.
     PickModel {
         /// The provider of the model that cannot be used, by its configured
@@ -182,6 +190,9 @@ impl ActonAIError {
             }),
             ActonAIErrorKind::ProviderError { remedy, .. } => remedy.clone(),
             ActonAIErrorKind::NoProgress { .. } => Some(Remedy::SayItDifferently),
+            ActonAIErrorKind::ToolRoundsExceeded { .. } => Some(Remedy::AllowMoreRounds {
+                setting: ["defaults", "max_tool_rounds"].map(String::from).to_vec(),
+            }),
             _ => None,
         }
     }
@@ -223,6 +234,12 @@ mod tests {
                 },
             ),
             (
+                ActonAIError::tool_rounds_exceeded(3),
+                Remedy::AllowMoreRounds {
+                    setting: ["defaults", "max_tool_rounds"].map(String::from).to_vec(),
+                },
+            ),
+            (
                 ActonAIError::provider_error("the key was refused").with_remedy(add_key("main")),
                 add_key("main"),
             ),
@@ -259,7 +276,6 @@ mod tests {
             ActonAIError::provider_error("no idea"),
             ActonAIError::configuration("providers.main.model", "is empty"),
             ActonAIError::turn_cancelled(),
-            ActonAIError::tool_rounds_exceeded(3),
         ] {
             assert_eq!(error.remedies(), [], "{error}");
         }

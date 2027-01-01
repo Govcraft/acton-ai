@@ -414,6 +414,12 @@ fn said_beside(remedies: &[Remedy], program: &str) -> Option<String> {
     });
     remedies.iter().find_map(|remedy| match remedy {
         Remedy::SignIn { .. } => Some(sign_in_with(program)),
+        Remedy::AllowMoreRounds { setting } => setting.split_last().map(|(name, table)| {
+            format!(
+                "`{name}` under [{}] in acton-ai.toml sets the limit",
+                crate::config::written_key(table)
+            )
+        }),
         Remedy::SayItDifferently => {
             let mut said = "the model was stuck, so sending the same request again is likely to \
                             end the same way: say what to try instead, or use a stronger model"

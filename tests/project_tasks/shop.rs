@@ -14,7 +14,7 @@ use acton_ai::agents::{
     AgentFile, AgentFolders, AgentKeeper, LookAtAgents, SaveAgent, SaveAgentTo,
 };
 use acton_ai::agreements::Agreements;
-use acton_ai::config::{ActonAIConfig, SandboxFileConfig};
+use acton_ai::config::{ActonAIConfig, ActonAIDefaults, SandboxFileConfig};
 use acton_ai::instructions::InstructionFilesConfig;
 use acton_ai::memory::{InitMemoryStore, MemoryStore, PersistenceConfig};
 use acton_ai::prelude::*;
@@ -33,7 +33,7 @@ use tokio::time::timeout;
 pub const PATIENCE: Duration = Duration::from_secs(30);
 
 /// Does what the last thing it was told says: `write FILE TEXT`,
-/// `run COMMAND`, `spend TOKENS`, `wait`, `call TOOL {ARGUMENTS}`, `held WORDS`,
+/// `run COMMAND`, `count ROUNDS`, `spend TOKENS`, `wait`, `call TOOL {ARGUMENTS}`, `held WORDS`,
 /// or anything to say yes to.
 #[derive(Debug)]
 pub struct Model {
@@ -90,6 +90,11 @@ impl LLMClient for Model {
         let text = messages[told].text();
         let words = text.lines().last().unwrap_or_default().trim();
         let mut came = messages[told..].iter();
+        // By its last call: a long turn drops its first ones.
+        let mut called = came.clone().rev().filter_map(|one| one.tool_calls.as_ref());
+        let last = called.find_map(|calls| calls.first()?.arguments["expression"].as_str());
+        let last = last.and_then(|sum| sum.split(' ').next()?.parse().ok());
+        let rounds = last.map_or(0, |last: usize| last + 1);
         let came = came.rfind(|message| message.role == MessageRole::Tool);
         let calls = |name: &str, arguments| {
             let call = ToolCall {
@@ -99,6 +104,14 @@ impl LLMClient for Model {
             };
             LLMClientResponse::new("", StopReason::ToolUse).with_tool_calls(vec![call])
         };
+        let most = words
+            .strip_prefix("count ")
+            .and_then(|most| most.parse().ok());
+        if most.is_some_and(|most: usize| rounds < most) {
+            // Another one each time, so that it doesn't repeat itself.
+            let sum = json!({ "expression": format!("{rounds} + 1") });
+            return Ok(calls("calculate", sum));
+        }
         if let Some(came) = came {
             let said = format!("It said: {}", came.text());
             return Ok(LLMClientResponse::new(said, StopReason::EndTurn));
@@ -141,6 +154,8 @@ pub struct Machine {
     pub model: Arc<Model>,
     /// Has who looks for the agents wait.
     pub slow: Option<Arc<Slow>>,
+    /// The person's own `max_tool_rounds`.
+    pub rounds: Option<usize>,
 }
 
 /// How long a look for the agents takes.
@@ -227,6 +242,7 @@ impl Machine {
             dir: tempfile::tempdir().expect("a folder"),
             model: Arc::default(),
             slow: None,
+            rounds: None,
         };
         std::fs::create_dir(this.shop()).expect("made");
         std::fs::write(this.shop().join("shop.txt"), "tea\n").expect("written");
@@ -264,8 +280,20 @@ impl Machine {
                     .provider_client("near", near, model.clone())
             }
         };
+        let defaults = self
+            .rounds
+            .map(|rounds| ActonAIDefaults::new().with_max_tool_rounds(rounds));
         let ai = adds(ActonAI::builder().app_name("project-tasks")).default_provider("mine");
-        let ai = ai.launch().await.expect("it launches");
+        // Both go by the person's one configuration.
+        let ai = ai.apply_config(ActonAIConfig {
+            defaults: defaults.clone(),
+            ..ActonAIConfig::default()
+        });
+        let ai = ai
+            .expect("it is applied")
+            .launch()
+            .await
+            .expect("it launches");
         let mut runtime = ai.runtime().clone();
         let store = MemoryStore::spawn(&mut runtime).await;
         let config = PersistenceConfig::new(root.join("sessions.db").to_string_lossy());
@@ -305,6 +333,7 @@ impl Machine {
                 enabled: Some(false),
                 ..SandboxFileConfig::default()
             }),
+            defaults,
             ..ActonAIConfig::default()
         };
         let agents = match self.slow.clone() {

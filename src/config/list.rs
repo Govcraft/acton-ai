@@ -321,6 +321,9 @@ pub(crate) struct LimitsLive {
     pub(crate) repeated_rounds: bool,
     /// Each provider's reasoning effort and temperature.
     pub(crate) sampling: bool,
+    /// How many rounds a turn may take when neither the configuration nor
+    /// the program says. `None` is the library's own default.
+    pub(crate) tool_rounds_unless_set: Option<usize>,
 }
 
 impl LimitsLive {
@@ -332,7 +335,14 @@ impl LimitsLive {
             tool_rounds: self.tool_rounds || other.tool_rounds,
             repeated_rounds: self.repeated_rounds || other.repeated_rounds,
             sampling: self.sampling || other.sampling,
+            tool_rounds_unless_set: self.tool_rounds_unless_set.or(other.tool_rounds_unless_set),
         }
+    }
+
+    /// How many rounds a turn may take when nobody said.
+    pub(crate) fn rounds_unless_set(self) -> usize {
+        self.tool_rounds_unless_set
+            .unwrap_or(crate::prompt::DEFAULT_MAX_TOOL_ROUNDS)
     }
 }
 
@@ -679,7 +689,7 @@ pub(crate) fn repeats(rounds: u64) -> String {
 
 impl What {
     /// The value in effect when the configuration says `set`.
-    fn effective(self, set: Option<&toml::Value>) -> Option<toml::Value> {
+    fn effective(self, set: Option<&toml::Value>, limits: LimitsLive) -> Option<toml::Value> {
         match (self, set) {
             (_, Some(value)) => Some(value.clone()),
             (
@@ -702,7 +712,7 @@ impl What {
                     .map_or(toml::Value::Integer(i64::MAX), toml::Value::Integer),
             ),
             (Self::ToolRounds, None) => Some(
-                i64::try_from(crate::prompt::DEFAULT_MAX_TOOL_ROUNDS)
+                i64::try_from(limits.rounds_unless_set())
                     .map_or(toml::Value::Integer(i64::MAX), toml::Value::Integer),
             ),
             (Self::RepeatedRounds, None) => Some(
@@ -823,7 +833,7 @@ impl Facts<'_> {
         }
         let (now, then) = (lookup(self.held, key), lookup(file, key));
         (now != then).then(|| {
-            let value = what.effective(then);
+            let value = what.effective(then, self.limits_live);
             NextValue {
                 shown: what.shown(value.as_ref()),
                 value,
@@ -844,7 +854,7 @@ impl Facts<'_> {
     ) -> SettingEntry {
         let what = described.what;
         let source = self.source(&key);
-        let value = what.effective(lookup(self.held, &key));
+        let value = what.effective(lookup(self.held, &key), self.limits_live);
         SettingEntry {
             name: described.name,
             group: described.group,

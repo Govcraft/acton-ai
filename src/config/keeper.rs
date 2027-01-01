@@ -4309,6 +4309,7 @@ pricing = { input_per_mtok = 1.0, output_per_mtok = 2.0 }
                 tool_rounds: true,
                 repeated_rounds: true,
                 sampling: true,
+                tool_rounds_unless_set: None,
             },
             look_every: Some(Duration::from_millis(5)),
             ..Kept::of(&config, Some(file.clone()))

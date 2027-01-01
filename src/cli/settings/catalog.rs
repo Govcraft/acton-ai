@@ -287,7 +287,11 @@ pub(crate) fn sheet(
         caps_live: running.is_some_and(|running| running.caps_live),
         limits_live: running
             .map(|running| running.limits_live)
-            .unwrap_or_default(),
+            // What a chat of the command would have.
+            .unwrap_or_else(|| crate::config::list::LimitsLive {
+                tool_rounds_unless_set: Some(crate::prompt::CHAT_MAX_TOOL_ROUNDS),
+                ..Default::default()
+            }),
         // The command gives a runtime no price that the file does not.
         // Nor a cap.
         capped_by_program: &std::collections::BTreeSet::new(),

@@ -611,7 +611,7 @@ impl Ended {
                 ..Outcome::answered(response.text.as_str())
             },
             Err(error) if error.is_turn_cancelled() => Outcome::stopped(),
-            Err(error) => Outcome::failed(error.to_string()),
+            Err(error) => Outcome::failed(why_it_failed(error)),
         };
         Outcome {
             elapsed: self.elapsed,
@@ -629,6 +629,16 @@ impl Ended {
                 why: error.to_string(),
             },
         }
+    }
+}
+
+/// Why a turn failed, for the person who reads the chat. One that was only
+/// too long goes on from where it is, unlike in a job.
+fn why_it_failed(error: &ActonAIError) -> String {
+    if error.is_tool_rounds_exceeded() {
+        format!("{error}. What it did is kept, and it goes on when you write to it or try again")
+    } else {
+        error.to_string()
     }
 }
 

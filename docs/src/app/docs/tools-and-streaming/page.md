@@ -185,6 +185,19 @@ A few rules apply:
 
 By default, the tool execution loop runs for up to **10 rounds**. Each round is one LLM call that may request tool executions. If the LLM keeps requesting tools beyond this limit, `collect()` returns an error.
 
+An agent that works on files takes more. The chats of the `acton-ai` command and the tasks of a [project](/docs/upgrading-to-0-44) get **200** where nobody named a number. Give your own application the same with `tool_rounds_unless_set`, which leaves the last word to `max_tool_rounds` under `[defaults]` in the person's configuration:
+
+```rust
+use acton_ai::prompt::CHAT_MAX_TOOL_ROUNDS;
+
+let runtime = ActonAI::builder()
+    .app_name("my-chat")
+    .from_config()?
+    .tool_rounds_unless_set(CHAT_MAX_TOOL_ROUNDS)
+    .launch()
+    .await?;
+```
+
 ```rust
 // Allow up to 20 tool rounds for complex tasks
 let response = runtime

@@ -2424,7 +2424,7 @@ mod tests {
         let error = failure(machine.step(ran(0, &read, json!(1))));
 
         assert!(
-            error.contains("exceeded maximum tool rounds (1)"),
+            error.contains("stopped after 1 rounds of tool calls"),
             "{error}"
         );
     }
@@ -2539,7 +2539,7 @@ mod tests {
         }
         let error = failure(tool_round(&mut machine, &edit, "refused"));
         assert!(
-            error.contains("exceeded maximum tool rounds (8)"),
+            error.contains("stopped after 8 rounds of tool calls"),
             "{error}"
         );
     }
