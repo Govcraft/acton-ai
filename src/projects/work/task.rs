@@ -45,8 +45,13 @@ pub struct Task {
     pub writes: bool,
     /// The project's folder.
     pub folder: PathBuf,
-    /// The worktree it works in. `None` before it begins, for one that only
-    /// reads, and where there are no worktrees.
+    /// The task whose change it [began with](super::HandOut::from_task). A
+    /// version that knows nothing of this leaves the task's file as it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_task: Option<u32>,
+    /// The worktree it works in. `None` before it begins, where there are no
+    /// worktrees, and for one that only reads, unless it began from another
+    /// task.
     pub worktree: Option<WorktreeId>,
     /// The name its chat is saved under.
     pub chat: String,
@@ -152,7 +157,13 @@ impl Task {
     /// Whether it has a copy of the files, and the person has not decided yet
     /// what becomes of what it changed there.
     pub(super) const fn is_unmerged(&self) -> bool {
-        self.worktree.is_some() && !self.stage.is_over()
+        self.writes && self.worktree.is_some() && !self.stage.is_over()
+    }
+
+    /// Whether it works in the project's folder itself where that has no
+    /// worktrees.
+    pub(super) const fn may_work_in_the_folder(&self) -> bool {
+        self.worktree.is_none() && self.from_task.is_none()
     }
 
     /// What the commit of its change says, unless the person writes something

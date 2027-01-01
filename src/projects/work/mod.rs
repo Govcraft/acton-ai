@@ -13,6 +13,7 @@
 //! | The person wants to | Send |
 //! | --- | --- |
 //! | give work to an agent | [`HandOut`] |
+//! | have one check what another did, or go on with it | [`HandOut::from_task`] |
 //! | read a task's chat, and write in it | [`OpenTask`], then use its [`Session`] |
 //! | say more to an agent, whether its task is open or not | [`FollowUp`] |
 //! | begin one that waits from an earlier run | [`StartTask`] |
@@ -89,6 +90,7 @@
 mod actor;
 pub mod coordinator;
 mod files;
+mod from_task;
 mod messages;
 pub(crate) mod reports;
 mod runs;
@@ -102,6 +104,7 @@ use std::sync::Arc;
 pub use actor::ProjectWork;
 pub(super) use files::{has_tasks, unless_unfinished};
 pub use files::{UnfinishedTasks, UnreadableTask};
+pub use from_task::NotFromTask;
 pub use messages::{
     FollowUp, FollowedUp, HandOut, HandedOut, LeaveProject, LookAtTask, LookAtTasks, OpenTask,
     ProjectLeft, ReadTaskDiff, RenameTask, SetTaskBudget, SettleTask, StartTask, StopTask,
@@ -204,6 +207,39 @@ impl ProjectView {
     #[must_use]
     pub fn task(&self, number: u32) -> Option<&TaskView> {
         self.tasks.iter().find(|view| view.task.number == number)
+    }
+
+    /// The task that has to be decided about before the change of `task` can
+    /// be merged, because `task` began with the change of that one. `None`
+    /// for one that began with the person's files, and once the other was
+    /// merged.
+    #[must_use]
+    pub fn comes_after(&self, task: &Task) -> Option<&TaskView> {
+        let mut from = task.from_task;
+        while let Some(view) = from.and_then(|from| self.task(from)) {
+            match &view.task.stage {
+                TaskStage::Merged { .. } => return None,
+                // What it had of another one is left.
+                stage if stage.is_over() => {
+                    let before = |from: &u32| *from < view.task.number;
+                    from = view.task.from_task.filter(before);
+                }
+                _ => return Some(view),
+            }
+        }
+        None
+    }
+
+    /// The tasks whose changes [come after](Self::comes_after) that of the
+    /// task with this number. When that one is thrown away or kept as a
+    /// branch, each of them has its work as well from then on. Say so before
+    /// the person decides.
+    pub fn come_after(&self, number: u32) -> impl Iterator<Item = &TaskView> {
+        let tasks = self.tasks.iter().filter(|one| one.task.is_unmerged());
+        tasks.filter(move |one| {
+            let first = self.comes_after(&one.task);
+            first.is_some_and(|first| first.task.number == number)
+        })
     }
 
     /// The folder at `path` as the project names it, or its first one. `None`
@@ -371,6 +407,13 @@ pub enum TaskError {
     },
     /// Nothing begins in this folder of the project.
     FolderUnusable(FolderUnusable),
+    /// It can't begin with the change of this task.
+    NotFromTask {
+        /// The task's number.
+        task: u32,
+        /// Why not.
+        why: NotFromTask,
+    },
     /// There is no agent of this name that may be used, or it is not on the
     /// project's team.
     NoAgent {
@@ -482,6 +525,9 @@ impl fmt::Display for TaskError {
                 write!(f, "{} is no folder of this project", folder.display())
             }
             Self::FolderUnusable(folder) => folder.fmt(f),
+            Self::NotFromTask { task, why } => {
+                write!(f, "a task can't start from task {task}: {why}")
+            }
             Self::NoAgent { name } => {
                 write!(f, "no agent '{name}' may work on this project")
             }

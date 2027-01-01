@@ -246,6 +246,10 @@ impl Screen {
         let text = make_safe(start.words.trim());
         let all: Vec<&str> = text.lines().collect();
         let mut rows = vec![who];
+        if let Some(from) = start.from_task {
+            let begins = format!("begins with what task {from} changed, which is not merged");
+            rows.push(Line::plain("      ").with(Tone::Dim, begins));
+        }
         let quoted = |text: &str| {
             Line::plain("      ")
                 .with(Tone::Dim, "│ ")
@@ -603,6 +607,7 @@ mod tests {
             words: "Test the empty list.".to_string(),
             writes: false,
             folder: "/code/shop".into(),
+            from_task: None,
             why,
         }
     }
@@ -616,6 +621,17 @@ mod tests {
     }
 
     #[test]
+    fn a_start_from_another_task_says_which() {
+        let mut chat = Chat::new();
+        let mut asks = start(WhyAsked::EachTime);
+        asks.from_task = Some(1);
+        chat.is(std::slice::from_ref(&asks), &[]);
+        let (_, printed) = chat.wants();
+        let begins = "begins with what task 1 changed, which is not merged";
+        assert!(printed.contains(begins), "{printed}");
+    }
+
+    #[test]
     fn a_start_is_asked_once_and_answered() {
         let mut chat = Chat::new();
         let asks = start(WhyAsked::EachTime);
@@ -626,6 +642,7 @@ mod tests {
             assert!(printed.contains(said), "{said}: {printed}");
         }
         assert_eq!(printed.matches("Test the empty list.").count(), 1);
+        assert!(!printed.contains("begins with"), "{printed}");
         assert!(!chat.shows().contains("set a limit"), "{}", chat.shows());
 
         chat.key(KeyCode::Char('y'));

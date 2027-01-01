@@ -123,9 +123,10 @@ impl Command<'_> {
                 words,
                 agent,
                 read_only,
+                from,
                 budget,
             } => {
-                let task = self.hand_out(words, agent.as_ref(), !read_only, budget);
+                let task = self.hand_out(words, agent.as_ref(), !read_only, *from, budget);
                 task.await?.number
             }
             TaskCommand::Start { task: number } => {

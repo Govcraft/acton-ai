@@ -1,5 +1,7 @@
 //! The git steps, on real repositories.
 
+mod from;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};

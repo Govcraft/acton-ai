@@ -177,6 +177,7 @@ async fn without_git_one_agent_writes_at_a_time_and_asks() {
         words: "hello".to_string(),
         writes: false,
         folder: None,
+        from_task: None,
         budget: None,
     };
     let looks = app.work.ask(looks).await.expect("it answers").result;

@@ -25,6 +25,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use super::change::{MergeAs, Merged, MergesInto, NotKept, NotMerged, WorktreeError};
+use super::from::Gone;
 use super::git::{listed, parts, path_of, GitFailed};
 use super::kept::write_whole;
 use super::steps::{commit, Cut, Index, Looked, Steps};
@@ -93,6 +94,13 @@ struct NewCommit {
 impl Steps {
     /// Tries the change on what the person has now. Writes nothing.
     pub(super) async fn try_on(&self, looked: &Looked, scratch: &Path) -> Result<Fit, NotMerged> {
+        if let Some(after) = &looked.began.after {
+            // Its files would clash, or, worse, half of the other change
+            // would be missing without a clash.
+            return Err(NotMerged::ComesAfter {
+                made_for: after.made_for.clone(),
+            });
+        }
         if let Some(what) = self.unfinished() {
             return Err(NotMerged::Unfinished(what.to_string()));
         }
@@ -114,10 +122,11 @@ impl Steps {
         let folder = self.files_now(&self.theirs, scratch, "folder").await?;
         let (knows_folder, folder_before) = (folder.index, folder.tree);
         let head_tree = self.tree_of(&head).await?;
+        let (start, change) = (&looked.start, &looked.change);
         Ok(Fit {
-            commit: self.applied(looked, &head_tree).await?,
-            index: self.applied(looked, &index_before).await?,
-            folder: self.applied(looked, &folder_before).await?,
+            commit: self.applied(start, change, &head_tree).await?,
+            index: self.applied(start, change, &index_before).await?,
+            folder: self.applied(start, change, &folder_before).await?,
             branch,
             head,
             index_before,
@@ -127,18 +136,20 @@ impl Steps {
         })
     }
 
-    /// `files` with the change on top, or the files in which the two clash.
-    async fn applied(
+    /// `files` with what changed from `start` to `change` on top, or the files
+    /// in which the two clash.
+    pub(super) async fn applied(
         &self,
-        looked: &Looked,
+        start: &str,
+        change: &str,
         files: &str,
-    ) -> Result<Result<String, Vec<PathBuf>>, NotMerged> {
-        if self.tree_of(&looked.start).await? == files {
-            return Ok(Ok(self.tree_of(&looked.change).await?));
+    ) -> Result<Result<String, Vec<PathBuf>>, GitFailed> {
+        if self.tree_of(start).await? == files {
+            return Ok(Ok(self.tree_of(change).await?));
         }
         // Both come from the commit the worktree started with, so git takes
         // that for what they have in common, whatever the branch looks like.
-        let ours = commit(&self.theirs, files, &looked.start, "What is there").await?;
+        let ours = commit(&self.theirs, files, start, "What is there").await?;
         let asked = [
             "merge-tree",
             "--write-tree",
@@ -146,7 +157,7 @@ impl Steps {
             "--name-only",
             "--no-messages",
         ];
-        let said = self.theirs.git(asked).arg(ours).arg(&looked.change);
+        let said = self.theirs.git(asked).arg(ours).arg(change);
         let said = said.said().await?;
         let mut named = parts(&said.out)
             .map(<[u8]>::to_vec)
@@ -163,13 +174,23 @@ impl Steps {
                 files.dedup();
                 Ok(Err(files))
             }
-            _ => Err(said.failed("merge-tree").into()),
+            _ => Err(said.failed("merge-tree")),
         }
     }
 
     /// Whether what `try_on` found can be merged as a commit, and into what.
     pub(super) async fn judge(&self, looked: &Looked, fit: &Fit) -> Result<MergesInto, NotMerged> {
         let head_tree = self.tree_of(&fit.head).await?;
+        let edited = self.names_between(&head_tree, &fit.folder_before).await?;
+        let edited: HashSet<PathBuf> = edited.into_iter().map(|(_, path)| path).collect();
+        // What it began with came as edits. A commit of this one alone would
+        // be half of the two.
+        let waits = looked.began.edits.iter();
+        let waits: Vec<_> = waits.filter(|path| edited.contains(*path)).collect();
+        if !waits.is_empty() {
+            let waits = waits.into_iter().cloned().collect();
+            return Err(NotMerged::NeedsEditsCommitted(waits));
+        }
         let (merged, folder) = match (&fit.commit, &fit.folder) {
             (Ok(merged), Ok(folder)) => (merged, folder),
             (Err(files), Ok(_)) if fit.folder_before != head_tree => {
@@ -188,8 +209,6 @@ impl Steps {
         let Some(branch) = fit.branch.clone() else {
             return Err(NotMerged::OtherBranch { now: None });
         };
-        let edited = self.names_between(&head_tree, &fit.folder_before).await?;
-        let edited: HashSet<PathBuf> = edited.into_iter().map(|(_, path)| path).collect();
         let touched = self.names_between(&head_tree, merged).await?;
         let touched = touched.into_iter().map(|(_, path)| path);
         Ok(MergesInto {
@@ -261,6 +280,13 @@ impl Steps {
             is_unsigned: plan.commit.is_some() && self.wants_signing().await,
             commit: plan.commit.map(|commit| commit.is),
         };
+        let gone = match &merged.commit {
+            Some(_) => Gone::Merged,
+            None => Gone::AsEdits,
+        };
+        if let Err(error) = self.hand_on(&looked.about, gone).await {
+            tracing::warn!(%error, "a worktree that began from a merged one was not told");
+        }
         // The person has the change. What is left of the worktree goes at
         // the next start if it doesn't now.
         if let Err(error) = self.away(&mut looked.about).await {
@@ -314,6 +340,12 @@ impl Steps {
         let nothing = "0".repeat(commit.len());
         let asked = ["update-ref", &branch, &commit, &nothing];
         self.theirs.git(asked).read().await?;
+        let gone = Gone::Away {
+            kept_as: Some(name.to_string()),
+        };
+        if let Err(error) = self.hand_on(&looked.about, gone).await {
+            tracing::warn!(%error, "a worktree that began from a kept one was not told");
+        }
         if let Err(error) = self.away(&mut looked.about).await {
             tracing::warn!(%error, "part of a worktree that became a branch was left behind");
         }
@@ -530,6 +562,11 @@ impl Steps {
         std::fs::remove_dir_all(&notes)?;
         if is_merged {
             let mut about = self.place.read(id)?;
+            let gone = match &plan.commit {
+                Some(_) => Gone::Merged,
+                None => Gone::AsEdits,
+            };
+            self.hand_on(&about, gone).await?;
             self.away(&mut about).await?;
         }
         Ok(settled)
@@ -693,7 +730,11 @@ impl Steps {
 
     /// The files that differ between two trees, each with git's letter for
     /// how. A file with a new name is one that went and one that came.
-    async fn names_between(&self, from: &str, to: &str) -> Result<Vec<(u8, PathBuf)>, GitFailed> {
+    pub(super) async fn names_between(
+        &self,
+        from: &str,
+        to: &str,
+    ) -> Result<Vec<(u8, PathBuf)>, GitFailed> {
         let asked = [
             "diff-tree",
             "-r",

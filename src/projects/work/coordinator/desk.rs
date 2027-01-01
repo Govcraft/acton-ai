@@ -13,8 +13,8 @@ use tokio::sync::watch;
 
 use super::super::steps::who_does;
 use super::super::{
-    HandOut, HandedOut, HandedOutBy, LookAtTask, ProjectView, QueuedFor, ReadTaskDiff, Spending,
-    Task, TaskError, TaskNow, TaskStage, TaskView, WatchTasks, WorkConfig,
+    HandOut, HandedOut, HandedOutBy, LookAtTask, NotFromTask, ProjectView, QueuedFor, ReadTaskDiff,
+    Spending, Task, TaskError, TaskNow, TaskStage, TaskView, WatchTasks, WorkConfig,
 };
 use crate::agents::{AgentsLooked, LookAtAgents};
 use crate::approval::refusal::{declined_saying, NOT_STARTED};
@@ -50,6 +50,7 @@ pub(super) enum Errand {
         words: String,
         writes: bool,
         folder: Option<PathBuf>,
+        from_task: Option<u32>,
     },
     TellTask {
         number: u32,
@@ -84,12 +85,8 @@ pub(in crate::projects::work) struct Wish {
 
 #[derive(Clone, Debug)]
 pub(in crate::projects::work) enum Wished {
-    Start {
-        agent: Option<String>,
-        words: String,
-        writes: bool,
-        folder: Option<PathBuf>,
-    },
+    /// It has no limit of its own.
+    Start(Box<HandOut>),
     Tell {
         number: u32,
         words: String,
@@ -169,13 +166,16 @@ impl Way {
                 words,
                 writes,
                 folder,
+                from_task,
             } => {
-                let what = Wished::Start {
+                let what = Wished::Start(Box::new(HandOut {
                     agent,
                     words,
                     writes,
                     folder,
-                };
+                    from_task,
+                    budget: None,
+                }));
                 self.wish(super::START_TASK_TOOL, what, leash).await
             }
             Errand::TellTask { number, words } => {
@@ -246,6 +246,7 @@ impl Way {
             words: String::new(),
             writes: true,
             folder: None,
+            from_task: None,
             budget: None,
         };
         match who_does(&self.how, project, &asked).await {
@@ -280,11 +281,16 @@ impl Way {
                     }
                     _ => Vec::new(),
                 };
+                if let Some(from) = task.from_task {
+                    says["starts_from"] =
+                        json!(format!("It has what task {from} changed, as that is now."));
+                }
                 if !not_merged.is_empty() {
                     says["does_not_see"] = json!({
                         "tasks": not_merged,
-                        "because": "What these change is not merged, so it doesn't see that. If it needs that, the user merges first, or \
-                                    `tell_task` gives the work to the one that has it.",
+                        "because": "What these change is not merged, so it doesn't see that. If \
+                                    it needs that, start it from that task with `from_task`, or \
+                                    go on in that one with `tell_task`.",
                     });
                 }
                 Ok(says)
@@ -293,6 +299,12 @@ impl Way {
                 Ok(Value::from(declined_saying(tool, &words)))
             }
             Err(TaskError::SaidNo { words: None }) => Ok(Value::from(NOT_STARTED)),
+            Err(
+                why @ TaskError::NotFromTask {
+                    why: NotFromTask::AtWork,
+                    ..
+                },
+            ) => Err(format!("{why}. {YOU_HEAR} Start this one then.")),
             Err(why) => Err(why.to_string()),
         }
     }
@@ -311,7 +323,8 @@ impl Way {
         if is_under_way(&task.now) {
             says["news"] = json!(YOU_HEAR);
         }
-        if !task.task.is_unmerged() {
+        let has_files = task.task.worktree.is_some() && !task.task.stage.is_over();
+        if !has_files {
             return Ok(says);
         }
         let looked = self
@@ -325,6 +338,12 @@ impl Way {
                 return Ok(says);
             }
         };
+        if let Some(about) = about_its_start(&change, task.task.writes) {
+            says["started_from"] = json!(about);
+        }
+        if !task.task.writes {
+            return Ok(says);
+        }
         if change.files.is_empty() {
             says["not_merged"] = json!(false);
             says["change"] = json!("It has changed no files.");
@@ -374,15 +393,58 @@ impl Way {
     }
 }
 
+/// What there is to know of the task whose change this one began with.
+fn about_its_start(change: &Change, writes: bool) -> Option<String> {
+    let mut says = Vec::new();
+    if let Some(after) = &change.after {
+        let first = &after.made_for;
+        if writes {
+            says.push(format!(
+                "The user has to decide about {first} before this one."
+            ));
+        }
+        if after.has_changed {
+            says.push(format!(
+                "Since this one began, {first} has changed, so what this one says holds for what \
+                 that was then."
+            ));
+        }
+    }
+    for brought in &change.brings {
+        let (whose, how) = (&brought.made_for, &brought.kept_as);
+        let became = how.as_ref().map_or_else(
+            || "threw away".to_string(),
+            |branch| format!("kept as the branch {branch}"),
+        );
+        says.push(format!(
+            "Its change has the work of {whose} in it, which the user {became}."
+        ));
+    }
+    (!says.is_empty()).then(|| says.join(" "))
+}
+
 /// The tasks whose changes `task` begins without, by number and title.
 fn not_seen_by(task: &Task, view: &ProjectView) -> Vec<Value> {
     let others = view.tasks.iter().map(|one| one.task.as_ref());
     let others = others.filter(|other| {
         // One that waits has no worktree yet, and nothing changed.
-        other.number != task.number && other.is_unmerged()
+        other.number != task.number && other.is_unmerged() && !has_it_from(task, other, view)
     });
     let named = others.map(|other| json!({ "task": other.number, "title": other.title }));
     named.collect()
+}
+
+/// Whether `task` began with the change of `other`, by one or more steps.
+fn has_it_from(task: &Task, other: &Task, view: &ProjectView) -> bool {
+    let mut from = task.from_task;
+    while let Some(number) = from {
+        if number == other.number {
+            return true;
+        }
+        let before = view.task(number).and_then(|one| one.task.from_task);
+        from = before.filter(|before| *before < number);
+    }
+    false
 }
 
 fn files_of(change: &Change) -> Value {
@@ -413,7 +475,7 @@ fn in_a_line(view: &TaskView) -> Value {
         by,
         ..
     } = view.task.as_ref();
-    json!({
+    let mut says = json!({
         "task": number,
         "title": title,
         "agent": agent,
@@ -424,7 +486,11 @@ fn in_a_line(view: &TaskView) -> Value {
         "state": state(view),
         "not_merged": view.task.is_unmerged(),
         "spent": spent(&view.spending),
-    })
+    });
+    if let Some(from) = view.task.from_task {
+        says["from_task"] = json!(from);
+    }
+    says
 }
 
 /// Whether an answer is still to come without anybody doing something.

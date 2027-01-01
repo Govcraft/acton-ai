@@ -118,6 +118,10 @@ pub(super) fn shown(view: &TaskView) -> Vec<String> {
         (true, None) => format!("In {folder}"),
         (false, _) => format!("Only reads {folder}"),
     };
+    let place = match task.from_task {
+        Some(from) => format!("{place}, with what task {from} had changed"),
+        None => place,
+    };
     let mut lines = vec![
         format!("Task {}  {}", task.number, line_of(&task.title)),
         format!("{stage}{more} · {who} · {}", amount(&view.spending)),
@@ -179,6 +183,39 @@ pub(super) fn left(change: &Change) -> impl Iterator<Item = String> + '_ {
     })
 }
 
+/// What there is to know of the changes that this one began with.
+pub(super) fn began(change: &Change) -> impl Iterator<Item = String> + '_ {
+    let after = change.after.iter().filter(|after| after.has_changed);
+    let since = after.map(|after| {
+        let first = line_of(&after.made_for).replacen("task", "Task", 1);
+        format!("{first} has changed since this one began, which has what that was then.")
+    });
+    let brings = change.brings.iter().map(|one| {
+        let whose = line_of(&one.made_for);
+        match &one.kept_as {
+            None => format!("It brings the work of {whose}, which you threw away."),
+            Some(branch) => format!(
+                "It brings the work of {whose}, which you kept as the branch {}.",
+                line_of(branch)
+            ),
+        }
+    });
+    since.chain(brings)
+}
+
+/// Which tasks keep the work of one that is thrown away.
+pub(super) fn kept_by(tasks: &[u32]) -> Option<String> {
+    let named: Vec<_> = tasks.iter().map(ToString::to_string).collect();
+    Some(match named.as_slice() {
+        [] => return None,
+        [one] => format!("Task {one} began with this and keeps it: merging that one brings both."),
+        many => format!(
+            "Tasks {} began with this and keep it: merging one of them brings both.",
+            many.join(", ")
+        ),
+    })
+}
+
 /// What the person can do about a change.
 pub(super) fn after(number: u32, change: &Change) -> Option<String> {
     let program = program_name();
@@ -222,6 +259,7 @@ pub(super) fn not_fitting(number: u32, change: &Change) -> String {
         NotMerged::NobodyToCommitAs => {
             "Set `user.name` and `user.email` in git, or merge with `--as-edits`".to_string()
         }
+        NotMerged::ComesAfter { .. } => "Merge that one or throw it away first".to_string(),
         NotMerged::InTheWay(_) => "Commit that or move it, and merge again".to_string(),
         _ => "Put that right first. Nothing is lost meanwhile".to_string(),
     };

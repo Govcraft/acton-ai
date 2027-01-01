@@ -713,7 +713,7 @@ The project is the one about the folder you are in. `--project KEY`, before the 
 
 | Command | What it does |
 |---|---|
-| `task new "WORDS"` | Hands out work. `--agent NAME` says to whom, `--read-only` gives it no tool that changes files, and `--budget-usd` or `--budget-tokens` limits it in place of what the project gives each task. The one you don't name stays what the project gives |
+| `task new "WORDS"` | Hands out work. `--agent NAME` says to whom, `--read-only` gives it no tool that changes files, `--from N` has it [begin with what task N changed](#have-one-task-check-another), and `--budget-usd` or `--budget-tokens` limits it in place of what the project gives each task. The one you don't name stays what the project gives |
 | `task start N` | Begins one that could not begin, as when the project's limit was used up |
 | `task say N "WORDS"` | Tells the agent more. When its provider is another one by now, that is refused unless you add `--elsewhere` |
 | `task open N` | Shows its chat in this terminal, for you to stay in |
@@ -727,6 +727,23 @@ The project is the one about the folder you are in. `--project KEY`, before the 
 - Edits of yours that are not committed stay as they are in a merge. Where your branch changed in the same places, nothing is merged and `task merge` says which files clash.
 - A task that is open in another program says `open elsewhere`. Stop it there before you go on with it here.
 - Where git can't make worktrees, as in a folder without a repository, an agent works in your folder itself. There every change needs your OK, so without `task open` it can only look.
+
+### Have one task check another
+
+A task works in a copy of your files, so nobody sees what it changed before you merge it. `--from` hands out a task that begins with that:
+
+```bash
+acton-ai task new "Check the change for edge cases." --from 1 --read-only --agent reviewer
+acton-ai task new "Add the tests that are missing." --from 1
+```
+
+- It has the files as task 1 has them at that moment. When task 1 goes on later, the new one keeps what it began with, and `task show` says that the other has changed since.
+- Its own change is only what it did itself, and is merged after task 1. Until then `task merge` says which one comes first.
+- When you throw task 1 away or keep it as a branch, the other keeps its files. Its change then has the work of both, and `task merge` and `task show` say so.
+- When you merged task 1 with `--as-edits`, commit that first, or merge the next one with `--as-edits` too.
+- Task 1 must not be at work, and both work in the same folder.
+
+A project's coordinator can do the same. Where you are asked before it starts a task, the question says so.
 
 ### Talk with a project's coordinator
 

@@ -368,6 +368,7 @@ impl App {
             words: words.to_string(),
             writes: true,
             folder: None,
+            from_task: None,
             budget: None,
         };
         self.work.ask(asked).await.expect("it answers").result
@@ -380,6 +381,7 @@ impl App {
             words: words.to_string(),
             writes: true,
             folder: Some(folder.to_path_buf()),
+            from_task: None,
             budget: None,
         };
         self.work.ask(asked).await.expect("it answers").result

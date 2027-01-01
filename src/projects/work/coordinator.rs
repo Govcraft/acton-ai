@@ -118,14 +118,15 @@ pub(super) const HOW_TO: &str = "\n\nYou don't do the work yourself: you hand it
     - Answer yourself what needs only a look or a thought.\n\
     - For the rest, look first who is on the team. Make each task one piece of work that can be \
     merged by itself. Tasks run side by side, each in its own copy of the files, so don't give \
-    two of them the same place to change. Start one that needs another's change after the user \
-    has merged that.\n\
+    two of them the same place to change.\n\
+    - To have a task's change checked or continued before it is merged, start from that task, \
+    with `from_task`.\n\
     - An agent knows nothing of this conversation. Tell it what to do, where, and how it can tell \
     that it is done.\n\
     - When you have started what can be started, say in a sentence or two what is under way, and \
     stop. You are told when an agent has answered. Don't look for it over and over.\n\
     - When it has, read what it did before you call it done. Have it put right what is wrong, \
-    and finish what is missing, in that same task: a new one has a fresh copy without the change. \
+    and finish what is missing, in that same task: its agent knows what it did. \
     A task that failed goes on in the same way.\n\
     - Only the user merges, stops a task and sets limits. Say which tasks are ready for them. \
     When they said no to something, don't ask for it again in other words.\n\
@@ -237,6 +238,9 @@ pub struct AskedStart {
     /// The folder of the project that it works in. Name it where that isn't
     /// the first.
     pub folder: PathBuf,
+    /// The task whose change it would [begin with](super::HandOut::from_task).
+    /// Nobody has merged that, so say so.
+    pub from_task: Option<u32>,
     /// Why the person is asked.
     pub why: WhyAsked,
 }

@@ -44,8 +44,9 @@ struct OpenAsk {
     _watching: BackgroundTurn,
 }
 
-/// What a no is remembered by: the task or the folder, and the words.
-type Named = (Option<u32>, Option<PathBuf>, String);
+/// What a no is remembered by: the task or the folder, the words, and the
+/// task that it would begin from.
+type Named = (Option<u32>, Option<PathBuf>, String, Option<u32>);
 
 /// Something that can start, but for the person's word.
 #[derive(Clone, Debug)]
@@ -135,8 +136,10 @@ impl ProjectWork {
         if self.is_used_up() {
             return Some(TaskError::UsedUp);
         }
-        let Some(Ready::Tell { number, .. }) = ready else {
-            return None;
+        let number = match ready {
+            Some(Ready::Tell { number, .. }) => number,
+            Some(Ready::Start(start)) => return self.source(start.0.from_task).err(),
+            None => return None,
         };
         let Some(entry) = self.tasks.get(number) else {
             return Some(TaskError::NoSuchTask);
@@ -211,6 +214,7 @@ impl ProjectWork {
                     id,
                     task: None,
                     folder: asked.folder.clone()?,
+                    from_task: asked.from_task,
                     agent: asked.agent.clone(),
                     provider: doer.provider.clone(),
                     words: asked.words.clone(),
@@ -224,6 +228,7 @@ impl ProjectWork {
                     id,
                     task: Some(*number),
                     folder: task.folder.clone(),
+                    from_task: None,
                     agent: task.agent.clone(),
                     provider: task.provider.clone(),
                     words: words.clone(),
@@ -238,8 +243,12 @@ impl ProjectWork {
 impl Ready {
     fn named(&self) -> Named {
         match self {
-            Self::Start(start) => (None, start.0.folder.clone(), start.0.words.clone()),
-            Self::Tell { number, words } => (Some(*number), None, words.clone()),
+            Self::Start(start) => {
+                let asked = &start.0;
+                let (folder, words) = (asked.folder.clone(), asked.words.clone());
+                (None, folder, words, asked.from_task)
+            }
+            Self::Tell { number, words } => (Some(*number), None, words.clone(), None),
         }
     }
 }
@@ -251,25 +260,12 @@ pub(super) fn handlers(work: &mut ManagedActor<Idle, ProjectWork, Supervising>) 
         if let Some(why) = actor.model.refuses(None) {
             return handed(actor, asker, Err(why));
         }
-        let (agent, words, writes, folder) = match what {
-            Wished::Start {
-                agent,
-                words,
-                writes,
-                folder,
-            } => (agent, words, writes, folder),
+        match what {
+            Wished::Start(asked) => finds_who(actor, *asked, None, asker, leash),
             Wished::Tell { number, words } => {
-                return looks_at(actor, Ready::Tell { number, words }, asker, leash);
+                looks_at(actor, Ready::Tell { number, words }, asker, leash);
             }
-        };
-        let asked = HandOut {
-            agent,
-            words,
-            writes,
-            folder,
-            budget: None,
-        };
-        finds_who(actor, asked, None, asker, leash);
+        }
     });
     work.mutate_on_sync::<DoerKnown>(|actor, ctx| {
         let DoerKnown {
@@ -429,11 +425,16 @@ fn finds_who(
     let (Some(how), Some(project)) = (actor.model.how.clone(), actor.model.project.clone()) else {
         return;
     };
+    let from = match actor.model.source(asked.from_task) {
+        Ok(from) => from,
+        Err(why) => return handed(actor, asker, Err(why)),
+    };
     let stops = actor.model.stops;
     let me = actor.handle().clone();
     actor.handle().tracker().spawn(async move {
         let project = &project.project;
-        let doer = match how.folder_for(project, asked.folder.take()).await {
+        let folder = how.folder_from(project, asked.folder.take(), from.as_ref());
+        let doer = match folder.await {
             Ok(folder) => {
                 asked.folder = Some(folder);
                 who_does(&how, project, &asked).await

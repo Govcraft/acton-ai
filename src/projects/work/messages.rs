@@ -60,6 +60,16 @@ pub struct HandOut {
     /// name, where only one is called so. `None` for the first. It reads the
     /// others and changes nothing there.
     pub folder: Option<PathBuf>,
+    /// The task whose change it begins with, by number, while nobody has
+    /// merged that. So an agent can check what another one did, or go on with
+    /// it.
+    ///
+    /// It gets a copy of the files as that task has them now, also when it
+    /// only reads. That task must have a worktree and not be at work, and
+    /// this one works in the same folder. Its change is what it did itself,
+    /// and can be merged once the other is:
+    /// [`ProjectView::comes_after`](super::ProjectView::comes_after).
+    pub from_task: Option<u32>,
     /// What it may use. `None` for what the project gives each task.
     pub budget: Option<Allowance>,
 }
