@@ -2902,6 +2902,8 @@ pub struct ActonAIBuilder {
     /// in the TOML, else fall back to
     /// [`DEFAULT_MAX_TOOL_ROUNDS`](crate::prompt::DEFAULT_MAX_TOOL_ROUNDS)".
     default_max_tool_rounds: Option<usize>,
+    /// What it falls back to instead.
+    tool_rounds_unless_set: Option<usize>,
     /// How many rounds in a row a turn may repeat itself. Builder beats TOML.
     default_max_repeated_rounds: Option<usize>,
     /// Whether the round limits above are the configuration's, which a
@@ -3349,6 +3351,22 @@ impl ActonAIBuilder {
     pub fn max_tool_rounds(mut self, max: usize) -> Self {
         self.default_max_tool_rounds = Some(max);
         self.tool_rounds_from_file = false;
+        self
+    }
+
+    /// Sets the same cap for when nobody named one: neither
+    /// [`max_tool_rounds`](Self::max_tool_rounds) nor the configuration.
+    ///
+    /// Without this it is
+    /// [`DEFAULT_MAX_TOOL_ROUNDS`](crate::prompt::DEFAULT_MAX_TOOL_ROUNDS),
+    /// which is few for an agent that works on files. An application with
+    /// chats gives
+    /// [`CHAT_MAX_TOOL_ROUNDS`](crate::prompt::CHAT_MAX_TOOL_ROUNDS) here, so
+    /// that the person's own setting still counts, also when they take it
+    /// away while the application runs.
+    #[must_use]
+    pub fn tool_rounds_unless_set(mut self, max: usize) -> Self {
+        self.tool_rounds_unless_set = Some(max);
         self
     }
 
@@ -5507,6 +5525,7 @@ impl ActonAIBuilder {
             tool_rounds: self.default_max_tool_rounds.is_none() || self.tool_rounds_from_file,
             repeated_rounds: self.default_max_repeated_rounds.is_none()
                 || self.repeated_rounds_from_file,
+            tool_rounds_unless_set: self.tool_rounds_unless_set,
         };
         self.config_kept.limits_live = limits_follow;
         self.config_kept.look_every = self
@@ -6154,7 +6173,7 @@ impl ActonAIBuilder {
 
         let default_max_tool_rounds = self
             .default_max_tool_rounds
-            .unwrap_or(crate::prompt::DEFAULT_MAX_TOOL_ROUNDS);
+            .unwrap_or_else(|| limits_follow.rounds_unless_set());
         let default_max_repeated_rounds = self
             .default_max_repeated_rounds
             .unwrap_or(crate::prompt::DEFAULT_MAX_REPEATED_ROUNDS);
@@ -8844,6 +8863,25 @@ mod tests {
         // Zero is how a file says "no limit".
         let unlimited = launch(ActonAI::builder(), 0).await.expect("launch");
         assert_eq!(unlimited.default_tool_timeout(), None);
+    }
+
+    #[tokio::test]
+    async fn rounds_for_when_nobody_set_any_give_way_to_the_file() {
+        for (set, rounds) in [(None, 200), (Some(33), 33)] {
+            let mut config = crate::config::ActonAIConfig::new();
+            config.defaults =
+                set.map(|set| crate::config::ActonAIDefaults::new().with_max_tool_rounds(set));
+            let runtime = ActonAI::builder()
+                .app_name("rounds-unless-set-test")
+                .ollama("llama3.2")
+                .tool_rounds_unless_set(crate::prompt::CHAT_MAX_TOOL_ROUNDS)
+                .apply_config(config)
+                .expect("the configuration is applied")
+                .launch()
+                .await
+                .expect("launch should succeed");
+            assert_eq!(runtime.default_max_tool_rounds(), rounds);
+        }
     }
 
     #[tokio::test]

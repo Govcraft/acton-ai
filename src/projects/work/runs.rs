@@ -31,7 +31,7 @@ use crate::instructions::{
 use crate::llm::SamplingParams;
 use crate::memory::ReleaseSession;
 use crate::projects::ProjectFile;
-use crate::prompt::BackgroundTurn;
+use crate::prompt::{BackgroundTurn, CHAT_MAX_TOOL_ROUNDS};
 use crate::record::{KeepConversation, RecordsConfig, TurnRecords};
 use crate::safe_defaults::SafeStart;
 use crate::session::asked::Presence;
@@ -1186,7 +1186,9 @@ impl Setup {
         let config = started_in(config, folder, &task.folder);
         let builder = ActonAI::builder().app_name("acton-ai");
         let builder = builder.safe_start(config, start.ask_through(&approvals));
-        let mut builder = builder.map_err(not_started)?;
+        let mut builder = builder
+            .map_err(not_started)?
+            .tool_rounds_unless_set(CHAT_MAX_TOOL_ROUNDS);
         if let Some(adds) = &self.how.adds {
             builder = adds(builder);
         }

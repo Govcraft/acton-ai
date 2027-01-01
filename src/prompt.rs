@@ -139,6 +139,17 @@ pub(crate) fn streamed(heard: &mut Heard) -> String {
 /// [`PromptBuilder::max_tool_rounds`] still win over this value.
 pub const DEFAULT_MAX_TOOL_ROUNDS: usize = 10;
 
+/// How many rounds of tool calls suit a turn in a chat about somebody's files.
+///
+/// An agent that reads, edits and tests takes dozens, and a person is there
+/// to stop it. What keeps it from running on is the check for a turn that
+/// [repeats itself](DEFAULT_MAX_REPEATED_ROUNDS), and a budget. The
+/// `acton-ai` command gives it to its chats, and a
+/// [project's](crate::projects::work) tasks and coordinator have it. Give it
+/// to your own with
+/// [`tool_rounds_unless_set`](crate::facade::ActonAIBuilder::tool_rounds_unless_set).
+pub const CHAT_MAX_TOOL_ROUNDS: usize = 200;
+
 /// Framework fallback for how many rounds in a row a turn may repeat itself
 /// before it is stopped.
 ///

@@ -904,7 +904,7 @@ impl ActonAIError {
     /// let err = ActonAIError::tool_rounds_exceeded(10);
     ///
     /// assert!(err.is_tool_rounds_exceeded());
-    /// assert!(err.to_string().contains("exceeded maximum tool rounds (10)"));
+    /// assert!(err.to_string().contains("stopped after 10 rounds of tool calls"));
     /// ```
     #[must_use]
     pub fn tool_rounds_exceeded(limit: usize) -> Self {
@@ -1505,7 +1505,8 @@ impl ActonAIError {
             ActonAIErrorKind::ToolRoundsExceeded { limit } => {
                 write!(
                     f,
-                    "prompt execution failed: exceeded maximum tool rounds ({limit})"
+                    "the run was stopped after {limit} rounds of tool calls, the most that \
+                     `max_tool_rounds` lets one turn take"
                 )
             }
             ActonAIErrorKind::NoProgress { repeated_rounds } => {

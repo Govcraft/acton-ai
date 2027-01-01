@@ -533,7 +533,7 @@ impl LimitsKeeper {
         };
         let (was, is) = (rounds(before), rounds(after));
         if self.follows.tool_rounds && was.0 != is.0 {
-            self.current.max_tool_rounds = is.0.unwrap_or(crate::prompt::DEFAULT_MAX_TOOL_ROUNDS);
+            self.current.max_tool_rounds = is.0.unwrap_or_else(|| self.follows.rounds_unless_set());
             moved.rounds = true;
         }
         if self.follows.repeated_rounds && was.1 != is.1 {

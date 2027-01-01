@@ -605,6 +605,30 @@ async fn a_task_stops_at_its_budget_and_goes_on_when_that_is_raised() {
     app.ends().await;
 }
 
+/// Work on code takes many rounds, and one that takes too many goes on.
+#[tokio::test]
+async fn a_task_has_many_rounds_and_goes_on_after_the_last() {
+    let mut machine = Machine::new();
+    let app = machine.app(|_| ()).await;
+    let number = app.hands_out("count 40").await;
+    app.answered(number).await;
+    app.ends().await;
+
+    // What the person set counts here too.
+    machine.rounds = Some(5);
+    let app = machine.app(|_| ()).await;
+    app.follow_up(number, "count 6").await.expect("it is told");
+    let why = app.failed(number).await;
+    for part in ["5 rounds", "`max_tool_rounds`", "What it did is kept"] {
+        assert!(why.contains(part), "{part}: {why}");
+    }
+    app.follow_up(number, "go on").await.expect("it is told");
+    app.answered(number).await;
+    let heard = machine.model.heard_last("go on").expect("it was asked");
+    assert!(heard.contains("count 6"), "{heard}");
+    app.ends().await;
+}
+
 #[tokio::test]
 async fn no_task_begins_once_the_project_s_budget_is_used_up() {
     let machine = Machine::new();

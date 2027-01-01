@@ -414,6 +414,12 @@ fn said_beside(remedies: &[Remedy], program: &str) -> Option<String> {
     });
     remedies.iter().find_map(|remedy| match remedy {
         Remedy::SignIn { .. } => Some(sign_in_with(program)),
+        Remedy::AllowMoreRounds { setting } => setting.split_last().map(|(name, table)| {
+            format!(
+                "`{name}` under [{}] in acton-ai.toml sets the limit",
+                crate::config::written_key(table)
+            )
+        }),
         Remedy::SayItDifferently => {
             let mut said = "the model was stuck, so sending the same request again is likely to \
                             end the same way: say what to try instead, or use a stronger model"
@@ -730,8 +736,16 @@ mod tests {
 
     #[test]
     fn a_failure_with_no_advice_leaves_the_hint_out() {
-        let error: CliError = ActonAIError::tool_rounds_exceeded(3).into();
+        let error: CliError = ActonAIError::prompt_failed("no idea").into();
 
         assert_eq!(error.to_json()["error"].get("hint"), None);
+    }
+
+    #[test]
+    fn too_many_rounds_name_the_setting_that_allows_more() {
+        let error: CliError = ActonAIError::tool_rounds_exceeded(3).into();
+
+        let hint = "`max_tool_rounds` under [defaults] in acton-ai.toml sets the limit";
+        assert_eq!(error.to_json()["error"]["hint"], hint);
     }
 }

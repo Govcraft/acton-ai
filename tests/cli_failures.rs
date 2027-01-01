@@ -105,7 +105,7 @@ async fn running_out_of_tool_rounds_exits_6() {
     assert!(
         error["message"]
             .as_str()
-            .is_some_and(|message| message.contains("exceeded maximum tool rounds (2)")),
+            .is_some_and(|message| message.contains("stopped after 2 rounds of tool calls")),
         "{error}"
     );
 }

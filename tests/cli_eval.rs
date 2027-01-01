@@ -915,6 +915,29 @@ async fn a_job_named_chat_in_the_config_is_the_one_eval_runs() {
     );
 }
 
+/// A turn of a chat that took many rounds was kept, and runs as it did there.
+/// A job of the person's own has the library's limit.
+#[tokio::test]
+async fn a_turn_of_many_rounds_runs_as_in_the_chat() {
+    for (own, passed) in [("", 0), ("\n[jobs.chat]\nsystem_prompt = \"Mine.\"\n", 8)] {
+        let sum = |round: usize| json!({ "expression": format!("{round} + 1") });
+        let rounds = (0..12).map(|round| {
+            let call = format!("call_{round}");
+            Round::tool_call(&call, "calculate", sum(round))
+        });
+        let rounds = rounds.chain([Round::text("ok")]).collect();
+        let server = MockServer::start(rounds).await;
+        let case = json!({ "id": "long", "input": "count", "expect": { "contains": "ok" } });
+        let dir = project(&server, &[case]);
+        let config = dir.path().join("acton-ai.toml");
+        let text = std::fs::read_to_string(&config).expect("config is read");
+        std::fs::write(&config, text + own).expect("config is written");
+        let run = ["eval", "chat", "--dataset", "cases.jsonl"];
+        let output = acton(dir.path(), &run).await;
+        assert_eq!(output.status.code(), Some(passed), "{own}: {output:?}");
+    }
+}
+
 #[tokio::test]
 async fn a_case_with_earlier_tool_calls_is_sent_them_and_the_job_need_not_have_the_tools() {
     let server = MockServer::start(vec![Round::text("It says 42.")]).await;

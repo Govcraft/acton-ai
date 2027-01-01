@@ -270,7 +270,9 @@ pub async fn execute<'a>(
             if let Some(answers) = crate::agreements::shared_file() {
                 folders = folders.with_project(&trust.workspace, answers);
             }
-            builder = builder.skill_folders(folders);
+            builder = builder
+                .skill_folders(folders)
+                .tool_rounds_unless_set(crate::prompt::CHAT_MAX_TOOL_ROUNDS);
             if let Some(file) = read_from {
                 builder = builder.config_file(file);
             }

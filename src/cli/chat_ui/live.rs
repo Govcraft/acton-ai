@@ -2920,6 +2920,7 @@ fn failure_lines(failure: &ActonAIError, place: Place) -> Vec<Line> {
         |(command, _): &(&str, &str)| slash::not_here(&slash::parse(command), place).is_none();
     let steps: Vec<_> = steps.filter(is_here).collect();
     let sent_nothing = failure.sent_nothing();
+    let goes_on = failure.is_tool_rounds_exceeded();
     let failure = CliError::from(failure.clone());
     let mut lines = vec![Line::plain("  ")
         .with(Tone::Bad, "✗ ")
@@ -2938,10 +2939,15 @@ fn failure_lines(failure: &ActonAIError, place: Place) -> Vec<Line> {
     if let Some(hint) = failure.hint().filter(|_| steps.is_empty()) {
         lines.push(Line::plain("    ").with(Tone::Plain, hint));
     }
+    let (kept, retry) = if goes_on {
+        ("What it did is kept", "goes on with it")
+    } else {
+        ("Your message is kept", "sends it again")
+    };
     lines.push(
-        Line::dim("    Your message is kept. ")
+        Line::dim(format!("    {kept}. "))
             .with(Tone::Accent, "/retry")
-            .with(Tone::Dim, " sends it again."),
+            .with(Tone::Dim, format!(" {retry}.")),
     );
     lines
 }
@@ -2952,6 +2958,10 @@ fn step_here(remedy: &Remedy) -> Option<(&'static str, &'static str)> {
     match remedy {
         Remedy::SignIn { .. } => Some(("/login", "signs you in, here.")),
         Remedy::RaiseCap { .. } => Some(("/settings", "shows the cap and raises it, here.")),
+        Remedy::AllowMoreRounds { .. } => Some((
+            "/settings",
+            "changes `rounds`, how many a turn may take, here.",
+        )),
         Remedy::PickModel { .. } => Some(("/model", "moves this chat to another of your models.")),
         Remedy::Shorten => Some(("/clear", "starts again, without the earlier messages.")),
         _ => None,
@@ -3149,6 +3159,17 @@ mod tests {
             "nobody is signed in",
         ));
         assert_eq!(sign_in[1], "    /login signs you in, here.");
+
+        // What a long turn did is there, and not only the message.
+        let rounds = shown(ActonAIError::tool_rounds_exceeded(200));
+        assert_eq!(
+            rounds[1],
+            "    /settings changes `rounds`, how many a turn may take, here."
+        );
+        assert_eq!(
+            rounds[2],
+            "    What it did is kept. /retry goes on with it."
+        );
 
         // Taken elsewhere, so the error alone says it.
         let key = shown(

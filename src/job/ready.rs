@@ -202,6 +202,9 @@ impl Settled {
             // A job is what it was started as: its runs go by one set of
             // rules, whatever happens to the file.
             .follow_config_file(false);
+        if let Some(most) = rules.rounds_unless_set {
+            builder = builder.tool_rounds_unless_set(most);
+        }
         if !self.stand_ins {
             builder = builder.no_stand_ins();
         }

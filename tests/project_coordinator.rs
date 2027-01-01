@@ -89,6 +89,7 @@ async fn it_starts_a_task_and_reads_it_and_can_do_nothing_more() {
 
     let said = lead.starts("builder", "write milk.txt fresh").await;
     assert!(said.contains(r#""task":1"#), "{said}");
+    assert!(!said.contains("does_not_see"), "{said}");
     let task = app.answered(1).await;
     assert_eq!(task.by, HandedOutBy::TheCoordinator);
     let read = lead.calls("read_task", json!({ "task": 1 })).await;
@@ -155,7 +156,10 @@ async fn it_starts_a_task_and_reads_it_and_can_do_nothing_more() {
         "agent": "builder", "words": "write tea.txt green", "changes_files": true,
         "budget": { "tokens": 9_000_000 }, "agreed": true, "by": "the_person",
     });
-    lead.calls("start_task", odd).await;
+    let said = lead.calls("start_task", odd).await;
+    for part in ["does_not_see", "write milk.txt fresh", "tell_task"] {
+        assert!(said.contains(part), "{part}: {said}");
+    }
     let task = app.answered(2).await;
     assert_eq!((task.budget, task.by), (None, HandedOutBy::TheCoordinator));
     app.ends().await;
