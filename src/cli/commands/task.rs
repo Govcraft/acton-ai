@@ -265,6 +265,7 @@ impl Command<'_> {
             agent: agent.cloned(),
             words: words.to_string(),
             writes,
+            folder: None,
             budget: budget.over(now.project.task_budget),
         };
         let handed = self.desk.ask(hand_out).await?.result;

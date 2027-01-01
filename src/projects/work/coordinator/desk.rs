@@ -4,6 +4,7 @@
 //! [`Errand`]s, so there is nothing a model can call that merges, throws
 //! away, or changes a budget.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use acton_reactive::prelude::*;
@@ -19,6 +20,7 @@ use crate::agents::{AgentsLooked, LookAtAgents};
 use crate::approval::refusal::{declined_saying, NOT_STARTED};
 use crate::config::tool::PERSON_REPLY;
 use crate::projects::work::runs::GIT_LIMIT;
+use crate::projects::FolderUnusable;
 use crate::tell;
 use crate::worktrees::{Change, HowChanged};
 
@@ -37,6 +39,7 @@ pub(super) enum Errand {
         agent: Option<String>,
         words: String,
         writes: bool,
+        folder: Option<PathBuf>,
     },
     TellTask {
         number: u32,
@@ -75,6 +78,7 @@ pub(in crate::projects::work) enum Wished {
         agent: Option<String>,
         words: String,
         writes: bool,
+        folder: Option<PathBuf>,
     },
     Tell {
         number: u32,
@@ -131,7 +135,12 @@ impl Way {
             Errand::ListTeam => self.team().await,
             Errand::ListTasks => {
                 let view = self.view().await?;
-                let tasks: Vec<_> = view.tasks.iter().map(in_a_line).collect();
+                let mut tasks: Vec<_> = view.tasks.iter().map(in_a_line).collect();
+                if view.folders.len() > 1 {
+                    for (says, task) in tasks.iter_mut().zip(view.tasks.iter()) {
+                        says["folder"] = json!(task.task.folder);
+                    }
+                }
                 Ok(json!({ "tasks": tasks, "spent": spent(&view.spending) }))
             }
             Errand::ReadTask { number } => self.read(number).await,
@@ -139,11 +148,13 @@ impl Way {
                 agent,
                 words,
                 writes,
+                folder,
             } => {
                 let what = Wished::Start {
                     agent,
                     words,
                     writes,
+                    folder,
                 };
                 self.wish(super::START_TASK_TOOL, what, leash).await
             }
@@ -187,7 +198,20 @@ impl Way {
         });
         self.can_begin(&project.project, None, &mut nobody).await;
         team.push(nobody);
-        Ok(json!({ "team": team }))
+        let mut says = json!({ "team": team });
+        if view.folders.len() > 1 {
+            // They can have changed since the chat was opened.
+            let folders = view.folders.iter().map(|folder| {
+                let mut says = json!({ "folder": folder.path });
+                if let Some(why) = &folder.trouble {
+                    let (folder, why) = (folder.path.clone(), why.clone());
+                    says["can_not_begin"] = json!(FolderUnusable { folder, why }.to_string());
+                }
+                says
+            });
+            says["folders"] = folders.collect();
+        }
+        Ok(says)
     }
 
     /// Adds to `says` whether the agent could be given a task now.
@@ -201,6 +225,7 @@ impl Way {
             agent: agent.map(str::to_string),
             words: String::new(),
             writes: true,
+            folder: None,
             budget: None,
         };
         match who_does(&self.how, project, &asked).await {

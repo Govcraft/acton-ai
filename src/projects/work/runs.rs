@@ -30,6 +30,7 @@ use crate::instructions::{
 };
 use crate::llm::SamplingParams;
 use crate::memory::ReleaseSession;
+use crate::projects::folders::Standing;
 use crate::projects::ProjectFile;
 use crate::prompt::{BackgroundTurn, CHAT_MAX_TOOL_ROUNDS};
 use crate::record::{KeepConversation, RecordsConfig, TurnRecords};
@@ -977,6 +978,15 @@ impl Setup {
         started: &mut Option<ActonAI>,
     ) -> Result<TaskRuns, TaskError> {
         let has_own_folder = task.writes && !self.in_folder;
+        let found = self.how.folders_of(&self.project).await;
+        // A task goes on in a folder that the project doesn't name any more.
+        let gone = found.iter().find(|one| one.path == task.folder);
+        if let Some(Err(gone)) = gone.map(Standing::usable) {
+            return Err(TaskError::FolderUnusable(gone));
+        }
+        let others = found.iter().filter(|one| one.is_usable());
+        let others = others.filter(|one| !one.is_at(&task.folder));
+        let others: Vec<PathBuf> = others.map(|one| one.path.clone()).collect();
         let mut lost_files = false;
         let folder = if has_own_folder {
             let worktree = self.worktree(task).await?;
@@ -993,9 +1003,7 @@ impl Setup {
             task.provider.clone_from(&becomes.provider);
         }
         let works_for = self.count(task).await?;
-        let ai = self
-            .launch(task, &folder, has_own_folder, works_for)
-            .await?;
+        let ai = self.launch(task, &folder, &others, works_for).await?;
         *started = Some(ai.clone());
 
         let providers = ai.providers();
@@ -1029,7 +1037,7 @@ impl Setup {
 
         let mut runtime = ai.runtime().clone();
         let conversation = opened.conversation(&ai);
-        let mut system = self.system(has_own_folder, task.writes);
+        let mut system = self.system(task, has_own_folder, &others);
         let mut sources = Vec::new();
         if matches!(self.how.instructions, Instructs::Unasked) {
             // Those of the person's own folder, as where they are asked.
@@ -1150,18 +1158,19 @@ impl Setup {
         &self,
         task: &Task,
         folder: &Path,
-        is_its_own: bool,
+        others: &[PathBuf],
         works_for: Vec<AllowanceId>,
     ) -> Result<ActonAI, TaskError> {
         let mut approvals = Approvals::as_configured();
-        if is_its_own {
+        if task.writes && !self.in_folder {
             approvals = approvals.edits_freely_in(folder);
         }
         if self.is_the_coordinator() {
             // The project asks the person where they have to be asked.
             approvals = approvals.that_ask_themselves(coordinator::ASK_THEMSELVES);
         }
-        let mut start = SafeStart::new(folder);
+        let start = SafeStart::new(folder);
+        let mut start = others.iter().fold(start, SafeStart::also_reads);
         if !task.writes {
             let tools = BuiltinTools::available().into_iter();
             start = start.builtin_tools(tools.filter(|tool| !CHANGES_FILES.contains(tool)));
@@ -1209,7 +1218,7 @@ impl Setup {
         self.number == COORDINATOR
     }
 
-    fn system(&self, has_own_folder: bool, writes: bool) -> String {
+    fn system(&self, task: &Task, has_own_folder: bool, others: &[PathBuf]) -> String {
         let mut system = self.how.system.trim_end().to_string();
         system.push_str("\n\n# The project\n\n");
         let does = match self.is_the_coordinator() {
@@ -1222,6 +1231,9 @@ impl Setup {
         }
         if self.is_the_coordinator() {
             system.push_str(coordinator::HOW_TO);
+            if !others.is_empty() {
+                system.push_str(&coordinator::of_folders(&task.folder, others));
+            }
         } else if has_own_folder {
             system.push_str(
                 "\n\nThe folder you work in is a copy of the project that is yours alone. \
@@ -1229,9 +1241,27 @@ impl Setup {
                  so don't commit, and don't make branches. Say at the end what you changed and \
                  how you checked it.",
             );
-        } else if !writes {
+        } else if !task.writes {
             system.push_str(
                 "\n\nYou were asked to look, not to change files. Say at the end what you found.",
+            );
+        }
+        if !self.is_the_coordinator() && !others.is_empty() {
+            let own = task.folder.display();
+            system.push_str(&match has_own_folder {
+                true => format!(
+                    "\n\nThe project has several folders. Yours is a copy of {own}: work in the \
+                     copy, not there."
+                ),
+                false => format!("\n\nThe project has several folders. You are in {own}."),
+            });
+            system.push_str(" The others you can read by their whole paths, and not change:\n\n");
+            for other in others {
+                system.push_str(&format!("- {}\n", other.display()));
+            }
+            system.push_str(
+                "\nThey are as they are on the disk now, without what other tasks changed and the \
+                 user has not merged yet. When something has to change there, say so at the end.",
             );
         }
         let instructions = self.project.instructions.trim();

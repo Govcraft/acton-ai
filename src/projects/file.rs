@@ -78,8 +78,8 @@ pub struct ProjectFile {
     /// What it is for, in a line. Whoever works on it is told.
     pub goal: Option<String>,
     /// The folders it is about, as they are written, with `~` for the home
-    /// folder. See [`folders_at`](Self::folders_at). The first is the one
-    /// that work begins in.
+    /// folder. See [`folders_at`](Self::folders_at). A task changes one of
+    /// them, the first where nobody says which. None may lie in another.
     pub folders: Vec<PathBuf>,
     /// The agents that work on it, by name. `None` for all that there are.
     pub team: Option<Vec<String>>,

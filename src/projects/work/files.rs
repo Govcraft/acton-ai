@@ -362,6 +362,16 @@ fn keep_coordinator(folder: &Path, task: Task) -> Result<Task, TaskError> {
             save(folder, &task).map_err(|error| not_kept(&error))?;
             Ok(task)
         }
+        // It looks from where the project is now.
+        Ok(known) if known.folder != task.folder => {
+            let known = Task {
+                folder: task.folder,
+                revision: known.revision + 1,
+                ..known
+            };
+            save(folder, &known).map_err(|error| not_kept(&error))?;
+            Ok(known)
+        }
         known => known,
     }
 }

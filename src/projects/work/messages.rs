@@ -56,6 +56,10 @@ pub struct HandOut {
     pub words: String,
     /// Whether it may change files.
     pub writes: bool,
+    /// The folder of the project that it works in, by its path or by its
+    /// name, where only one is called so. `None` for the first. It reads the
+    /// others and changes nothing there.
+    pub folder: Option<PathBuf>,
     /// What it may use. `None` for what the project gives each task.
     pub budget: Option<Allowance>,
 }

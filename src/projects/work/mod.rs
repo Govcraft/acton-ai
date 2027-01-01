@@ -36,12 +36,25 @@
 //! question waits in the task's chat until the person answers it. Without a
 //! worktree, as in a folder without git, an agent works in the person's own
 //! files: then it asks for each edit, and only one task that writes is at
-//! work at a time. [`ProjectView::no_worktrees`] says why. A task that was
+//! work at a time. [`FolderView::no_worktrees`] says why. A task that was
 //! handed out to look only has no tool that changes a file.
 //!
 //! Each task has a runtime of its own
 //! [beside](crate::facade::ActonAIBuilder::beside) the application's, with
 //! the providers that may see the project and no other.
+//!
+//! # Several folders
+//!
+//! A project can have several folders, such as the repositories of a server
+//! and of its client. A task works in [one](HandOut::folder) and changes no
+//! other, so work in two of them is two tasks, each with a change of its own.
+//! It reads the others as they are on the disk at that moment, without what
+//! other tasks changed and nobody merged. Where commands run without a
+//! sandbox, only the question before a command keeps it from writing there.
+//!
+//! A folder that is missing, or that overlaps with another, doesn't stop the
+//! project: no task begins in it, and [`FolderView::trouble`] says why. The
+//! tasks of a folder that the project no longer names stay as they are.
 //!
 //! # What they may spend
 //!
@@ -99,6 +112,7 @@ pub use runs::{RuntimeHeld, TaskInstructions, TaskRuns, WorkConfig};
 pub use task::{HandedOutBy, Task, TaskStage};
 
 use super::folder::FoundProject;
+use super::folders::{FolderTrouble, FolderUnusable};
 use crate::accounting::allowances::Used;
 use crate::accounting::Allowance;
 use crate::session::note::NewPlace;
@@ -119,9 +133,9 @@ pub struct ProjectView {
     /// Files of tasks that can't be read, as when a newer version wrote
     /// them. They stay as they are.
     pub unreadable: Arc<[UnreadableTask]>,
-    /// Why agents work in the project's own folder and not in worktrees,
-    /// once that is known. `None` too when the project says that they do.
-    pub no_worktrees: Option<NotMade>,
+    /// The project's folders, in its order. A task works in the first where
+    /// nobody says which.
+    pub folders: Arc<[FolderView]>,
     /// What all tasks used together, and what they may.
     pub spending: Spending,
     /// What the [coordinator] wants to start and the person has
@@ -134,6 +148,19 @@ pub struct ProjectView {
     /// Whether the person [stopped everything](coordinator::StopAll), so
     /// that the coordinator starts nothing.
     pub is_stopped: bool,
+}
+
+/// A folder of a project, at one moment.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct FolderView {
+    /// Its whole path.
+    pub path: PathBuf,
+    /// Why no task begins in it, when it was last looked at.
+    pub trouble: Option<FolderTrouble>,
+    /// Why agents work in the folder itself and not in worktrees, once that
+    /// is known. `None` too when the project says that they do.
+    pub no_worktrees: Option<NotMade>,
 }
 
 /// What a task or a project used so far, and what it may use.
@@ -177,6 +204,14 @@ impl ProjectView {
     #[must_use]
     pub fn task(&self, number: u32) -> Option<&TaskView> {
         self.tasks.iter().find(|view| view.task.number == number)
+    }
+
+    /// The folder at `path` as the project names it, or its first one. `None`
+    /// for one that the project has no more.
+    #[must_use]
+    pub fn folder(&self, path: Option<&Path>) -> Option<&FolderView> {
+        let mut folders = self.folders.iter();
+        folders.find(|folder| path.is_none_or(|path| folder.path == path))
     }
 
     /// The tasks that something is still to become of. While there are any,
@@ -329,6 +364,13 @@ pub enum TaskError {
     NoSuchTask,
     /// The project names no folder.
     NoFolder,
+    /// The project has no such folder.
+    NotItsFolder {
+        /// The one that was asked for.
+        folder: PathBuf,
+    },
+    /// Nothing begins in this folder of the project.
+    FolderUnusable(FolderUnusable),
     /// There is no agent of this name that may be used, or it is not on the
     /// project's team.
     NoAgent {
@@ -436,6 +478,10 @@ impl fmt::Display for TaskError {
         match self {
             Self::NoSuchTask => f.write_str("the project has no such task"),
             Self::NoFolder => f.write_str("the project names no folder to work in"),
+            Self::NotItsFolder { folder } => {
+                write!(f, "{} is no folder of this project", folder.display())
+            }
+            Self::FolderUnusable(folder) => folder.fmt(f),
             Self::NoAgent { name } => {
                 write!(f, "no agent '{name}' may work on this project")
             }

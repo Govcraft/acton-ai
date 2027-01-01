@@ -166,7 +166,7 @@ async fn without_git_one_agent_writes_at_a_time_and_asks() {
         .expect("handed out");
     let asks = |view: &ProjectView| view.task(1).is_some_and(|one| one.now == TaskNow::Asks(1));
     let view = app.once(asks).await;
-    assert!(view.no_worktrees.is_some());
+    assert!(view.folders[0].no_worktrees.is_some());
     app.hand_out(None, "hello").await.expect("handed out");
     let waits = TaskNow::Queued(QueuedFor::Files(1));
     app.once(|view| view.task(2).is_some_and(|one| one.now == waits))
@@ -176,6 +176,7 @@ async fn without_git_one_agent_writes_at_a_time_and_asks() {
         agent: None,
         words: "hello".to_string(),
         writes: false,
+        folder: None,
         budget: None,
     };
     let looks = app.work.ask(looks).await.expect("it answers").result;
