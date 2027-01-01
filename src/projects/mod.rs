@@ -47,6 +47,6 @@ pub use folder::{
 };
 pub use folders::{FolderTrouble, FolderUnusable};
 pub use keeper::{
-    LookAtProjects, ProjectKeeper, ProjectRemoved, ProjectSaved, ProjectsChanged, ProjectsLooked,
-    RemoveProject, SaveProject,
+    AgreeToChecks, ChecksAgreed, LookAtProjects, ProjectKeeper, ProjectRemoved, ProjectSaved,
+    ProjectsChanged, ProjectsLooked, RemoveProject, SaveProject,
 };

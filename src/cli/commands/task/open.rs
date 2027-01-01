@@ -6,6 +6,7 @@
 
 use std::sync::Arc;
 
+use super::checks::{of_check, Printed};
 use super::words::shown;
 use super::{Command, LOST_FILES};
 use crate::cli::chat_ui::style::Theme;
@@ -61,8 +62,13 @@ impl Command<'_> {
         self.aside(&format!(
             "Task {number} is kept as you left it. `{program} task open {number}` opens it again."
         ))?;
-        if task.is_some_and(|task| task.worktree.is_some()) {
+        if let Some(task) = task.filter(|task| task.worktree.is_some()) {
             if let Ok(change) = self.desk.ask(LookAtTask { number }).await?.result {
+                for check in task.check.iter() {
+                    for line in of_check(check, self.of(number, Some(&change)), Printed::End) {
+                        self.aside(&line)?;
+                    }
+                }
                 self.about_the_change(number, &change)?;
             }
         }

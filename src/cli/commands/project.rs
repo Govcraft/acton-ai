@@ -6,6 +6,7 @@
 //! what the tasks and an application find.
 
 mod chat;
+mod check;
 
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
@@ -14,6 +15,7 @@ use serde_json::{json, Value};
 
 use super::agent::providers;
 use crate::accounting::{dollars_to_microusd, Allowance};
+use crate::agreements;
 use crate::approval::make_safe;
 use crate::cli::error::CliError;
 use crate::cli::output::{OutputMode, OutputWriter};
@@ -24,7 +26,8 @@ use crate::cli::{editor, program_name, ConfigSource};
 use crate::prelude::ActorHost;
 use crate::projects::work::UnfinishedTasks;
 use crate::projects::{
-    FoundProject, ProjectChangeError, ProjectFile, RemoveProject, SaveProject, SaveProjectTo,
+    AgreeToChecks, CheckCommands, FoundProject, ProjectChangeError, ProjectFile, RemoveProject,
+    SaveProject, SaveProjectTo,
 };
 
 /// Options for the project command.
@@ -48,7 +51,7 @@ impl ProjectArgs {
             ProjectCommand::Chat {
                 message: Some(_),
                 ..
-            }
+            } | ProjectCommand::Check { .. }
         )
     }
 }
@@ -92,6 +95,9 @@ pub enum ProjectCommand {
         /// Limit neither the dollars nor the tokens of each task.
         #[arg(long, conflicts_with_all = ["task_budget_usd", "task_budget_tokens"])]
         no_task_budget: bool,
+        /// Have no command check the tasks' work.
+        #[arg(long, conflicts_with = "check")]
+        no_check: bool,
         /// Have no agent hand out its tasks: the coordinator is one without
         /// a role, on your default provider.
         #[arg(long, conflicts_with = "coordinator")]
@@ -114,6 +120,17 @@ pub enum ProjectCommand {
         /// Send the chat to a provider that has not seen it.
         #[arg(long, requires = "message")]
         elsewhere: bool,
+    },
+    /// Run the command that checks the tasks' work, in the project's folders
+    /// as they are. It shows you one that you have not agreed to, and asks.
+    /// Until you agree, no task is checked with it.
+    Check {
+        /// The project, as `list` names it. Without this it is the one about
+        /// the folder you are in.
+        project: Option<String>,
+        /// Agree to its commands. Look at them first: `show` prints them.
+        #[arg(long)]
+        agree: bool,
     },
     /// Delete a project's file. This cannot be undone. Its folder stays as
     /// it is.
@@ -164,6 +181,22 @@ pub struct ProjectParts {
     /// The most tokens each task may use.
     #[arg(long, value_name = "NUMBER")]
     pub task_budget_tokens: Option<u64>,
+    /// A command that ends with 0 when the work in a folder is right, such as
+    /// "cargo test". It runs each time an agent has answered and has changed
+    /// files, and an agent whose work fails goes back to it. With several
+    /// folders, FOLDER=COMMAND is for one of them, such as
+    /// "server=cargo test": give it once for each. You agree to a command by
+    /// giving it here.
+    #[arg(long, value_name = "COMMAND", allow_hyphen_values = true)]
+    pub check: Vec<String>,
+    /// How often an agent goes back to work after a check that failed, from 0
+    /// to 5. Without this it is twice.
+    #[arg(long, value_name = "NUMBER")]
+    pub check_tries: Option<u8>,
+    /// How many minutes the command may run, from 1 to 60. Without this it is
+    /// ten.
+    #[arg(long, value_name = "NUMBER")]
+    pub check_minutes: Option<u8>,
     /// The agent that hands out its tasks. Its model and its instructions
     /// are what you talk with in `project chat`.
     #[arg(long, value_name = "NAME")]
@@ -196,6 +229,9 @@ impl ProjectParts {
             && self.budget_tokens.is_none()
             && self.task_budget_usd.is_none()
             && self.task_budget_tokens.is_none()
+            && self.check.is_empty()
+            && self.check_tries.is_none()
+            && self.check_minutes.is_none()
             && self.coordinator.is_none()
             && self.coordinator_asks.is_none()
             && self.instructions.is_none()
@@ -221,6 +257,15 @@ impl ProjectParts {
         }
         if let Some(worktrees) = self.worktrees {
             project.worktrees = worktrees;
+        }
+        if !self.check.is_empty() {
+            project.check = Some(checks(&self.check, &project.folders)?);
+        }
+        if self.check_tries.is_some() {
+            project.check_tries = self.check_tries;
+        }
+        if self.check_minutes.is_some() {
+            project.check_minutes = self.check_minutes;
         }
         if self.coordinator.is_some() {
             project.coordinator.clone_from(&self.coordinator);
@@ -256,6 +301,45 @@ impl ProjectParts {
     }
 }
 
+/// What `--check` says. One that begins with the name of a folder of the
+/// project and `=` is for that folder.
+fn checks(given: &[String], folders: &[PathBuf]) -> Result<CheckCommands, CliError> {
+    let for_a_folder = |given: &String| {
+        let (name, command) = given.split_once('=')?;
+        let is_it = |folder: &PathBuf| {
+            folder.file_name().is_some_and(|own| own == name) || folder == Path::new(name)
+        };
+        let is_one = folders.iter().any(is_it);
+        is_one.then(|| (name.to_string(), command.trim().to_string()))
+    };
+    if let [one] = given {
+        if for_a_folder(one).is_none() {
+            return Ok(CheckCommands::One(one.trim().to_string()));
+        }
+    }
+    let each = given.iter().map(|one| {
+        for_a_folder(one).ok_or_else(|| {
+            CliError::request(format!(
+                "`--check {}` does not say which folder it is for. With more than one, each is \
+                 FOLDER=COMMAND, with a folder of the project",
+                make_safe(one)
+            ))
+        })
+    });
+    each.collect::<Result<_, _>>().map(CheckCommands::ByFolder)
+}
+
+/// The commands in `now` that `before` didn't have for the same folder.
+fn new_checks(before: Option<&ProjectFile>, now: &ProjectFile) -> Vec<(PathBuf, String)> {
+    let home = dirs::home_dir().unwrap_or_default();
+    let before = before.map(|before| before.checks_at(&home));
+    let before = before.unwrap_or_default();
+    let now = now.checks_at(&home).into_iter();
+    let new = now.filter(|one| !before.contains(one));
+    new.map(|(folder, command)| (folder, command.to_string()))
+        .collect()
+}
+
 /// Execute the project command.
 pub async fn execute<'a>(
     args: &ProjectArgs,
@@ -273,6 +357,10 @@ pub async fn execute<'a>(
         let desk = (config_path.into(), provider, trust);
         let said = message.as_deref().map(|words| (words, *elsewhere));
         return chat::execute(project.as_deref(), said, output, desk).await;
+    }
+    if let ProjectCommand::Check { project, agree } = &args.command {
+        let desk = (config_path.into(), provider, trust);
+        return check::execute(project.as_deref(), *agree, output, desk).await;
     }
     if provider.is_some() {
         return Err(CliError::request(
@@ -319,7 +407,8 @@ impl Command<'_> {
                 }
                 let text = project.to_text();
                 let text = text.map_err(|error| CliError::request(error.to_string()))?;
-                self.save(SaveProjectTo::New, text).await
+                // They gave all of it here.
+                self.save(SaveProjectTo::New, text, None).await
             }
             ProjectCommand::Edit {
                 project,
@@ -329,6 +418,7 @@ impl Command<'_> {
                 every_provider,
                 no_budget,
                 no_task_budget,
+                no_check,
                 no_coordinator,
                 parts,
             } => {
@@ -337,6 +427,7 @@ impl Command<'_> {
                     || *every_provider
                     || *no_budget
                     || *no_task_budget
+                    || *no_check
                     || *no_coordinator;
                 if rename.is_none() && !takes_away && parts.is_empty() {
                     return self.in_editor(project).await;
@@ -361,15 +452,24 @@ impl Command<'_> {
                 if *no_task_budget {
                     changed.task_budget = Allowance::default();
                 }
+                if *no_check {
+                    changed.check = None;
+                }
                 if *no_coordinator {
                     changed.coordinator = None;
                 }
                 parts.put_into(&mut changed)?;
-                self.say_saved(&self.desk.change(found, &changed).await?)
+                let before = found.project.clone();
+                // What they gave here they agree to, also where the file had
+                // it already.
+                let before = parts.check.is_empty().then_some(&before);
+                let saved = self.desk.change(found, &changed).await?;
+                self.agree(&saved, before).await?;
+                self.say_saved(&saved)
             }
             ProjectCommand::Remove { project, force } => self.remove(project, *force).await,
             // It needs a model, and is done before this.
-            ProjectCommand::Chat { .. } => Ok(()),
+            ProjectCommand::Chat { .. } | ProjectCommand::Check { .. } => Ok(()),
         }
     }
 
@@ -461,9 +561,45 @@ impl Command<'_> {
         Ok(())
     }
 
-    async fn save(&self, to: SaveProjectTo, text: String) -> Result<(), CliError> {
+    /// Saves what the person typed over what was there `before`.
+    async fn save(
+        &self,
+        to: SaveProjectTo,
+        text: String,
+        before: Option<&ProjectFile>,
+    ) -> Result<(), CliError> {
         let found = self.desk.ask(SaveProject { to, text }).await?.result;
-        self.say_saved(&found.map_err(|why| not_saved(&why))?)
+        let found = found.map_err(|why| not_saved(&why))?;
+        self.agree(&found, before).await?;
+        self.say_saved(&found)
+    }
+
+    /// Notes that the person agreed to the commands which they typed. Those
+    /// that were there `before` may be somebody else's.
+    async fn agree(
+        &self,
+        saved: &FoundProject,
+        before: Option<&ProjectFile>,
+    ) -> Result<(), CliError> {
+        let checks = new_checks(before, &saved.project);
+        let (false, Some(kept_in)) = (checks.is_empty(), agreements::shared_file()) else {
+            return Ok(());
+        };
+        let agree = AgreeToChecks {
+            file: saved.shown.path.clone(),
+            checks,
+            kept_in,
+        };
+        let kept = self.desk.ask(agree).await?.result;
+        kept.map_err(|why| {
+            let why = make_safe(&why.to_string());
+            CliError::request(format!(
+                "the project is saved, and that you agreed to its check is not: {why}. `{} \
+                 project check {}` asks you",
+                program_name(),
+                saved.key
+            ))
+        })
     }
 
     fn say_saved(&self, found: &FoundProject) -> Result<(), CliError> {
@@ -476,6 +612,12 @@ impl Command<'_> {
             .status(&format!("Saved {} in {path}.", found.key))?;
         if let Some(folders) = folders(found) {
             self.output.status(&format!("It is about {folders}."))?;
+        }
+        if found.project.check.is_some() {
+            let (program, key) = (program_name(), &found.key);
+            self.output.status(&format!(
+                "Work in it is checked. `{program} project check {key}` runs the check now."
+            ))?;
         }
         self.say_what_is_amiss(found)
     }
@@ -499,11 +641,17 @@ impl Command<'_> {
             self.output.status("Nothing was changed.")?;
             return Ok(());
         };
+        let before = text;
         let to = SaveProjectTo::Over(shown);
         let text = edited.text.clone();
         let why = match self.desk.ask(SaveProject { to, text }).await {
             Ok(saved) => match saved.result {
-                Ok(found) => return self.say_saved(&found),
+                Ok(found) => {
+                    // What can't be read had nothing that could run.
+                    let before = ProjectFile::parse(&before, &found.key).ok();
+                    self.agree(&found, before.as_ref()).await?;
+                    return self.say_saved(&found);
+                }
                 Err(why) => not_saved(&why).to_string(),
             },
             Err(why) => why.to_string(),
@@ -593,6 +741,16 @@ fn told(found: &FoundProject) -> Value {
         "budget_tokens": project.budget.tokens,
         "task_budget_usd": dollars(project.task_budget),
         "task_budget_tokens": project.task_budget.tokens,
+        "check": match &project.check {
+            None => Value::Null,
+            Some(CheckCommands::One(command)) => json!(command),
+            Some(CheckCommands::ByFolder(each)) => each
+                .iter()
+                .map(|(folder, command)| (folder.clone(), json!(command)))
+                .collect(),
+        },
+        "check_tries": project.check_tries,
+        "check_minutes": project.check_minutes,
         "coordinator": project.coordinator,
         "coordinator_asks": project.coordinator_asks,
         "instructions": project.instructions,

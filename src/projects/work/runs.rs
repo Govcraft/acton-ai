@@ -9,7 +9,7 @@ use std::time::Duration;
 use acton_reactive::prelude::*;
 use runtime::sync::watch;
 
-use super::check::{times_sent_back, CheckBy, Checks, TaskCheck};
+use super::check::{times_sent_back, CheckBy, CheckStep, Checks, TaskCheck};
 use super::coordinator::{self, CoordinatorTools};
 use super::earlier::{self, EarlierChange};
 use super::files::{Broke, ChangeTask, Changed, TaskKept};
@@ -284,6 +284,37 @@ impl WorkConfig {
         apart
     }
 
+    /// What a command of the person's is tried in, in `folder`: as the agent
+    /// of a task would have it there. Nobody answers anything in it, so it
+    /// needs no server and no word of how large a model's window is.
+    pub(super) async fn runtime_to_try_in(
+        &self,
+        folder: &Path,
+        others: &[PathBuf],
+    ) -> Result<ActonAI, TaskError> {
+        let start = SafeStart::new(folder).unattended();
+        let start = others.iter().fold(start, SafeStart::also_reads);
+        let start = match &self.starts {
+            Some(change) => change(start),
+            None => start,
+        };
+        let mut config = started_in(self.config.clone(), folder, folder);
+        config.mcp_servers.clear();
+        let builder = ActonAI::builder().app_name("acton-ai");
+        let builder = builder.safe_start(config, start).map_err(not_started)?;
+        let builder = match &self.adds {
+            Some(adds) => adds(builder),
+            None => builder,
+        };
+        let builder = builder
+            // Nobody asks it anything here.
+            .default_provider(self.ai.default_provider_name())
+            .without_context_window()
+            .shield_from_tools(&self.tasks)
+            .beside(&self.ai);
+        builder.launch().await.map_err(not_started)
+    }
+
     /// The configuration of one task, with the providers alone that may see
     /// the project.
     fn config_for(&self, project: &ProjectFile, writes: bool) -> ActonAIConfig {
@@ -462,6 +493,14 @@ pub(super) struct TaskSpent {
     pub(super) task: Task,
 }
 
+/// To the project's actor: the task has heard [`CheckAgain`]. What it says
+/// that it does is from after that.
+#[acton_message]
+pub(super) struct HeardToCheck {
+    pub(super) number: u32,
+    pub(super) run: usize,
+}
+
 /// To the project's actor: what the task does now.
 #[acton_message]
 pub(super) struct TaskIs {
@@ -535,6 +574,13 @@ impl Request for Refit {
 struct RefitOver {
     row: RowId,
     result: Result<(), TaskError>,
+}
+
+/// To itself: the check `row` does this now.
+#[acton_message]
+struct CheckGoesOn {
+    row: RowId,
+    step: CheckStep,
 }
 
 /// To itself: this came of the check `row`.
@@ -639,6 +685,7 @@ fn end_of(text: &str) -> String {
 struct CheckAtHand {
     row: RowId,
     by: CheckBy,
+    step: CheckStep,
     /// Says that it is to stop.
     stops: tokio::sync::watch::Sender<bool>,
     /// The check, once its turn has come.
@@ -763,13 +810,11 @@ impl TaskWork {
             if has_answered && matches!(was, Some(Pulse::Works | Pulse::Asks(_))) {
                 let _ = asks_to_check(actor, &setup);
             }
-            let is_checked = has_answered && actor.model.checking.is_some();
+            let at_hand = actor.model.checking.as_ref().filter(|_| has_answered);
+            let step = at_hand.map(|check| check.step);
             // It has answered once that is over.
-            let stage = stage.filter(|_| !is_checked);
-            let now = match is_checked {
-                true => TaskNow::Checking,
-                false => pulse.now(),
-            };
+            let stage = stage.filter(|_| step.is_none());
+            let now = step.map_or_else(|| pulse.now(), TaskNow::Checking);
             Reply::pending(async move {
                 let change = stage.map(|stage| match stage {
                     // The chat can't tell how it came to that, and the task
@@ -805,10 +850,17 @@ impl TaskWork {
             };
             let rests = matches!(actor.model.known, None | Some(Pulse::Rests(_)));
             let now = match rests && asks_to_check(actor, &setup) {
-                true => TaskNow::Checking,
+                true => TaskNow::Checking(CheckStep::Command),
                 false => actor.model.known.as_ref().map_or(TaskNow::Open, Pulse::now),
             };
-            Reply::pending(async move { setup.is(now, None).await })
+            Reply::pending(async move {
+                let heard = HeardToCheck {
+                    number: setup.number,
+                    run: setup.run,
+                };
+                tell::while_running(&setup.work, heard).await;
+                setup.is(now, None).await;
+            })
         })
         .mutate_on::<Refit>(|actor, ctx| {
             let (to, asker) = (ctx.message().to.clone(), ctx.reply_envelope());
@@ -892,9 +944,17 @@ impl TaskWork {
                 // nothing to check.
                 return Reply::pending(async move { is_over(&runs.session, row).await });
             };
+            let tells = actor.handle().clone();
+            let of = row.clone();
             let check = Checks {
                 setup,
                 runs,
+                goes_on: Box::new(move |step| {
+                    let (tells, row) = (tells.clone(), of.clone());
+                    Box::pin(async move {
+                        tell::while_running(&tells, CheckGoesOn { row, step }).await;
+                    })
+                }),
                 by: at_hand.by.clone(),
                 sent_back: times_sent_back(&view),
                 stops: at_hand.stops.subscribe(),
@@ -906,6 +966,16 @@ impl TaskWork {
             at_hand.runs = Some(BackgroundTurn::start(actor.handle(), check));
             actor.model.checking = Some(at_hand);
             Reply::ready()
+        })
+        .mutate_on::<CheckGoesOn>(|actor, ctx| {
+            let CheckGoesOn { row, step } = ctx.message().clone();
+            let at_hand = actor.model.checking.as_mut();
+            let at_hand = at_hand.filter(|check| check.row == row);
+            let (Some(at_hand), Some(setup)) = (at_hand, actor.model.setup.clone()) else {
+                return Reply::ready();
+            };
+            at_hand.step = step;
+            Reply::pending(async move { setup.is(TaskNow::Checking(step), None).await })
         })
         .mutate_on::<StopErrand>(|actor, ctx| {
             let at_hand = actor.model.checking.as_ref();
@@ -1109,6 +1179,7 @@ fn asks_to_check(actor: &mut Running, setup: &Arc<Setup>) -> bool {
     actor.model.checking = Some(CheckAtHand {
         row: errand.row().clone(),
         by,
+        step: CheckStep::Command,
         stops: tokio::sync::watch::Sender::new(false),
         runs: None,
     });

@@ -167,6 +167,11 @@ impl TaskDesk {
             settings.iter().fold(start, SafeStart::settings_file)
         })
         .adding(adds);
+        // Without a place for the answers, no command checks any work.
+        let how = match crate::agreements::shared_file() {
+            Some(kept) => how.agreed_in(kept),
+            None => how,
+        };
         let how = match answers {
             Answers::Nobody => how.unattended(),
             Answers::ThePerson => how,
@@ -191,6 +196,11 @@ impl TaskDesk {
     {
         let answer = self.work.ask_with_timeout(request, STEP_REPLY).await;
         answer.map_err(|error| CliError::request(format!("the tasks did not answer: {error}")))
+    }
+
+    /// Whether the commands of agents run in a sandbox.
+    pub(crate) fn is_sandboxed(&self) -> bool {
+        self.runtime.ai.sandbox_config().is_some()
     }
 
     /// Who has the tasks.

@@ -6,6 +6,7 @@
 //! answer is the only one that has the task open meanwhile, so whatever ends
 //! the command stops the agent.
 
+pub(super) mod checks;
 mod open;
 mod typed;
 pub(super) mod words;
@@ -15,6 +16,7 @@ use std::sync::Arc;
 
 use serde_json::{json, Value};
 
+use self::checks::{ends_as, of_check, told_check, Of, Printed};
 pub(super) use self::typed::does;
 use self::words::{
     after, amount, began, changed, diff_line, kept_by, left, listed, nobody_allowed, not_done,
@@ -36,11 +38,12 @@ use crate::cli::trust::TrustArgs;
 use crate::cli::ConfigSource;
 use crate::error::ActonAIError;
 use crate::projects::work::{
-    FitTask, FollowUp, HandOut, LookAtTask, OpenTask, QueuedFor, ReadTaskDiff, RenameTask,
-    SetTaskBudget, Settle, SettleTask, StartTask, StopTask, SwapTaskVersions, Task, TaskError,
-    TaskNow, TaskRuns, TaskStage, TaskView, WatchTasks,
+    CheckStep, CheckTask, FitTask, FollowUp, HandOut, LookAtTask, OpenTask, QueuedFor,
+    ReadTaskDiff, RenameTask, SetTaskBudget, Settle, SettleTask, StartTask, StopTask,
+    SwapTaskVersions, Task, TaskError, TaskNow, TaskRuns, TaskStage, TaskView, WatchTasks,
 };
-use crate::worktrees::{Change, ChangedFile, HowChanged, MergeAs};
+use crate::stream::CollectedResponse;
+use crate::worktrees::{Change, ChangedFile, HowChanged, MergeAs, WorktreeError};
 
 /// Said when a worktree's files had to be made again.
 const LOST_FILES: &str = "Somebody deleted the files of its worktree. They are back as they were \
@@ -71,6 +74,7 @@ impl TaskArgs {
             TaskCommand::New { .. }
                 | TaskCommand::Start { .. }
                 | TaskCommand::Say { .. }
+                | TaskCommand::Check { .. }
                 | TaskCommand::Fit { back: false, .. }
         )
     }
@@ -157,6 +161,15 @@ pub enum TaskCommand {
         /// Send the task's chat to a provider that has not seen it.
         #[arg(long)]
         elsewhere: bool,
+    },
+    /// Have the project's check look at what a task changed once more, as
+    /// after you changed its files or agreed to the command.
+    ///
+    /// Where it fails, the task's agent goes back to work as it does after an
+    /// answer of its own. The command fails then unless that puts it right.
+    Check {
+        /// Its number, as `list` gives it.
+        task: u32,
     },
     /// Open a task's chat here, to watch the agent, answer what it asks and
     /// tell it more. Leaving the chat stops the agent.
@@ -363,6 +376,7 @@ impl Command<'_> {
                 told.map_err(|why| self.refused(Some(number), &why))?;
                 self.wait_for(number, ended).await
             }
+            TaskCommand::Check { task } => self.check(*task, ended).await,
             TaskCommand::Open { task } => self.open(*task).await,
             TaskCommand::Diff { task, files } => self.diff(*task, files).await,
             TaskCommand::Merge {
@@ -535,6 +549,9 @@ impl Command<'_> {
         };
         if self.output.mode() == OutputMode::Json {
             let mut told = told(&view);
+            if let (Some(check), Some(Ok(change))) = (&view.task.check, &change) {
+                told["check"] = told_check(check, Some(change));
+            }
             if let Some(change) = &change {
                 told["change"] = match change {
                     Ok(change) => told_change(change),
@@ -546,6 +563,13 @@ impl Command<'_> {
         }
         for line in shown(&view) {
             self.output.write_line(&line)?;
+        }
+        if let Some(check) = view.task.check.as_ref().filter(|_| has_change) {
+            self.output.write_line("")?;
+            let change = change.as_ref().and_then(|change| change.as_deref().ok());
+            for line in of_check(check, self.of(number, change), Printed::All) {
+                self.output.write_line(&line)?;
+            }
         }
         match change {
             Some(Ok(change)) => {
@@ -652,6 +676,11 @@ impl Command<'_> {
         for line in began(&change) {
             self.output.status(&line)?;
         }
+        if let Some(check) = &task.check {
+            for line in of_check(check, self.of(number, Some(&change)), Printed::No) {
+                self.output.status(&line)?;
+            }
+        }
         self.about_what_is_left(&change)?;
         if !as_edits && change.wants_signing {
             self.output.status(
@@ -705,6 +734,11 @@ impl Command<'_> {
             let goes = match &looked {
                 Ok(change) => changed(&change.files).join("\n"),
                 Err(TaskError::NoWorktree) => "It has no worktree of its own.".to_string(),
+                Err(TaskError::Worktree(why @ WorktreeError::NotPutBack { .. })) => format!(
+                    "{}. Git has the only copy of the agent's files, and throwing the task away \
+                     loses them.",
+                    make_safe(&why.to_string())
+                ),
                 Err(why) => format!("What it changed can't be looked at: {why}"),
             };
             let goes = match self.left_to_others(number).await? {
@@ -768,85 +802,200 @@ impl Command<'_> {
 
     /// Waits until the task's agent has answered, and writes the answer.
     async fn wait_for(&self, number: u32, ended: Option<&RunsEnded>) -> Result<(), CliError> {
-        let is_read = self.output.mode() == OutputMode::Plain && OutputWriter::stdout_is_tty();
-        let mut arriving = is_read.then(|| {
-            let aside = || Box::new(std::io::stderr()) as Box<dyn std::io::Write + Send>;
-            Arriving::on(std::io::stdout(), (!self.output.is_quiet()).then(aside))
-        });
-        let answered = async {
-            let runs = self.opened(number).await?;
-            if runs.lost_files {
-                self.aside(LOST_FILES)?;
-            }
-            until_answered(&runs.session, arriving.as_mut()).await
+        let opened = self.unless_stopped(ended, self.opened(number)).await;
+        let Some(opened) = opened else {
+            return self.stopped(number, ended).await;
         };
-        let answered = self.unless_stopped(ended, answered).await;
-        let Some(answered) = answered else {
+        let runs = opened?;
+        if runs.lost_files {
+            self.aside(LOST_FILES)?;
+        }
+        self.follow(number, &runs, ended).await?;
+        Ok(())
+    }
+
+    /// Has the work of a task checked, and says what came of it.
+    async fn check(&self, number: u32, ended: Option<&RunsEnded>) -> Result<(), CliError> {
+        let asked = self.desk.ask(CheckTask { number });
+        let Some(opened) = self.unless_stopped(ended, asked).await else {
+            return self.stopped(number, ended).await;
+        };
+        let runs = opened?.result;
+        let runs = runs.map_err(|why| self.refused(Some(number), &why))?;
+        match &self.follow(number, &runs, ended).await?.check {
+            Some(check) => ends_as(&check.outcome, &format!("task {number}")),
+            None => Ok(()),
+        }
+    }
+
+    /// Waits until the agent is done: it has answered, and the project's
+    /// check doesn't send it back to work. Writes what it answers meanwhile,
+    /// and what it changed.
+    async fn follow(
+        &self,
+        number: u32,
+        runs: &TaskRuns,
+        ended: Option<&RunsEnded>,
+    ) -> Result<Arc<Task>, CliError> {
+        let is_read = self.output.mode() == OutputMode::Plain && OutputWriter::stdout_is_tty();
+        let mut arriving = is_read.then(|| self.arriving());
+        let answers = self.answers(number, runs, arriving.as_mut());
+        let Some(answers) = self.unless_stopped(ended, answers).await else {
             if let Some(arriving) = &mut arriving {
                 arriving.end_line()?;
             }
-            return self.stopped(number, ended).await;
+            self.stopped(number, ended).await?;
+            return Ok(Arc::clone(&self.task(number).await?.task));
         };
-        let (last, view) = answered?;
-        let response = match &last.result {
-            Ok(response) => response,
-            Err(error) => {
-                if let Some(arriving) = &mut arriving {
-                    arriving.end_line()?;
-                }
-                show_failed_requests();
-                if error.sent_nothing() {
-                    self.aside(SENT_NOTHING)?;
-                }
-                return Err(error.clone().into());
-            }
-        };
-        let answer = answer_in(&view, &last);
-        // The task's file says so a moment later.
-        let mut now = self.desk.ask(WatchTasks).await?.view;
-        let is_noted = now.wait_for(|now| {
-            let task = now.task(number);
-            task.is_none_or(|one| one.task.stage != TaskStage::Working)
-        });
-        let task = is_noted
-            .await
-            .ok()
-            .and_then(|now| now.task(number).cloned());
-        let has_change = task.is_some_and(|one| one.task.worktree.is_some());
-        let change = match has_change {
+        let answers = answers?;
+        let now = self.desk.ask(WatchTasks).await?.view;
+        let task = now.borrow().task(number).map(|one| Arc::clone(&one.task));
+        let task = task.ok_or_else(|| self.refused(Some(number), &TaskError::NoSuchTask))?;
+        let change = match task.worktree.is_some() {
             true => self.desk.ask(LookAtTask { number }).await?.result.ok(),
             false => None,
         };
-        let refused = response.tool_calls.iter();
-        let refused: Vec<_> = refused
-            .filter(|call| call.had_nobody_to_ask())
-            .map(|call| call.name.as_str())
-            .collect();
+        let change = change.as_deref();
+        let check = task.check.as_ref();
         if self.output.mode() == OutputMode::Json {
-            self.output.write_json(&Answered {
-                metadata: ResponseMetadata::from(response),
-                project: &self.desk.project.key,
-                task: number,
-                text: &response.text,
-                refused: refused.len(),
-                change: change.as_deref().map(told_change),
-            })?;
-            return Ok(());
-        }
-        match (arriving, answer) {
-            (Some(mut arriving), Some(answer)) => {
-                arriving.end(answer)?;
-                self.output.say_if_cut_off(response)?;
+            match &answers.last {
+                Some(response) => self.output.write_json(&Answered {
+                    metadata: ResponseMetadata::from(response),
+                    project: &self.desk.project.key,
+                    task: number,
+                    text: &response.text,
+                    refused: answers.refused.len(),
+                    change: change.map(told_change),
+                    check: check.map(|check| told_check(check, change)),
+                })?,
+                None => {
+                    let mut told = told(&self.task(number).await?);
+                    told["change"] = change.map_or(Value::Null, told_change);
+                    told["check"] = check.map_or(Value::Null, |check| told_check(check, change));
+                    self.output.write_json(&told)?;
+                }
             }
-            _ => self.output.write_answer(response)?,
+            return Ok(task);
         }
+        if let (Some(response), None) = (&answers.last, &arriving) {
+            self.output.write_answer(response)?;
+        }
+        let refused: Vec<_> = answers.refused.iter().map(String::as_str).collect();
         if let Some(said) = nobody_allowed(number, &refused) {
             self.aside(&said)?;
         }
-        if let Some(change) = change {
-            self.about_the_change(number, &change)?;
+        if let Some(check) = check {
+            for line in of_check(check, self.of(number, change), Printed::End) {
+                self.aside(&line)?;
+            }
         }
-        Ok(())
+        if let Some(change) = change {
+            self.about_the_change(number, change)?;
+        }
+        Ok(task)
+    }
+
+    /// What is shown while an answer arrives.
+    fn arriving(&self) -> Arriving<std::io::Stdout> {
+        let aside = || Box::new(std::io::stderr()) as Box<dyn std::io::Write + Send>;
+        Arriving::on(std::io::stdout(), (!self.output.is_quiet()).then(aside))
+    }
+
+    /// Everything that the agent answers until it is done. A person who
+    /// watches sees each answer as it comes.
+    async fn answers(
+        &self,
+        number: u32,
+        runs: &TaskRuns,
+        mut arriving: Option<&mut Arriving<std::io::Stdout>>,
+    ) -> Result<AgentAnswers, CliError> {
+        let mut now = self.desk.ask(WatchTasks).await?.view;
+        let mut chat = runs.session.watch();
+        let mut answers = AgentAnswers::default();
+        let mut seen = None;
+        let mut told = None;
+        loop {
+            let has_more = {
+                let chat = chat.borrow_and_update();
+                let last = chat.last_turn.as_ref().map(|last| last.row.clone());
+                chat.turn.is_some() || last != seen
+            };
+            if has_more {
+                told = None;
+                let (last, view) = until_answered(&runs.session, arriving.as_deref_mut()).await?;
+                seen = Some(last.row.clone());
+                let response = match &last.result {
+                    Ok(response) => response,
+                    Err(error) => {
+                        if let Some(arriving) = arriving {
+                            arriving.end_line()?;
+                        }
+                        show_failed_requests();
+                        if error.sent_nothing() {
+                            self.aside(SENT_NOTHING)?;
+                        }
+                        return Err(error.clone().into());
+                    }
+                };
+                let refused = response.tool_calls.iter();
+                let refused = refused.filter(|call| call.had_nobody_to_ask());
+                answers
+                    .refused
+                    .extend(refused.map(|call| call.name.clone()));
+                if let Some(arriving) = &mut arriving {
+                    match answer_in(&view, &last) {
+                        Some(answer) => {
+                            arriving.end(answer)?;
+                            self.output.say_if_cut_off(response)?;
+                        }
+                        None => self.output.write_answer(response)?,
+                    }
+                    **arriving = self.arriving();
+                }
+                answers.last = Some(response.clone());
+                continue;
+            }
+            // The task's file says a moment after the chat that it answered.
+            let (is_over, checking) = {
+                let now = now.borrow_and_update();
+                let task = now.task(number);
+                let works =
+                    |one: &TaskView| one.task.stage == TaskStage::Working || one.now.is_at_work();
+                let checking = task.and_then(|one| match one.now {
+                    TaskNow::Checking(step) => Some(step),
+                    _ => None,
+                });
+                (!task.is_some_and(works), checking)
+            };
+            if is_over {
+                return Ok(answers);
+            }
+            if let Some(step) = checking.filter(|step| told != Some(*step)) {
+                told = Some(step);
+                self.aside(match step {
+                    CheckStep::WithoutTheChange => {
+                        "The check failed. Now it runs without the change, to see whether that is \
+                         why."
+                    }
+                    _ => "Its work is being checked.",
+                })?;
+            }
+            let goes_on = tokio::select! {
+                changed = chat.changed() => changed.is_ok(),
+                changed = now.changed() => changed.is_ok(),
+            };
+            if !goes_on {
+                return Ok(answers);
+            }
+        }
+    }
+
+    const fn of<'a>(&'a self, task: u32, change: Option<&'a Change>) -> Of<'a> {
+        Of {
+            project: self.desk.project.key.as_str(),
+            task,
+            change,
+        }
     }
 
     /// What the task changed so far, and what can be done with it.
@@ -898,6 +1047,15 @@ impl Command<'_> {
     }
 }
 
+/// What an agent answered until it was done.
+#[derive(Default)]
+struct AgentAnswers {
+    /// The last answer. `None` when it was only checked what it did.
+    last: Option<CollectedResponse>,
+    /// The tools that it was refused because nobody could be asked.
+    refused: Vec<String>,
+}
+
 /// An answer as `--json` prints it.
 #[derive(serde::Serialize)]
 struct Answered<'a> {
@@ -911,6 +1069,8 @@ struct Answered<'a> {
     refused: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     change: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    check: Option<Value>,
 }
 
 #[allow(clippy::trivially_copy_pass_by_ref)] // serde passes it so
@@ -939,6 +1099,7 @@ pub(super) fn told(view: &TaskView) -> Value {
         "is_unpriced": spending.is_unpriced,
         "budget_usd": spending.budget.microusd.map(dollars),
         "budget_tokens": spending.budget.tokens,
+        "check": task.check.as_ref().map(|check| told_check(check, None)),
     })
 }
 

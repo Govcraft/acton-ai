@@ -157,6 +157,17 @@ pub enum CliErrorKind {
         /// The bar that was missed and why that settles nothing.
         reasons: Vec<String>,
     },
+    /// A project's check says that the work is not right.
+    CheckFailed {
+        /// How it failed, as a sentence.
+        why: String,
+    },
+    /// A project's check ran, or did not, and nobody can tell from it whether
+    /// the work is right.
+    CheckUndecided {
+        /// Why, as a sentence.
+        why: String,
+    },
     /// The audit trail's hash chain is broken at a specific entry.
     AuditChainBroken {
         /// The trail that was checked.
@@ -187,7 +198,12 @@ impl CliError {
     /// result, and that result names what went wrong itself.
     #[must_use]
     pub fn answer_was_printed(&self) -> bool {
-        matches!(self.kind, CliErrorKind::AfterAnswer(_))
+        matches!(
+            self.kind,
+            CliErrorKind::AfterAnswer(_)
+                | CliErrorKind::CheckFailed { .. }
+                | CliErrorKind::CheckUndecided { .. }
+        )
     }
 
     /// What kind of failure this is.
@@ -196,7 +212,10 @@ impl CliError {
         match &self.kind {
             CliErrorKind::AfterAnswer(failure) => failure.class(),
             CliErrorKind::AuditChainBroken { .. } => FailureClass::AuditChainBroken,
-            CliErrorKind::EvalFailed { .. } => FailureClass::EvalFailed,
+            CliErrorKind::EvalFailed { .. } | CliErrorKind::CheckFailed { .. } => {
+                FailureClass::EvalFailed
+            }
+            CliErrorKind::CheckUndecided { .. } => FailureClass::Runtime,
             CliErrorKind::Configuration(_)
             | CliErrorKind::Request(_)
             | CliErrorKind::SessionNotFound { .. }
@@ -508,6 +527,9 @@ impl fmt::Display for CliError {
             }
             CliErrorKind::EvalFailed { reasons } => {
                 write!(f, "the evaluation did not pass: {}", as_sentences(reasons))
+            }
+            CliErrorKind::CheckFailed { why } | CliErrorKind::CheckUndecided { why } => {
+                f.write_str(why)
             }
             CliErrorKind::EvalUndecided { reasons } => {
                 write!(

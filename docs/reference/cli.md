@@ -686,6 +686,7 @@ One change for each pull request.
 - Without `--team` every agent of yours works on it, and without `--providers` every provider you have set up may see it. `--every-agent` and `--every-provider` go back to that.
 - `--at-once` says how many tasks may be at work at the same time, and `--worktrees false` has agents work in your folder itself, one that changes files at a time.
 - `--budget-usd` and `--budget-tokens` limit what all tasks together may use, counted from the first one on. `--task-budget-usd` and `--task-budget-tokens` limit each. A limit in dollars alone needs a price for each provider that isn't on this machine. `--no-budget` and `--no-task-budget` take the limits away.
+- `--check "cargo test"` names a command that [checks the work](#have-the-work-checked) of each task, and `--no-check` takes it away.
 - `--coordinator NAME` has an agent of yours [coordinate the work](#talk-with-a-projects-coordinator), and `--no-coordinator` goes back to one without a role on your default provider. `--coordinator-asks true` has you asked before each task that it starts.
 - `project edit` keeps comments and settings it doesn't know. It never overwrites a change that somebody else made to the file in the meantime, and keeps what you wrote in your editor when it can't be saved.
 - `project remove` is refused while the project has a task that waits, is at work, or has a worktree that you did not merge, keep or throw away. A new project never takes over the finished tasks of an older one of the same name, or what they cost.
@@ -719,6 +720,7 @@ The project is the one about the folder you are in. `--project KEY`, before the 
 | `task start N` | Begins one that could not begin, as when the project's limit was used up. One that was stopped, failed or [broke off](#when-the-program-ends-while-agents-work) goes on where it was |
 | `task say N "WORDS"` | Tells the agent more. When its provider is another one by now, that is refused unless you add `--elsewhere` |
 | `task open N` | Shows its chat in this terminal, for you to stay in |
+| `task check N` | Has the [project's command](#have-the-work-checked) check its work again |
 | `task merge N` | Commits the change on the branch you are on, with the task's title, and below it what you asked for where that says more, or with `--message`. `--as-edits` puts it in your files and leaves the commit to you |
 | `task keep N BRANCH` | Keeps the change as a branch |
 | `task fit N` | Has the task's agent [fit its change to your branch](#when-two-changes-clash), where both changed the same places. `--back` goes back to the change from before, and forth again |
@@ -748,6 +750,27 @@ acton-ai task new "Add the tests that are missing." --from 1
 - Task 1 must not be at work, and both work in the same folder, wherever you are.
 
 A project's coordinator can do the same. While a change is not merged, it has to say whether a new task in that folder begins with it or with the project's files. Where you are asked before it starts a task, the question says so.
+
+### Have the work checked
+
+A project can name a command that says whether a task's work is right. It ends with 0 when it is:
+
+```bash
+acton-ai project edit stats-lib-1-0 --check "cargo test"
+acton-ai project check stats-lib-1-0        # run it now, in your folder as it is
+```
+
+It runs in the task's worktree each time an agent has answered and has changed files. Where it fails, the agent is told what it printed and goes back to work, twice at most. `--check-tries` says how often, from 0 to 5. The task has answered once that is over, and `task list` says `checked`, `check failed` or `not checked`.
+
+- **Before the agent hears of a first failure**, the command runs once more without the agent's change. When it fails then too, the change is not what is wrong. The agent isn't sent back, and `task show` has what the command printed both times.
+- **Limits.** The command may run for 10 minutes, or as long as `--check-minutes` says, up to 60. One that takes longer is stopped and has failed. The last 8 KB of what it prints are kept, without the keys and tokens in it, and the agent is told those.
+- **What it may do.** It runs the code that an agent wrote, so it runs as the agent's own commands do: in the sandbox, unless you switched that off.
+- **You agree to it first.** A command that you give with `--check`, or write in your editor with `project edit`, is one you agreed to. One that got into the file another way doesn't run until you do. `project check` shows it, asks you, and runs it. Another command, or the same one for another folder, is asked about again. In a script, `--agree` says yes.
+- **Nothing is blocked.** `task merge` says how the check ended, or that the files have changed since, and merges. `task check N` checks a task again, as after you changed its files yourself. It ends with exit code 8 when the work fails, and 1 when nobody can tell.
+- **With several folders**, give `--check FOLDER=COMMAND` once for each: `--check "server=cargo test" --check "client=npm test"`. One command alone is for all of them.
+- **What it does not promise.** An agent can change the tests that the command runs. Look at those when you read the change.
+- A command that ends with 126 or 127 could not be run, and 75 says that it can't tell. Nobody is sent back to work for these.
+- Without a git worktree nothing is checked, because the files of others are in the same folder.
 
 ### When two changes clash
 
@@ -2069,7 +2092,7 @@ the agent failed from one that never got a fair try.
 | 5 | `provider` | The model provider could not be reached or failed. Running it again may work. From `eval`: the bar was missed, and provider failures or a grader that could not judge can account for it. |
 | 6 | `limit_reached` | The run was stopped at its tool round limit or a spending cap, or `max_tokens` kept cutting off the tool calls the model had to make. |
 | 7 | `no_answer` | The model finished without an answer: its last reply was empty and stayed empty when it was asked to answer, the job asked for a structured answer and got none, or its replies kept ending in the middle of a tool call for a reason other than `max_tokens`. |
-| 8 | `eval_failed` | `eval` ran, and the pass rate missed the bar it was held to. |
+| 8 | `eval_failed` | `eval` ran, and the pass rate missed the bar it was held to. From `project check` and `task check`: the project's command says that the work is not right. |
 | 9 | `no_progress` | The run was stopped because the model kept repeating the same tool calls and getting the same results. |
 | 10 | `sign_in_required` | A provider uses your ChatGPT plan and nobody is signed in, the sign-in ended while the run was going, or `login` did not finish. Run `acton-ai login chatgpt` at a terminal: only a person can fix this, in a browser. |
 | 129 | `interrupted` | Closing the terminal ended the run. The command it was running was stopped with it. A run started with `nohup` goes on instead. |

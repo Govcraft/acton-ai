@@ -74,6 +74,7 @@ pub(super) fn may_go_on(entry: &Entry) -> bool {
 pub(super) fn handlers(work: &mut ManagedActor<Idle, ProjectWork, Supervising>) {
     work.mutate_on_sync::<EnterProject>(|actor, ctx| {
         if !std::mem::replace(&mut actor.model.entered, true) {
+            actor.model.visits += 1;
             others::seeks(actor);
         }
         go_on(actor);

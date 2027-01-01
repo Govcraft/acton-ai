@@ -7,7 +7,7 @@ use std::sync::Arc;
 use acton_reactive::prelude::*;
 use tokio::sync::watch;
 
-use super::{ProjectView, Settle, Task, TaskError, TaskRuns};
+use super::{ProjectView, Settle, Task, TaskCheck, TaskError, TaskRuns};
 use crate::accounting::Allowance;
 use crate::agreements::Answer;
 use crate::types::ChangeId;
@@ -239,6 +239,38 @@ pub struct CheckAnswered {
 impl Request for AnswerCheck {
     type Response = CheckAnswered;
 }
+
+/// Runs a command once in a folder of the project as it is now, as it would
+/// run there to check a task's work. So the person sees what it says before a
+/// task is checked with it, and that it passes without anybody's change.
+///
+/// Nobody is asked about it: send it when they pressed a button beside the
+/// command. The project's file need not have it. What it writes stays in the
+/// folder, which is the person's own. It may run as long as a check, and
+/// [`StopTrials`] stops it.
+#[acton_message]
+pub struct TryCheck {
+    /// The folder, by its whole path.
+    pub folder: PathBuf,
+    /// The command.
+    pub command: String,
+}
+
+/// Reply to [`TryCheck`].
+#[acton_message]
+pub struct CheckTried {
+    /// What came of it, or [`TaskError::NotItsFolder`].
+    pub result: Result<TaskCheck, TaskError>,
+}
+
+impl Request for TryCheck {
+    type Response = CheckTried;
+}
+
+/// Stops every command that is being [tried](TryCheck). Their replies say
+/// that they were stopped.
+#[acton_message]
+pub struct StopTrials;
 
 /// Says that the person comes to work in the project, as when they open its
 /// page or its chat. Don't send it for who only looks at a list.

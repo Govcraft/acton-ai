@@ -1,6 +1,6 @@
 //! What the person says of the command that checks the tasks' work.
 
-use super::super::check::{answered, shown};
+use super::super::check::{answered, shown, CheckStep};
 use super::super::messages::{
     AnswerCheck, CheckAnswered, CheckCommand, CheckTask, ChecksLooked, LookAtChecks,
 };
@@ -128,7 +128,8 @@ pub(super) fn begins(actor: &mut Work, number: u32) {
         return;
     };
     if std::mem::take(&mut entry.is_to_check) {
-        entry.now = TaskNow::Checking;
+        entry.now = TaskNow::Checking(CheckStep::Command);
+        entry.hears_of_check = true;
         actor.handle().tracker().spawn(async move {
             tell::while_running(&child, CheckAgain).await;
         });

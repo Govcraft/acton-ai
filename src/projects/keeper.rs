@@ -11,7 +11,9 @@ use std::sync::Arc;
 use acton_reactive::prelude::*;
 
 use super::folder::{FoundProject, ProjectChangeError, ProjectFolder, ProjectList, SaveProjectTo};
-use crate::agreements::FileShown;
+use super::work::shown_check as shown;
+use crate::agreements::{self, Answer, FileShown};
+use crate::clock::TimeSource;
 use crate::tell;
 
 /// Asks for the projects as their files are now.
@@ -83,6 +85,36 @@ impl Request for RemoveProject {
     type Response = ProjectRemoved;
 }
 
+/// Notes that the person agreed to commands that check a project's tasks,
+/// because they typed them: into a form, or on a command line. Send it once
+/// the project is saved, with the commands that are new in it. One that the
+/// file had before may be somebody else's, and the person is asked about it
+/// with [`AnswerCheck`](super::work::AnswerCheck).
+///
+/// No tool a model is given sends this.
+#[acton_message]
+pub struct AgreeToChecks {
+    /// The project's file.
+    pub file: PathBuf,
+    /// The whole path of each folder, and the command for it, as
+    /// [`ProjectFile::checks_at`](super::ProjectFile::checks_at) has them.
+    pub checks: Vec<(PathBuf, String)>,
+    /// Where the answers are kept: the file that the tasks are given with
+    /// [`WorkConfig::agreed_in`](super::work::WorkConfig::agreed_in).
+    pub kept_in: PathBuf,
+}
+
+/// Reply to [`AgreeToChecks`].
+#[acton_message]
+pub struct ChecksAgreed {
+    /// Why it isn't kept, if it is not.
+    pub result: Result<(), ProjectChangeError>,
+}
+
+impl Request for AgreeToChecks {
+    type Response = ChecksAgreed;
+}
+
 /// The projects are others than before.
 ///
 /// Broadcast after a look or a change that made a difference. A task that
@@ -107,6 +139,7 @@ enum Asked {
     Look,
     Save(SaveProject),
     Remove(RemoveProject),
+    Agree(AgreeToChecks),
 }
 
 /// What is said to whoever asked.
@@ -115,6 +148,7 @@ enum Said {
     Looked,
     Saved(Box<Result<FoundProject, ProjectChangeError>>),
     Removed(Result<(), ProjectChangeError>),
+    Agreed(Result<(), ProjectChangeError>),
 }
 
 /// Reads and writes the projects that a person keeps in files.
@@ -168,6 +202,10 @@ impl ProjectKeeper {
                 let asked = Asked::Remove(ctx.message().clone());
                 take(actor, asked, ctx.reply_envelope());
             })
+            .mutate_on_sync::<AgreeToChecks>(|actor, ctx| {
+                let asked = Asked::Agree(ctx.message().clone());
+                take(actor, asked, ctx.reply_envelope());
+            })
             .mutate_on::<WorkDone>(|actor, ctx| {
                 let WorkDone { now, answers } = ctx.message().clone();
                 let is_new = now != *actor.model.now;
@@ -203,6 +241,7 @@ async fn tell_asker(asker: &OutboundEnvelope, said: Said, now: &Arc<ProjectList>
             tell::the_asker(asker, ProjectSaved { result }).await;
         }
         Said::Removed(result) => tell::the_asker(asker, ProjectRemoved { result }).await,
+        Said::Agreed(result) => tell::the_asker(asker, ChecksAgreed { result }).await,
     }
 }
 
@@ -261,7 +300,21 @@ fn do_it(folder: &ProjectFolder, asked: Asked) -> (ProjectList, Said) {
             let removed = folder.remove(&shown);
             (folder.find(), Said::Removed(removed))
         }
+        Asked::Agree(agree) => (folder.find(), Said::Agreed(agreed(&agree))),
     }
+}
+
+fn agreed(to: &AgreeToChecks) -> Result<(), ProjectChangeError> {
+    let now = TimeSource::system().now();
+    for (folder, command) in &to.checks {
+        let is_shown = shown(&to.file, folder, command);
+        let kept = agreements::record_in(&to.kept_in, &is_shown, Answer::Use, now);
+        kept.map_err(|error| ProjectChangeError::Failed {
+            path: to.kept_in.clone(),
+            reason: error.to_string(),
+        })?;
+    }
+    Ok(())
 }
 
 impl Asked {
@@ -275,6 +328,7 @@ impl Asked {
             Self::Look => Said::Looked,
             Self::Save(_) => Said::Saved(Box::new(Err(why))),
             Self::Remove(_) => Said::Removed(Err(why)),
+            Self::Agree(_) => Said::Agreed(Err(why)),
         }
     }
 }
@@ -379,6 +433,27 @@ mod tests {
 
     #[acton_actor]
     struct Heard;
+
+    #[tokio::test]
+    async fn what_the_person_typed_is_agreed_to() {
+        let place = place().await;
+        let (file, folder) = (place.root.join("shop.md"), place.root.join("shop"));
+        let kept_in = place.root.join("agreed/files.jsonl");
+        let agree = AgreeToChecks {
+            file: file.clone(),
+            checks: vec![(folder.clone(), "make test".to_string())],
+            kept_in: kept_in.clone(),
+        };
+        let agreed = place.keeper.ask(agree).await.expect("an answer").result;
+        agreed.expect("it is kept");
+        let answer = |command: &str| {
+            let is_shown = shown(&file, &folder, command);
+            let state = agreements::state_in(&kept_in, &is_shown).expect("read");
+            state.answer()
+        };
+        assert_eq!(answer("make test"), Some(Answer::Use));
+        assert_eq!(answer("make all"), None);
+    }
 
     #[tokio::test]
     async fn a_project_with_an_unfinished_task_stays() {

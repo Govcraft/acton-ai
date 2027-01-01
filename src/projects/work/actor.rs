@@ -11,6 +11,7 @@ mod fits;
 mod gate;
 mod lead;
 mod others;
+mod trying;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::{Deref, DerefMut};
@@ -25,8 +26,8 @@ use super::coordinator::CoordinatorOpened;
 use super::files::{Changed, ReadTasks, TaskFiles, TaskList, TasksRead, UnreadableTask};
 use super::from_task::{NotFromTask, Numbers, Source};
 use super::runs::{
-    may_use, works_in_folder, End, GoesOn, SaidToTask, Say, Setup, TaskBegan, TaskEnded, TaskIs,
-    TaskSpent, TaskUses, TaskWork, GIT_LIMIT,
+    may_use, works_in_folder, End, GoesOn, HeardToCheck, SaidToTask, Say, Setup, TaskBegan,
+    TaskEnded, TaskIs, TaskSpent, TaskUses, TaskWork, GIT_LIMIT,
 };
 use super::steps::{change, hand_out, who_does, Doer};
 use super::task::{title_of, Task, TaskStage, COORDINATOR};
@@ -175,6 +176,10 @@ pub struct ProjectWork {
     /// Whether the person works in the project, so that what broke off may go
     /// on.
     entered: bool,
+    /// How often the person came to work in it.
+    visits: usize,
+    /// Changes when the commands that the person tries are to stop.
+    trials: tokio::sync::watch::Sender<usize>,
     /// How the tasks' files were when they were last looked at.
     seen: Arc<super::files::Stamps>,
     lead: gate::Lead,
@@ -299,6 +304,9 @@ struct Entry {
     check_by: tokio::sync::watch::Sender<Option<CheckBy>>,
     /// Whether its work is to be checked once its chat is open.
     is_to_check: bool,
+    /// Whether its actor has still to hear that. What it says until then is
+    /// from before.
+    hears_of_check: bool,
 }
 
 /// What a run of a task uses.
@@ -368,6 +376,7 @@ impl Entry {
             uses: None,
             check_by: tokio::sync::watch::Sender::default(),
             is_to_check: false,
+            hears_of_check: false,
         }
     }
 
@@ -453,12 +462,18 @@ impl ProjectWork {
         checks::handlers(&mut work);
         fits::handlers(&mut work);
         others::handlers(&mut work);
+        trying::handlers(&mut work);
         work.after_start(|actor| {
             let me = actor.handle().clone();
             Reply::pending(async move {
                 me.subscribe::<ProjectsChanged>().await;
                 me.send(ProjectUses).await;
             })
+        });
+        work.before_stop(|actor| {
+            // The actor waits for the work beside its mailbox.
+            actor.model.trials.send_modify(|stopped| *stopped += 1);
+            Reply::ready()
         });
         work.after_stop(|actor| {
             let books = actor.model.spend.books.clone();
@@ -758,6 +773,9 @@ fn from_the_person(work: &mut ManagedActor<Idle, ProjectWork, Supervising>) {
     });
     work.mutate_on_sync::<LeaveProject>(|actor, ctx| {
         actor.model.leaving.push(ctx.reply_envelope());
+        // Who comes back enters anew.
+        actor.model.entered = false;
+        actor.model.trials.send_modify(|stopped| *stopped += 1);
         gate::nobody_answers(actor, &TaskError::Stopping);
         let (mut open, mut askers) = (Vec::new(), Vec::new());
         let mut later = Vec::new();
@@ -814,11 +832,12 @@ fn from_the_tasks(work: &mut ManagedActor<Idle, ProjectWork, Supervising>) {
                     };
                 }
                 let askers = std::mem::take(&mut entry.opening);
+                // Who hears that it is open finds it being checked.
+                checks::begins(actor, number);
                 hear(actor, askers, &result);
                 if number == COORDINATOR {
                     lead::is_open(actor);
                 }
-                checks::begins(actor, number);
                 go_on(actor);
                 return;
             }
@@ -843,6 +862,7 @@ fn from_the_tasks(work: &mut ManagedActor<Idle, ProjectWork, Supervising>) {
             entry.words = None;
             entry.agreed = false;
             entry.is_to_check = false;
+            entry.hears_of_check = false;
             if entry.goes_on.take().is_some() && why != TaskError::OpenElsewhere {
                 entry.trouble = Some(why);
             }
@@ -871,10 +891,17 @@ fn from_the_tasks(work: &mut ManagedActor<Idle, ProjectWork, Supervising>) {
         if let Some(task) = task {
             entry.task = task;
         }
-        if entry.now != TaskNow::Stopping {
+        if entry.now != TaskNow::Stopping && !entry.hears_of_check {
             entry.now = now;
         }
         go_on(actor);
+    });
+    work.mutate_on_sync::<HeardToCheck>(|actor, ctx| {
+        let HeardToCheck { number, run } = ctx.message().clone();
+        let entry = actor.model.tasks.any_mut(&number);
+        if let Some(entry) = entry.filter(|entry| entry.is_run(run)) {
+            entry.hears_of_check = false;
+        }
     });
     work.mutate_on_sync::<TaskUses>(|actor, ctx| {
         let TaskUses {
@@ -935,6 +962,7 @@ fn from_the_tasks(work: &mut ManagedActor<Idle, ProjectWork, Supervising>) {
             entry.task = task;
         }
         entry.runs = None;
+        entry.hears_of_check = false;
         actor.model.spend.run_is_over(entry);
         entry.now = TaskNow::AtRest;
         let child = entry.child.take();

@@ -117,7 +117,7 @@ fn standing(view: &ProjectView) -> Vec<(Tone, String)> {
             count(&|one| {
                 matches!(
                     one.now,
-                    TaskNow::Working | TaskNow::Starting | TaskNow::Checking
+                    TaskNow::Working | TaskNow::Starting | TaskNow::Checking(_)
                 )
             }),
             "at work",

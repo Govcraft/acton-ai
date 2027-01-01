@@ -10,13 +10,14 @@ use crate::cli::program_name;
 use crate::cli::projects::{folder_in, limit};
 use crate::cli::settings::tilde;
 use crate::projects::work::{
-    CheckOutcome, EndedBy, ProjectView, Spending, Task, TaskError, TaskNow, TaskStage, TaskView,
+    CheckOutcome, CheckStep, EndedBy, ProjectView, Spending, Task, TaskError, TaskNow, TaskStage,
+    TaskView,
 };
 use crate::projects::FoundProject;
 use crate::worktrees::{Change, ChangedFile, HowChanged, LeftOut, MergeAs, NotKept, NotMerged};
 
 /// `text` in one line that a terminal can show.
-fn line_of(text: &str) -> String {
+pub(super) fn line_of(text: &str) -> String {
     let words: Vec<_> = text.split_whitespace().collect();
     make_safe(&words.join(" "))
 }
@@ -32,7 +33,13 @@ pub(super) fn row(view: &TaskView) -> (&'static str, Option<String>) {
         TaskNow::Asks(_) | TaskNow::Starting | TaskNow::Working | TaskNow::Stopping => {
             return ("at work", None);
         }
-        TaskNow::Checking => return ("being checked", None),
+        TaskNow::Checking(CheckStep::WithoutTheChange) => {
+            return (
+                "being checked",
+                Some("failed, and runs without the change now".to_string()),
+            )
+        }
+        TaskNow::Checking(_) => return ("being checked", None),
         _ => {}
     }
     match &view.task.stage {
