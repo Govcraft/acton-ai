@@ -1,0 +1,458 @@
+//! The project's command says whether a task's work is right.
+#![cfg(unix)]
+
+#[path = "project_tasks/shop.rs"]
+mod shop;
+
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use acton_ai::agreements::Answer;
+use acton_ai::approval::desk;
+use acton_ai::prelude::*;
+use acton_ai::projects::work::{
+    AnswerCheck, CheckFailure, CheckOutcome, CheckTask, EnterProject, LookAtChecks, ProjectView,
+    TaskCheck, TaskError, TaskNow, TaskStage, Undecided,
+};
+use acton_ai::projects::CheckCommands;
+use acton_ai::session::asked::AnswerCall;
+use acton_ai::session::row::{AskedBy, What};
+
+use acton_sandbox::{ProcessSandbox, ProcessSandboxConfig};
+use serde_json::json;
+use shop::*;
+
+/// Fails on a bad file, and says how to put it right.
+const NOT_BAD: &str = "! grep bad note.txt || { echo 'do: write note.txt good'; exit 1; }";
+
+/// What runs the commands: this program's own `main` is the test harness's.
+const WORKER: &str = env!("CARGO_BIN_EXE_acton-ai");
+
+/// The same command where a person has a sandbox: in a process of its own.
+#[tokio::test]
+async fn in_the_sandbox_it_may_take_long_and_leaves_nothing_behind() {
+    let dir = tempfile::tempdir().expect("a folder");
+    let config = ProcessSandboxConfig {
+        timeout: Duration::from_secs(30),
+        ..ProcessSandboxConfig::default()
+    };
+    let runner = Path::new(env!("CARGO_BIN_EXE_acton-ai")).to_path_buf();
+    let sandbox = ProcessSandbox::new(runner, config).leaving_nothing_behind();
+    let run = |command: &str, millis: u64| {
+        let asked = json!({ "command": command, "millis": millis });
+        sandbox.execute_in(Some(dir.path()), "run_check", asked)
+    };
+    let behind = "(sleep 1; touch survived) & pwd; echo wrong >&2; exit 3";
+    let ran = run(behind, 20_000).await.expect("it runs");
+    assert_eq!(ran["end"], json!({ "exited": 3 }), "{ran}");
+    let printed = ran["printed"].as_str().expect("text");
+    let here = dunce::canonicalize(dir.path()).expect("it is there");
+    assert!(printed.contains(&here.display().to_string()), "{printed}");
+    assert!(printed.contains("wrong"), "{printed}");
+    let ran = run("echo before; sleep 20", 500).await.expect("it runs");
+    assert_eq!(ran["end"], json!("time_up"), "{ran}");
+    assert_eq!(ran["printed"], json!("before\n"), "{ran}");
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert!(!dir.path().join("survived").exists());
+}
+
+impl Machine {
+    /// An app whose project has this check, which the person agreed to.
+    async fn checked_by(&self, command: &str) -> App {
+        let app = self.not_agreed(command).await;
+        let agreed = app.says(&self.shop(), command, Answer::Use).await;
+        agreed.expect("it is kept");
+        app
+    }
+
+    async fn not_agreed(&self, command: &str) -> App {
+        let check = CheckCommands::One(command.to_string());
+        let answers = self.root().join("agreed.jsonl");
+        self.app_with(
+            |project| project.check = Some(check),
+            |config| config.agreed_in(answers).checks_run_by(WORKER),
+        )
+        .await
+    }
+
+    /// A command that says that it began, waits until `name` is there, and
+    /// then does `more`.
+    fn waits_for(&self, name: &str, more: &str) -> String {
+        let root = self.root();
+        let root = root.display();
+        format!("touch '{root}/began'; until [ -e '{root}/{name}' ]; do sleep 0.02; done; {more}")
+    }
+
+    async fn began(&self) {
+        let began = self.root().join("began");
+        let begins = async {
+            while !began.exists() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::timeout(PATIENCE, begins)
+            .await
+            .expect("the command begins");
+    }
+
+    fn lets(&self, name: &str) {
+        std::fs::write(self.root().join(name), "").expect("written");
+    }
+}
+
+impl App {
+    async fn says(&self, folder: &Path, command: &str, answer: Answer) -> Result<(), TaskError> {
+        let answer = AnswerCheck {
+            folder: folder.to_path_buf(),
+            command: command.to_string(),
+            answer,
+        };
+        self.work.ask(answer).await.expect("it answers").result
+    }
+
+    async fn checks(&self, number: u32) -> Result<(), TaskError> {
+        let checked = self.work.ask(CheckTask { number }).await;
+        checked.expect("it answers").result.map(drop)
+    }
+
+    /// What came of the check of a task, once its agent has answered.
+    async fn check_of(&self, number: u32) -> TaskCheck {
+        let task = self.answered(number).await;
+        task.check.expect("it was checked")
+    }
+
+    async fn is_checked(&self, number: u32) -> ProjectView {
+        let is_checked = |view: &ProjectView| {
+            view.task(number)
+                .is_some_and(|one| one.now == TaskNow::Checking)
+        };
+        self.once(is_checked).await
+    }
+
+    /// Who asked each question in a task's chat.
+    async fn asked_by(&self, number: u32) -> Vec<AskedBy> {
+        let runs = self.open(number).await.expect("it is open");
+        let view = runs.session.view();
+        let asked = view.rows.iter().filter_map(|row| match &row.what {
+            What::Question(question) => Some(question.by),
+            _ => None,
+        });
+        asked.collect()
+    }
+}
+
+#[tokio::test]
+async fn work_that_is_right_passes() {
+    let machine = Machine::new();
+    let app = machine
+        .checked_by("echo looked; grep -q cocoa note.txt")
+        .await;
+    let one = app.hands_out("write note.txt cocoa").await;
+    let check = app.check_of(one).await;
+    assert_eq!(check.outcome, CheckOutcome::Passed);
+    assert_eq!((check.printed.as_str(), check.sent_back), ("looked", 0));
+    // It is about the change that the person can merge now.
+    let change = app.change(one).await.expect("it is looked at");
+    assert_eq!(check.of.as_ref(), Some(&change.id));
+    assert!(check.wrote.is_empty());
+
+    // Who changed nothing is not checked.
+    let two = app.hands_out("hello").await;
+    let check = app.check_of(two).await;
+    assert_eq!(check.outcome, CheckOutcome::NothingToCheck);
+    app.ends().await;
+}
+
+#[tokio::test]
+async fn an_agent_whose_work_fails_puts_it_right() {
+    let machine = Machine::new();
+    let app = machine.checked_by(NOT_BAD).await;
+    let one = app.hands_out("write note.txt bad").await;
+    let check = app.check_of(one).await;
+    assert_eq!(check.outcome, CheckOutcome::Passed, "{check:?}");
+    assert_eq!(check.sent_back, 1);
+    let told = machine
+        .model
+        .heard_last("The project's check")
+        .expect("it was told");
+    assert!(told.contains("ended with exit code 1"), "{told}");
+    let by = app.asked_by(one).await;
+    assert_eq!(by, [AskedBy::ThePerson, AskedBy::TheirCheck]);
+    // The files were put back before it went on.
+    let change = app.change(one).await.expect("it is looked at");
+    assert_eq!(change.files.len(), 1);
+    app.ends().await;
+}
+
+#[tokio::test]
+async fn an_agent_is_sent_back_so_often_and_no_more() {
+    let machine = Machine::new();
+    let app = machine.checked_by("! grep -q bad note.txt").await;
+    app.changes(|project| project.check_tries = Some(1)).await;
+    let one = app.hands_out("write note.txt bad").await;
+    let check = app.check_of(one).await;
+    let failed = CheckOutcome::Failed(CheckFailure::Exited(1));
+    assert_eq!((check.outcome, check.sent_back), (failed.clone(), 1));
+
+    // A word of the person's begins it anew.
+    app.follow_up(one, "write note.txt bad bad")
+        .await
+        .expect("it is told");
+    let asked_by = [
+        AskedBy::ThePerson,
+        AskedBy::TheirCheck,
+        AskedBy::ThePerson,
+        AskedBy::TheirCheck,
+    ];
+    let is_asked = |view: &ProjectView| {
+        let task = view
+            .task(one)
+            .map(|one| (one.now.clone(), one.task.clone()));
+        task.is_some_and(|(now, task)| {
+            now == TaskNow::Open && task.check.is_some() && task.later.len() == 1
+        })
+    };
+    app.once(is_asked).await;
+    assert_eq!(app.asked_by(one).await, asked_by);
+    let check = app.check_of(one).await;
+    assert_eq!((check.outcome, check.sent_back), (failed, 1));
+    app.ends().await;
+}
+
+#[tokio::test]
+async fn a_check_that_fails_without_the_change_too_decides_nothing() {
+    let machine = Machine::new();
+    let app = machine
+        .checked_by("cat note.txt shop.txt; echo made > made.txt; exit 3")
+        .await;
+    let one = app.hands_out("write note.txt cocoa").await;
+    let check = app.check_of(one).await;
+    let why = Undecided::FailsWithoutToo(CheckFailure::Exited(3));
+    assert_eq!(check.outcome, CheckOutcome::Undecided(why));
+    assert!(check.printed.contains("cocoa"), "{}", check.printed);
+    let without = check.printed_without.expect("it ran without it");
+    assert!(
+        without.contains("tea") && !without.contains("cocoa"),
+        "{without}"
+    );
+    assert_eq!(check.sent_back, 0);
+    assert_eq!(app.asked_by(one).await, [AskedBy::ThePerson]);
+    // All is there again, and it says which file the agent did not write.
+    let folder = app.open(one).await.expect("it is open").folder;
+    let note = std::fs::read_to_string(folder.join("note.txt")).expect("read");
+    assert_eq!(note.trim(), "cocoa");
+    assert_eq!(check.wrote, [Path::new("made.txt")]);
+    app.ends().await;
+}
+
+#[tokio::test]
+async fn a_command_runs_once_the_person_agreed() {
+    let machine = Machine::new();
+    let ran = machine.root().join("ran");
+    let command = format!("touch '{}'", ran.display());
+    let app = machine.not_agreed(&command).await;
+    let one = app.hands_out("write note.txt cocoa").await;
+    let check = app.check_of(one).await;
+    let not_agreed = CheckOutcome::Undecided(Undecided::NotAgreed);
+    assert_eq!(check.outcome, not_agreed);
+    assert!(!ran.exists());
+
+    let looked = app.work.ask(LookAtChecks).await.expect("it answers");
+    let commands = looked.result.expect("they are known");
+    assert_eq!(commands.len(), 1);
+    assert_eq!(
+        (&commands[0].command, &commands[0].answer),
+        (&command, &None)
+    );
+    // An answer about another command says nothing about this one.
+    let folder = machine.shop();
+    let other = app.says(&folder, "true", Answer::Use).await;
+    assert_eq!(other, Err(TaskError::NoCheck));
+    app.says(&folder, &command, Answer::Use)
+        .await
+        .expect("it is kept");
+    app.checks(one).await.expect("it is checked");
+    let passed = |view: &ProjectView| {
+        let task = view.task(one).map(|one| one.task.check.clone());
+        task.flatten()
+            .is_some_and(|check| check.outcome == CheckOutcome::Passed)
+    };
+    app.once(passed).await;
+    assert!(ran.exists());
+
+    // Another command is another question.
+    let next = CheckCommands::One("exit 1".to_string());
+    app.changes(|project| project.check = Some(next)).await;
+    let two = app.hands_out("write note.txt cocoa").await;
+    assert_eq!(app.check_of(two).await.outcome, not_agreed);
+    app.changes(|project| project.check = None).await;
+    assert_eq!(app.checks(two).await.err(), Some(TaskError::NoCheck));
+    app.ends().await;
+}
+
+#[tokio::test]
+async fn a_message_waits_until_the_check_is_over() {
+    let machine = Machine::new();
+    let command = machine.waits_for("go", "true");
+    let app = machine.checked_by(&command).await;
+    let one = app.hands_out("write note.txt cocoa").await;
+    machine.began().await;
+    let view = app.is_checked(one).await;
+    let task = &view.task(one).expect("it is there").task;
+    // Nobody is told that it answered while it isn't known.
+    assert_eq!(task.stage, TaskStage::Working);
+    let heard = machine.model.heard.lock().expect("a lock").len();
+    app.follow_up(one, "hello").await.expect("it is taken");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(machine.model.heard.lock().expect("a lock").len(), heard);
+    machine.lets("go");
+    machine.model.hears(heard + 1).await;
+    let is_over = |view: &ProjectView| {
+        let task = view.task(one);
+        task.is_some_and(|one| one.now == TaskNow::Open && one.task.later == ["hello"])
+    };
+    app.once(is_over).await;
+    assert_eq!(app.check_of(one).await.outcome, CheckOutcome::Passed);
+    app.ends().await;
+}
+
+#[tokio::test]
+async fn a_check_that_is_stopped_puts_the_files_back() {
+    let machine = Machine::new();
+    // It fails with the change, and then waits without it.
+    let wait = machine.waits_for("never", "true");
+    let command = format!("! grep -q cocoa note.txt && {{ {wait}; }}");
+    let app = machine.checked_by(&command).await;
+    let one = app.hands_out("write note.txt cocoa").await;
+    machine.began().await;
+    let task = app.stop(one).await.expect("it is stopped");
+    let stopped = CheckOutcome::Undecided(Undecided::Stopped);
+    assert_eq!(task.check.map(|check| check.outcome), Some(stopped));
+    assert!(matches!(task.stage, TaskStage::Answered { .. }));
+    // Who hears that it stopped finds the agent's files.
+    let change = app.change(one).await.expect("it is looked at");
+    assert_eq!(change.files.len(), 1);
+    app.ends().await;
+}
+
+#[tokio::test]
+async fn a_program_that_dies_while_it_checks_checks_again() {
+    let machine = Machine::new();
+    let wait = machine.waits_for("go", "true");
+    let command = format!("! grep -q cocoa note.txt && {{ {wait}; }}");
+    let app = machine.checked_by(&command).await;
+    let one = app.hands_out("write note.txt cocoa").await;
+    machine.began().await;
+    let heard = machine.model.heard.lock().expect("a lock").len();
+    app.ai.shutdown().await.expect("it stops");
+
+    machine.lets("go");
+    let app = machine.checked_by(&command).await;
+    let is_broken = |view: &ProjectView| {
+        let task = view.task(one);
+        task.is_some_and(|one| one.task.stage == TaskStage::BrokenOff)
+    };
+    loop {
+        if is_broken(&app.look().await) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    app.work.ask(EnterProject).await.expect("it answers");
+    let task = app.answered(one).await;
+    let failed = CheckOutcome::Failed(CheckFailure::Exited(1));
+    // The agent had answered: only the check runs again, and its files are
+    // there for that.
+    assert_eq!(task.check.map(|check| check.outcome), Some(failed));
+    let told = machine.model.heard_last("The project's check");
+    assert!(told.is_some());
+    assert!(machine.model.heard.lock().expect("a lock").len() > heard);
+    app.ends().await;
+}
+
+#[tokio::test]
+async fn work_in_the_folder_itself_is_not_checked() {
+    let machine = Machine::without_git();
+    let app = machine.checked_by("exit 1").await;
+    let one = app.hands_out("write note.txt cocoa").await;
+    // Nobody writes there without a yes.
+    let asks = |view: &ProjectView| {
+        view.task(one)
+            .is_some_and(|one| one.now == TaskNow::Asks(1))
+    };
+    app.once(asks).await;
+    let runs = app.open(one).await.expect("it is open");
+    let ticket = runs.session.view().asked_calls[0].ticket;
+    let chat = runs.session.running().await.expect("it runs");
+    let yes = AnswerCall::new(ticket, desk::Answer::Yes);
+    assert!(chat.ask(yes).await.expect("it answers").taken);
+    let check = app.check_of(one).await;
+    let why = Undecided::NoWorktree;
+    assert_eq!(check.outcome, CheckOutcome::Undecided(why));
+    app.ends().await;
+}
+
+/// Set for this program, started once more, to be the one that is killed. It
+/// names the folder of the machine.
+const DIES_AT: &str = "ACTON_AI_TEST_DIES_AT";
+
+/// Fails on `note.txt`, and without it goes on and on, writing in it: by
+/// itself and in a process group of its own.
+fn goes_on(root: &Path) -> String {
+    let root = root.display();
+    format!(
+        "[ -e note.txt ] && exit 1; \
+         each() {{ while :; do printf x | tee -a note.txt >> $1; sleep 0.05; done; }}; \
+         export -f each; timeout 60 bash -c \"each '{root}/apart'\" & \
+         each '{root}/front'"
+    )
+}
+
+/// Not a test by itself: the program that the other one kills.
+#[tokio::test]
+async fn the_program_that_is_killed() {
+    let Some(root) = std::env::var_os(DIES_AT) else {
+        return;
+    };
+    let machine = Machine::over(root.into());
+    let app = machine.checked_by(&goes_on(&machine.root())).await;
+    let one = app.hands_out("write note.txt cocoa").await;
+    let check = app.check_of(one).await;
+    panic!("it ended by itself: {check:?}");
+}
+
+#[tokio::test]
+async fn a_program_killed_while_the_change_is_out_leaves_it_to_the_next() {
+    let machine = Machine::new();
+    let root = machine.root();
+    let mut program = Command::new(std::env::current_exe().expect("this program"))
+        .args(["--exact", "the_program_that_is_killed"])
+        .env(DIES_AT, &root)
+        .stdout(Stdio::null())
+        .spawn()
+        .expect("started");
+    let written = |name: &str| std::fs::metadata(root.join(name)).map_or(0, |it| it.len());
+    let both = || [written("front"), written("apart")];
+    let since = Instant::now();
+    while both().iter().any(|letters| *letters < 3) {
+        assert_eq!(program.try_wait().expect("known"), None, "it ended");
+        assert!(since.elapsed() < PATIENCE, "it does not run");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // `kill -9`.
+    program.kill().expect("killed");
+    program.wait().expect("gone");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let then = both();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(both(), then, "a command goes on");
+
+    let app = machine.checked_by(&goes_on(&root)).await;
+    let change = app.change(1).await.expect("it is looked at");
+    assert_eq!(change.files.len(), 1);
+    let folder = app.open(1).await.expect("it is open").folder;
+    let note = std::fs::read_to_string(folder.join("note.txt")).expect("read");
+    assert_eq!(note.trim(), "cocoa");
+    app.ends().await;
+}

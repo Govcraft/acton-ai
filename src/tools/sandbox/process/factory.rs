@@ -8,6 +8,8 @@
 
 use std::path::{Path, PathBuf};
 
+use serde_json::Value;
+
 use super::config::ProcessSandboxConfig;
 use super::sandbox::ProcessSandbox;
 use crate::tools::error::ToolError;
@@ -72,6 +74,24 @@ impl ProcessSandboxFactory {
             config,
             own_program: false,
         })
+    }
+
+    /// Runs `tool` in `root`, and stops what it leaves in the background.
+    /// Dropping the future stops all of it.
+    pub(crate) async fn run_to_the_end(
+        &self,
+        root: &Path,
+        tool: &str,
+        args: Value,
+    ) -> Result<Value, ToolError> {
+        if self.lacks_child_guard() {
+            return Err(ToolError::sandbox_error(super::runner::GUARD_MISSING));
+        }
+        let sandbox =
+            acton_sandbox::ProcessSandbox::new(self.exe.clone(), self.config.clone().into());
+        let sandbox = sandbox.leaving_nothing_behind();
+        let ran = sandbox.execute_in(Some(root), tool, args).await;
+        ran.map_err(Into::into)
     }
 
     /// Returns the resolved executable path.

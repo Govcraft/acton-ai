@@ -22,6 +22,7 @@
 //! | merge it, keep it, throw it away or close it | [`SettleTask`] |
 //! | call it something else | [`RenameTask`] |
 //! | let it use more | [`SetTaskBudget`] |
+//! | check its work again, or agree to the command that does | [`CheckTask`], [`LookAtChecks`], [`AnswerCheck`] |
 //! | know what other programs did meanwhile | [`LookAtTasks`] |
 //! | work in the project | [`EnterProject`], and at the end [`LeaveProject`] |
 //! | leave what broke off as it is | [`PutOffTasks`] |
@@ -57,6 +58,22 @@
 //! A folder that is missing, or that overlaps with another, doesn't stop the
 //! project: no task begins in it, and [`FolderView::trouble`] says why. The
 //! tasks of a folder that the project no longer names stay as they are.
+//!
+//! # Whether the work is right
+//!
+//! A project can name a [command](crate::projects::ProjectFile::check) that
+//! says so. It runs each time an agent has answered and has changed files, and
+//! the task [hasn't answered](TaskNow::Checking) before it ends. When it
+//! fails, the agent is told and works on, twice unless the project says
+//! otherwise, and [`Task::check`] has what came of it at last. Only
+//! [`CheckOutcome::Passed`] means that the work was found right, and that of
+//! the change with the id in [`TaskCheck::of`] alone. The person decides what
+//! becomes of a change, checked or not.
+//!
+//! The command runs in the task's worktree and in the sandbox of the agent's
+//! own commands, with its limits but those on time: that is the project's. It
+//! runs code that the agent wrote, and an agent can change the tests that it
+//! runs.
 //!
 //! # What they may spend
 //!
@@ -102,6 +119,7 @@
 //! [`Session`]: crate::session::sessions::Session
 
 mod actor;
+mod check;
 pub mod coordinator;
 mod earlier;
 mod files;
@@ -117,15 +135,18 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 pub use actor::ProjectWork;
+pub(crate) use check::SENT_BACK;
+pub use check::{CheckFailure, CheckOutcome, TaskCheck, Undecided, USUAL_MINUTES, USUAL_TRIES};
 pub use earlier::READ_EARLIER_CHANGE_TOOL;
 pub(super) use files::{has_tasks, unless_unfinished};
 pub use files::{UnfinishedTasks, UnreadableTask};
 pub use from_task::NotFromTask;
 pub use messages::{
-    EnterProject, FollowUp, FollowedUp, HandOut, HandedOut, LeaveProject, LookAtTask, LookAtTasks,
-    OpenTask, ProjectEntered, ProjectLeft, PutOffTasks, ReadTaskDiff, RenameTask, SetTaskBudget,
-    SettleTask, StartTask, StopTask, TaskChangeLooked, TaskDiffRead, TaskOpened, TaskSaid,
-    TasksLooked, TasksPutOff, WatchTasks, WatchingTasks,
+    AnswerCheck, CheckAnswered, CheckCommand, CheckTask, ChecksLooked, EnterProject, FollowUp,
+    FollowedUp, HandOut, HandedOut, LeaveProject, LookAtChecks, LookAtTask, LookAtTasks, OpenTask,
+    ProjectEntered, ProjectLeft, PutOffTasks, ReadTaskDiff, RenameTask, SetTaskBudget, SettleTask,
+    StartTask, StopTask, TaskChangeLooked, TaskDiffRead, TaskOpened, TaskSaid, TasksLooked,
+    TasksPutOff, WatchTasks, WatchingTasks,
 };
 pub use reports::{ReportedLimit, ReportedState, TaskReport, TasksReported};
 pub use runs::{RuntimeHeld, TaskInstructions, TaskRuns, WorkConfig};
@@ -407,6 +428,8 @@ pub enum TaskNow {
     Starting,
     /// Its agent works.
     Working,
+    /// Its agent has answered, and the project's command checks the work.
+    Checking,
     /// Its agent waits for the person's answers to so many questions. They
     /// are in the task's chat.
     Asks(usize),
@@ -422,7 +445,10 @@ impl TaskNow {
     /// Whether it takes one of the places for tasks at work.
     #[must_use]
     pub const fn is_at_work(&self) -> bool {
-        matches!(self, Self::Starting | Self::Working | Self::Asks(_))
+        matches!(
+            self,
+            Self::Starting | Self::Working | Self::Checking | Self::Asks(_)
+        )
     }
 }
 
@@ -596,6 +622,11 @@ pub enum TaskError {
     PersonStoppedIt,
     /// To the coordinator: the agent is at it, or is about to begin.
     AtWork,
+    /// Nothing checks its work: the project names no command for its folder,
+    /// or it changes no files.
+    NoCheck,
+    /// Its agent has not answered, so there is nothing to check yet.
+    NotAnswered,
     /// To the coordinator: the person was asked and said no.
     SaidNo {
         /// What they wrote with it.
@@ -677,6 +708,8 @@ impl fmt::Display for TaskError {
                 "the user stopped this task, and it stays stopped until they write again",
             ),
             Self::AtWork => f.write_str("the task's agent is still at work"),
+            Self::NoCheck => f.write_str("nothing checks the work of this task"),
+            Self::NotAnswered => f.write_str("the task's agent has not answered yet"),
             Self::SaidNo { words: None } => f.write_str("the user said no to it"),
             Self::SaidNo { words: Some(words) } => {
                 write!(f, "the user said no to it, and wrote: {words}")

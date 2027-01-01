@@ -9,6 +9,7 @@ pub use acton_sandbox::runner::env_vars;
 
 use super::protocol::{Request, Response};
 use crate::tools::builtins::{BashTool, EditFileTool, WriteFileTool};
+use crate::tools::check::{CheckTool, CHECK};
 use crate::tools::{ToolError, ToolExecutorTrait};
 
 /// Detours into the sandbox runner when this process was re-exec'd as a
@@ -113,6 +114,7 @@ fn sandbox_tool(tool_name: &str, root: Option<&Path>) -> Option<Box<dyn ToolExec
                 None => tool,
             }
         }) as Box<dyn ToolExecutorTrait>),
+        CHECK => Some(Box::new(CheckTool::new(root).in_callers_group())),
         _ => None,
     }
 }

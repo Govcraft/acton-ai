@@ -3343,6 +3343,7 @@ mod tests {
         let _ = chat.apply(InRules::ErrandSent {
             row: row.clone(),
             text: "/again".into(),
+            alone: false,
             at,
         });
         screen.send(seen(&chat)).await;
@@ -3404,6 +3405,7 @@ mod tests {
         let _ = chat.apply(InRules::ErrandSent {
             row: row.clone(),
             text: "/again".into(),
+            alone: false,
             at: EventTime::wall_clock(),
         });
         screen.send(seen(&chat)).await;

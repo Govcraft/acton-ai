@@ -6,6 +6,7 @@
 //! [`Worktrees`]'s, and files the [`TaskFiles`]'s.
 
 mod again;
+mod checks;
 mod gate;
 mod lead;
 mod others;
@@ -18,6 +19,7 @@ use std::sync::Arc;
 use acton_reactive::prelude::*;
 use tokio::sync::watch;
 
+use super::check::CheckBy;
 use super::coordinator::CoordinatorOpened;
 use super::files::{Changed, ReadTasks, TaskFiles, TaskList, TasksRead, UnreadableTask};
 use super::from_task::{NotFromTask, Numbers, Source};
@@ -292,6 +294,10 @@ struct Entry {
     after: Vec<(Option<Settle>, OutboundEnvelope)>,
     /// What it uses, while the accountant counts it.
     uses: Option<Uses>,
+    /// What checks its work.
+    check_by: tokio::sync::watch::Sender<Option<CheckBy>>,
+    /// Whether its work is to be checked once its chat is open.
+    is_to_check: bool,
 }
 
 /// What a run of a task uses.
@@ -356,6 +362,8 @@ impl Entry {
             opening: Vec::new(),
             after: Vec::new(),
             uses: None,
+            check_by: tokio::sync::watch::Sender::default(),
+            is_to_check: false,
         }
     }
 
@@ -372,6 +380,16 @@ impl Entry {
         self.agreed = false;
         self.now = TaskNow::AtRest;
         std::mem::take(&mut self.opening)
+    }
+
+    /// Notes how its work is checked from now on.
+    fn is_checked_by(&self, project: &FoundProject, home: &Path) {
+        let by = CheckBy::of(&self.task, project, home);
+        self.check_by.send_if_modified(|was| {
+            let is_other = *was != by;
+            *was = by;
+            is_other
+        });
     }
 
     fn is_run(&self, run: usize) -> bool {
@@ -428,6 +446,7 @@ impl ProjectWork {
         gate::handlers(&mut work);
         lead::handlers(&mut work);
         again::handlers(&mut work);
+        checks::handlers(&mut work);
         others::handlers(&mut work);
         work.after_start(|actor| {
             let me = actor.handle().clone();
@@ -794,6 +813,7 @@ fn from_the_tasks(work: &mut ManagedActor<Idle, ProjectWork, Supervising>) {
                 if number == COORDINATOR {
                     lead::is_open(actor);
                 }
+                checks::begins(actor, number);
                 go_on(actor);
                 return;
             }
@@ -817,6 +837,7 @@ fn from_the_tasks(work: &mut ManagedActor<Idle, ProjectWork, Supervising>) {
         } else {
             entry.words = None;
             entry.agreed = false;
+            entry.is_to_check = false;
             if entry.goes_on.take().is_some() && why != TaskError::OpenElsewhere {
                 entry.trouble = Some(why);
             }
@@ -1013,6 +1034,11 @@ fn from_itself(work: &mut ManagedActor<Idle, ProjectWork, Supervising>) {
         // One whose file is gone goes on as it was until the person leaves.
         if let Some(now) = now.cloned() {
             looks_at_folders(actor, &now);
+            if let Some(how) = actor.model.how.clone() {
+                for entry in actor.model.tasks.all_mut() {
+                    entry.is_checked_by(&now, &how.home);
+                }
+            }
             actor.model.project = Some(Arc::new(now));
             gate::has_a_budget(actor);
             go_on(actor);
@@ -1300,6 +1326,7 @@ fn begin(actor: &mut Work, number: u32) {
         return;
     };
     entry.now = TaskNow::Starting;
+    entry.is_checked_by(&project, &how.home);
     let setup = Setup {
         how,
         work,
@@ -1318,6 +1345,7 @@ fn begin(actor: &mut Work, number: u32) {
         runs: runtime::sync::watch::Sender::new(None),
         project_may: model.spend.books.as_ref().map(|(_, id)| id.clone()),
         counted: runtime::sync::watch::Sender::new(None),
+        check_by: entry.check_by.subscribe(),
     };
     let config = ActorConfig::for_supervised_child(
         format!("task-{number}-{run}"),

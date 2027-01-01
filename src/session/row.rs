@@ -33,7 +33,7 @@ use crate::memory::note::{self as said_note, Noted};
 use crate::memory::MemoryChanges;
 use crate::messages::{Content, Image, Message, MessageRole};
 use crate::projects::work::reports::GO_ON;
-use crate::projects::work::TasksReported;
+use crate::projects::work::{TasksReported, SENT_BACK};
 use crate::prompt::ImagesLeftOut;
 use crate::shell::{self, OutputLine, RanCommand};
 use crate::skills::SkillsTold;
@@ -151,6 +151,19 @@ pub enum AskedBy {
     /// News of the tasks that a project's coordinator handed out. The person
     /// said nothing: the question has no text. The news is the row before it.
     TheirTasks,
+    /// A project's [check](crate::projects::work::TaskCheck) that failed. The
+    /// text is what the agent is told of it.
+    TheirCheck,
+}
+
+impl AskedBy {
+    /// Who wrote a question with this text.
+    fn of(text: &str) -> Self {
+        match text.starts_with(SENT_BACK) {
+            true => Self::TheirCheck,
+            false => Self::ThePerson,
+        }
+    }
 }
 
 /// What the person asked.
@@ -186,6 +199,14 @@ impl Question {
         Self {
             by: AskedBy::TheirTasks,
             ..Self::default()
+        }
+    }
+
+    /// What an agent is told whose work did not pass a project's check.
+    pub(crate) fn of_their_check(text: String) -> Self {
+        Self {
+            by: AskedBy::TheirCheck,
+            ..Self::new(text)
         }
     }
 
@@ -254,7 +275,7 @@ impl Question {
             text: Arc::from(text),
             images,
             skill,
-            by: AskedBy::ThePerson,
+            by: AskedBy::of(text),
         }
     }
 
@@ -294,10 +315,10 @@ impl From<&Content> for Question {
 impl<I> From<Waiting<I>> for Question {
     fn from(waiting: Waiting<I>) -> Self {
         Self {
+            by: AskedBy::of(&waiting.text),
             text: waiting.text,
             images: waiting.images,
             skill: waiting.skill,
-            by: AskedBy::ThePerson,
         }
     }
 }

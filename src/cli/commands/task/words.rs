@@ -10,7 +10,7 @@ use crate::cli::program_name;
 use crate::cli::projects::{folder_in, limit};
 use crate::cli::settings::tilde;
 use crate::projects::work::{
-    EndedBy, ProjectView, Spending, Task, TaskError, TaskNow, TaskStage, TaskView,
+    CheckOutcome, EndedBy, ProjectView, Spending, Task, TaskError, TaskNow, TaskStage, TaskView,
 };
 use crate::projects::FoundProject;
 use crate::worktrees::{Change, ChangedFile, HowChanged, LeftOut, MergeAs, NotKept, NotMerged};
@@ -32,6 +32,7 @@ pub(super) fn row(view: &TaskView) -> (&'static str, Option<String>) {
         TaskNow::Asks(_) | TaskNow::Starting | TaskNow::Working | TaskNow::Stopping => {
             return ("at work", None);
         }
+        TaskNow::Checking => return ("being checked", None),
         _ => {}
     }
     match &view.task.stage {
@@ -40,7 +41,12 @@ pub(super) fn row(view: &TaskView) -> (&'static str, Option<String>) {
         TaskStage::Working | TaskStage::BrokenOff => ("broken off", None),
         TaskStage::Stopped => ("stopped", None),
         TaskStage::Failed { why } => ("failed", Some(line_of(why))),
-        TaskStage::Answered { .. } => ("answered", None),
+        TaskStage::Answered { .. } => match view.task.check.as_ref().map(|it| &it.outcome) {
+            Some(CheckOutcome::Passed) => ("checked", None),
+            Some(CheckOutcome::Failed(_)) => ("check failed", None),
+            Some(CheckOutcome::Undecided(why)) => ("not checked", Some(line_of(&why.to_string()))),
+            _ => ("answered", None),
+        },
         TaskStage::Merged {
             branch,
             commit: Some(commit),

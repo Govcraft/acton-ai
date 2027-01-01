@@ -2135,6 +2135,11 @@ impl ActonAI {
         )
     }
 
+    /// The variables that a command of the tools' does not inherit.
+    pub(crate) fn withheld_env(&self) -> &[String] {
+        &self.inner.withheld_env
+    }
+
     /// The shell builtin with this runtime's provider keys kept out of its
     /// commands' environment, when `name` is the shell and there are any.
     ///

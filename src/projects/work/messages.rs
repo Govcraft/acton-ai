@@ -9,6 +9,7 @@ use tokio::sync::watch;
 
 use super::{ProjectView, Settle, Task, TaskError, TaskRuns};
 use crate::accounting::Allowance;
+use crate::agreements::Answer;
 use crate::types::ChangeId;
 use crate::worktrees::{Change, FileDiff};
 
@@ -99,6 +100,77 @@ impl Request for HandOut {
 pub struct StartTask {
     /// Its number.
     pub number: u32,
+}
+
+/// Checks the work of a task that has answered once more, as when the person
+/// [agreed](AnswerCheck) to the command since. Its chat is opened for that.
+///
+/// The reply is a [`TaskOpened`]. What comes of it is in [`Task::check`]. An agent goes back to work for it
+/// as it does after its own answer.
+#[acton_message]
+pub struct CheckTask {
+    /// Its number.
+    pub number: u32,
+}
+
+impl Request for CheckTask {
+    type Response = TaskOpened;
+}
+
+/// The command that checks the work in a folder of the project.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct CheckCommand {
+    /// The folder, by its whole path.
+    pub folder: PathBuf,
+    /// The command.
+    pub command: String,
+    /// What the person answered about it. `None` when they have to be asked.
+    pub answer: Option<Answer>,
+}
+
+/// Asks for the commands that check the tasks' work.
+#[acton_message]
+pub struct LookAtChecks;
+
+/// Reply to [`LookAtChecks`].
+#[acton_message]
+pub struct ChecksLooked {
+    /// One for each folder that has one. None for a project without a check.
+    pub result: Result<Vec<CheckCommand>, TaskError>,
+}
+
+impl Request for LookAtChecks {
+    type Response = ChecksLooked;
+}
+
+/// Says whether a command may check the tasks' work. Show the person the
+/// command and the folder first. Without a sandbox it runs with all of their
+/// rights: say so.
+///
+/// It holds for this command in this folder. Another one is asked about anew.
+/// Who typed the command into a form, or gave it on a command line, has
+/// agreed to it: send this once the file is saved.
+#[acton_message]
+pub struct AnswerCheck {
+    /// The folder, as [`CheckCommand::folder`] says it.
+    pub folder: PathBuf,
+    /// The command that the person was shown.
+    pub command: String,
+    /// What they said.
+    pub answer: Answer,
+}
+
+/// Reply to [`AnswerCheck`].
+#[acton_message]
+pub struct CheckAnswered {
+    /// Why it isn't kept, if it is not. [`TaskError::NoCheck`] when the
+    /// project's file has another command by now.
+    pub result: Result<(), TaskError>,
+}
+
+impl Request for AnswerCheck {
+    type Response = CheckAnswered;
 }
 
 /// Says that the person comes to work in the project, as when they open its

@@ -44,6 +44,8 @@ pub struct ProcessSandbox {
     config: ProcessSandboxConfig,
     /// Set to `true` by [`Self::destroy`] to refuse new operations.
     destroyed: AtomicBool,
+    /// Whether a request that succeeded leaves nothing running either.
+    leaves_nothing: bool,
 }
 
 impl std::fmt::Debug for ProcessSandbox {
@@ -52,6 +54,7 @@ impl std::fmt::Debug for ProcessSandbox {
             .field("exe", &self.exe)
             .field("config", &self.config)
             .field("destroyed", &self.destroyed.load(Ordering::Relaxed))
+            .field("leaves_nothing", &self.leaves_nothing)
             .finish()
     }
 }
@@ -67,6 +70,7 @@ impl ProcessSandbox {
             exe,
             config,
             destroyed: AtomicBool::new(false),
+            leaves_nothing: false,
         }
     }
 
@@ -158,6 +162,7 @@ impl ProcessSandbox {
             deadline_ms: self.absolute_deadline_ms(),
         };
         let wall_clock = self.config.timeout;
+        let leaves_nothing = self.leaves_nothing;
 
         // Allocate a per-invocation tempdir and point the child at it via
         // TMPDIR. The operation's future owns it, so it outlives the child.
@@ -200,7 +205,11 @@ impl ProcessSandbox {
                     return Err(no_response(status, &stderr));
                 }
                 let value = parse_response(&stdout, &stderr)?;
-                command.finish().await.map_err(wait_failed)?;
+                if leaves_nothing {
+                    command.finish_and_stop().await.map_err(wait_failed)?;
+                } else {
+                    command.finish().await.map_err(wait_failed)?;
+                }
                 Ok(value)
             };
             let result = timeout(wall_clock, run).await.unwrap_or_else(|_| {
@@ -213,6 +222,16 @@ impl ProcessSandbox {
             drop(tmp);
             result
         })
+    }
+
+    /// Stop what a request that succeeded has left running in the background.
+    ///
+    /// Without this it goes on, as a server does that a command started.
+    /// What a failed request started is stopped in any case.
+    #[must_use]
+    pub const fn leaving_nothing_behind(mut self) -> Self {
+        self.leaves_nothing = true;
+        self
     }
 
     /// Prevent future invocations without affecting in-flight requests.

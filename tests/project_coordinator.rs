@@ -241,7 +241,7 @@ async fn it_reads_first_that_a_task_is_still_at_work() {
         .await;
     let read = lead.calls("read_task", json!({ "task": 1 })).await;
     assert!(
-        read.contains(r#"{"NOT_FINISHED":"at work. Its agent has not answered yet."#),
+        read.contains(r#"{"NOT_FINISHED":"at work. It is not over."#),
         "{read}"
     );
     for part in [r#""files_so_far":["#, r#""change_so_far":"#, "fresh"] {

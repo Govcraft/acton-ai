@@ -197,7 +197,10 @@ impl BashTool {
 /// The bash of this system, asked to run `command` in `folder`.
 #[cfg(not(windows))]
 #[allow(clippy::unnecessary_wraps)]
-fn bash_running(command: &str, folder: Option<&Path>) -> Result<Command, ToolError> {
+pub(in crate::tools) fn bash_running(
+    command: &str,
+    folder: Option<&Path>,
+) -> Result<Command, ToolError> {
     let mut bash = Command::new("bash");
     bash.arg("-c").arg(command);
     if let Some(folder) = folder {
@@ -208,7 +211,10 @@ fn bash_running(command: &str, folder: Option<&Path>) -> Result<Command, ToolErr
 
 /// Git's bash, asked to run `command` in `folder`.
 #[cfg(windows)]
-fn bash_running(command: &str, folder: Option<&Path>) -> Result<Command, ToolError> {
+pub(in crate::tools) fn bash_running(
+    command: &str,
+    folder: Option<&Path>,
+) -> Result<Command, ToolError> {
     use crate::git_bash;
     let bash = git_bash::here(folder)
         .ok_or_else(|| ToolError::execution_failed("bash", git_bash::MISSING))?;

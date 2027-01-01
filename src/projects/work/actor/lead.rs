@@ -108,7 +108,13 @@ impl Entry {
             state,
             ReportedState::Answered { .. } | ReportedState::Failed { .. }
         );
-        let whole = serde_json::to_vec(&state).unwrap_or_default();
+        let check = self.task.check.as_ref().map(|check| check.outcome.clone());
+        let check = check.filter(|_| matches!(state, ReportedState::Answered { .. }));
+        let whole = match &check {
+            Some(check) => serde_json::to_vec(&(&state, check)),
+            None => serde_json::to_vec(&state),
+        };
+        let whole = whole.unwrap_or_default();
         let mut known_by = blake3::hash(&whole).to_hex()[..16].to_string();
         // What changed can be the limit alone.
         let knew_it_all = knew.and_then(|knew| knew.strip_suffix(USED_UP)) == Some(&known_by);
@@ -130,6 +136,7 @@ impl Entry {
                 agent: self.task.agent.clone(),
                 not_merged: self.task.is_unmerged(),
                 limit,
+                check,
                 state,
             },
             known_by,
