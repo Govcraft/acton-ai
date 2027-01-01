@@ -13,6 +13,7 @@ use super::check::{times_sent_back, CheckBy, Checks, TaskCheck};
 use super::coordinator::{self, CoordinatorTools};
 use super::earlier::{self, EarlierChange};
 use super::files::{Broke, ChangeTask, Changed, TaskKept};
+use super::fitted;
 use super::from_task::{self, Source};
 use super::steps::Doer;
 use super::task::{EndedBy, Task, TaskStage, COORDINATOR};
@@ -49,10 +50,11 @@ use crate::session::view::{Retry, View};
 use crate::shell::ShellOptions;
 use crate::tell;
 use crate::tools::builtins::BuiltinTools;
-use crate::types::AllowanceId;
+use crate::types::{AllowanceId, ChangeId, WorktreeId};
 use crate::worktrees::{
-    ChangePutBack, ListWorktrees, MakeWorktree, NotMade, PutChangeBack, RestWorktree, UseWorktree,
-    Worktree, WorktreesConfig,
+    ChangePutBack, FitToBranch, Fitted, ListWorktrees, LookAtChange, MakeWorktree, NotFitted,
+    NotMade, NotMerged, PutChangeBack, RestWorktree, SwapVersions, UseWorktree, Worktree,
+    WorktreesConfig,
 };
 
 /// The most characters of an answer that are kept with the task.
@@ -503,6 +505,38 @@ pub(super) struct End {
 #[acton_message]
 pub(super) struct CheckAgain;
 
+/// To a task: put this version of its change in its worktree.
+#[acton_message]
+pub(super) struct Refit {
+    pub(super) to: To,
+}
+
+/// Which version, and the change that the person looked at.
+#[derive(Clone, Debug)]
+pub(super) enum To {
+    /// What there is, on the branch as it is now. The agent goes to work.
+    Branch(ChangeId),
+    /// The one before, or after.
+    Other(ChangeId),
+}
+
+/// Reply to [`Refit`].
+#[acton_message]
+pub(super) struct Refitted {
+    pub(super) result: Result<(), TaskError>,
+}
+
+impl Request for Refit {
+    type Response = Refitted;
+}
+
+/// To itself: this came of the errand `row`, which was a [`Refit`].
+#[acton_message]
+struct RefitOver {
+    row: RowId,
+    result: Result<(), TaskError>,
+}
+
 /// To itself: this came of the check `row`.
 #[acton_message]
 struct CheckOver {
@@ -611,6 +645,17 @@ struct CheckAtHand {
     runs: Option<BackgroundTurn>,
 }
 
+/// Another version of the change that is put in the worktree. It is an errand
+/// too, so that no agent works there meanwhile.
+#[derive(Debug)]
+struct RefitAtHand {
+    row: RowId,
+    to: To,
+    asker: OutboundEnvelope,
+    /// Whether its turn has come.
+    has_begun: bool,
+}
+
 /// Holds one task while it is open.
 #[acton_actor]
 pub(super) struct TaskWork {
@@ -620,6 +665,7 @@ pub(super) struct TaskWork {
     /// What the chat did when it was last looked at.
     known: Option<Pulse>,
     checking: Option<CheckAtHand>,
+    refitting: Option<RefitAtHand>,
     /// Whether it is to stop, and how far the task is then.
     ends: Option<TaskStage>,
     /// Whether it lets go of everything already.
@@ -764,9 +810,74 @@ impl TaskWork {
             };
             Reply::pending(async move { setup.is(now, None).await })
         })
+        .mutate_on::<Refit>(|actor, ctx| {
+            let (to, asker) = (ctx.message().to.clone(), ctx.reply_envelope());
+            let setup = actor.model.setup.clone();
+            let runs = setup.and_then(|setup| setup.runs.borrow().clone());
+            let rests = matches!(actor.model.known, None | Some(Pulse::Rests(_)));
+            let is_free = actor.model.checking.is_none() && actor.model.refitting.is_none();
+            let (Some(runs), true, true) = (runs, rests, is_free) else {
+                let result = Err(TaskError::AtWork);
+                return Reply::pending(async move {
+                    tell::the_asker(&asker, Refitted { result }).await;
+                });
+            };
+            let me = actor.handle().clone();
+            let says = match &to {
+                To::Branch(_) => "the change is fitted to the branch",
+                To::Other(_) => "the other version of the change is put back",
+            };
+            let errand = Errand::new(says, &me).alone();
+            let row = errand.row().clone();
+            actor.model.refitting = Some(RefitAtHand {
+                row: row.clone(),
+                to,
+                asker,
+                has_begun: false,
+            });
+            has_room(
+                actor,
+                runs,
+                errand,
+                RefitOver {
+                    row,
+                    result: Err(TaskError::Stopping),
+                },
+            );
+            Reply::ready()
+        })
+        .mutate_on::<RefitOver>(|actor, ctx| {
+            let RefitOver { row, result } = ctx.message().clone();
+            let ours = |at_hand: &mut RefitAtHand| at_hand.row == row;
+            let Some(at_hand) = actor.model.refitting.take_if(ours) else {
+                return Reply::ready();
+            };
+            let ends = actor.model.ends.take();
+            let me = actor.handle().clone();
+            Reply::pending(async move {
+                let asker = at_hand.asker;
+                tell::the_asker(&asker, Refitted { result }).await;
+                if let Some(stage) = ends {
+                    me.send(End { stage }).await;
+                }
+            })
+        })
         .mutate_on::<YourTurn>(|actor, ctx| {
             let row = ctx.message().row.clone();
             let setup = actor.model.setup.clone();
+            let refit = actor.model.refitting.as_mut();
+            if let Some(refit) = refit.filter(|refit| refit.row == row) {
+                refit.has_begun = true;
+                let (to, me) = (refit.to.clone(), actor.handle().clone());
+                let setup = setup.clone();
+                // It ends by itself: what it moves is moved whole.
+                actor.handle().tracker().spawn(async move {
+                    let Some(setup) = setup else { return };
+                    let result = setup.refits(to, &row).await;
+                    tell::while_running(&me, RefitOver { row, result }).await;
+                });
+                return Reply::ready();
+            }
             let runs = setup.clone().and_then(|setup| setup.runs.borrow().clone());
             let (Some(setup), Some(runs)) = (setup, runs) else {
                 return Reply::ready();
@@ -904,6 +1015,20 @@ impl TaskWork {
                 actor.model.ends = Some(stage);
                 return Reply::ready();
             };
+            if let Some(refit) = &actor.model.refitting {
+                // It is over in a moment, whether or not it has begun.
+                let over = (!refit.has_begun).then(|| RefitOver {
+                    row: refit.row.clone(),
+                    result: Err(TaskError::Stopping),
+                });
+                actor.model.ends = Some(stage);
+                let me = actor.handle().clone();
+                return Reply::pending(async move {
+                    if let Some(over) = over {
+                        me.send(over).await;
+                    }
+                });
+            }
             if let Some(check) = &actor.model.checking {
                 // It puts the files back that it took away, and is over then.
                 let waits = check.runs.is_none().then(|| CheckOver {
@@ -987,17 +1112,23 @@ fn asks_to_check(actor: &mut Running, setup: &Arc<Setup>) -> bool {
         stops: tokio::sync::watch::Sender::new(false),
         runs: None,
     });
+    has_room(actor, runs, errand, over);
+    true
+}
+
+/// Asks the chat for a turn for `errand`. Where it takes none, because it
+/// closes, this is `over`.
+fn has_room<M: ActonMessage + 'static>(actor: &Running, runs: TaskRuns, errand: Errand, over: M) {
+    let me = actor.handle().clone();
     actor.handle().tracker().spawn(async move {
         let sent = match runs.session.running().await {
             Some(chat) => chat.ask(errand).await.ok(),
             None => None,
         };
         if sent.is_none_or(|sent| sent.refused.is_some()) {
-            // The chat closes.
             tell::while_running(&me, over).await;
         }
     });
-    true
 }
 
 /// Has the chat go on after the errand `row`.
@@ -1168,6 +1299,73 @@ impl Setup {
             task,
         };
         tell::while_running(&self.work, is).await;
+    }
+
+    /// Puts another version of the change in the worktree, as the errand
+    /// `row`, and has the agent go to work where there is something for it.
+    async fn refits(&self, to: To, row: &RowId) -> Result<(), TaskError> {
+        let runs = self.runs.borrow().clone().ok_or(TaskError::Stopping)?;
+        let result = self.refit(to, &runs.session).await;
+        is_over(&runs.session, row.clone()).await;
+        let goes_on = matches!(result, Ok(true));
+        let now = match goes_on {
+            true => TaskNow::Working,
+            false => TaskNow::Open,
+        };
+        self.is(now, self.task().await.ok()).await;
+        result.map(drop)
+    }
+
+    /// Where its change clashed when it was fitted to the branch.
+    async fn fitted_before(&self, worktree: &WorktreeId) -> Option<Fitted> {
+        let worktree = worktree.clone();
+        let look = LookAtChange { worktree };
+        let looked = self.worktrees.ask_with_timeout(look, GIT_LIMIT).await;
+        looked.ok()?.result.ok()?.fitted.clone()
+    }
+
+    /// The same without the errand. Says whether the agent goes to work.
+    async fn refit(&self, to: To, session: &Session) -> Result<bool, TaskError> {
+        let worktree = self.task().await?.worktree;
+        let worktree = worktree.filter(|_| !self.in_folder);
+        let worktree = worktree.ok_or(TaskError::NoWorktree)?;
+        match to {
+            To::Branch(change) => {
+                let fit = FitToBranch {
+                    worktree: worktree.clone(),
+                    change,
+                };
+                let fitted = self.worktrees.ask_with_timeout(fit, GIT_LIMIT).await;
+                let fitted = fitted
+                    .map_err(|error| super::actor::no_answer(&error))?
+                    .result;
+                let fitted = match fitted {
+                    Ok(fitted) => {
+                        self.keep(Changed::Fitted).await?;
+                        fitted
+                    }
+                    // The agent left some of it, or never heard of it.
+                    Err(NotFitted::NotNow(why @ NotMerged::StillClashes(_))) => {
+                        let again = self.fitted_before(&worktree).await;
+                        again.ok_or(TaskError::NotFitted(why.into()))?
+                    }
+                    Err(why) => return Err(TaskError::NotFitted(why)),
+                };
+                let words = Question::of_their_branch(fitted::told(&fitted));
+                send(session, words).await?;
+                Ok(true)
+            }
+            To::Other(change) => {
+                let swap = SwapVersions { worktree, change };
+                let swapped = self.worktrees.ask_with_timeout(swap, GIT_LIMIT).await;
+                let swapped = swapped
+                    .map_err(|error| super::actor::no_answer(&error))?
+                    .result;
+                swapped.map_err(TaskError::NotFitted)?;
+                self.keep(Changed::Swapped).await?;
+                Ok(false)
+            }
+        }
     }
 
     /// The task as its file says.

@@ -721,12 +721,13 @@ The project is the one about the folder you are in. `--project KEY`, before the 
 | `task open N` | Shows its chat in this terminal, for you to stay in |
 | `task merge N` | Commits the change on the branch you are on, with the task's title, and below it what you asked for where that says more, or with `--message`. `--as-edits` puts it in your files and leaves the commit to you |
 | `task keep N BRANCH` | Keeps the change as a branch |
+| `task fit N` | Has the task's agent [fit its change to your branch](#when-two-changes-clash), where both changed the same places. `--back` goes back to the change from before, and forth again |
 | `task throw-away N --force` | Deletes the change. Nothing brings it back |
 | `task close N` | Is done with a task that changed nothing |
 | `task limit N` | Lets it use more or less, with `--budget-usd`, `--budget-tokens` or both. The one you don't name stays as it is. `--as-project` gives it what the project gives each task |
 | `task rename N "TITLE"` | Gives it another title |
 
-- Edits of yours that are not committed stay as they are in a merge. Where your branch changed in the same places, nothing is merged and `task merge` says which files clash.
+- Edits of yours that are not committed stay as they are in a merge. Where your branch changed in the same places, nothing is merged and `task merge` says which files clash. [`task fit`](#when-two-changes-clash) has the agent put that right.
 - A task that is open in another program says `open elsewhere`. Stop it there before you go on with it here.
 - Where git can't make worktrees, as in a folder without a repository, an agent works in your folder itself. There every change needs your OK, so without `task open` it can only look.
 
@@ -747,6 +748,26 @@ acton-ai task new "Add the tests that are missing." --from 1
 - Task 1 must not be at work, and both work in the same folder, wherever you are.
 
 A project's coordinator can do the same. While a change is not merged, it has to say whether a new task in that folder begins with it or with the project's files. Where you are asked before it starts a task, the question says so.
+
+### When two changes clash
+
+Agents work side by side, so two of them can change the same place. You merge the one, and the other can't be merged any more. Have its own agent put that right:
+
+```bash
+acton-ai task merge 4                   # can't be merged: both changed src/list.rs
+acton-ai task fit 4                     # its agent works both into one
+acton-ai task diff 4                    # look at what came of it
+acton-ai task merge 4
+```
+
+- The task's files begin at your branch's last commit then, with what the task had changed on top. Where both changed the same place, the agent finds git's marks and decides. It is told which commits on your branch those are.
+- It costs what an agent costs, so it happens only when you say so. When the task or the project may use no more, nothing is moved.
+- What comes of it is another change. Read it before you merge it. While a file still has git's marks, it can't be merged, and `task fit` tells the agent once more.
+- `task fit 4 --back` puts the change from before back. What the agent did since stays in git, and the same command brings it again. Both are gone once you merge the task, keep it or throw it away.
+- Edits of yours that are not committed are not in it. Where the change clashes only with those, commit them first.
+- A task that began with the change of another one is fitted once that one is merged.
+
+A project's coordinator can propose it. It asks you each time and names the files, also where the project has a limit.
 
 ### When the program ends while agents work
 

@@ -33,7 +33,7 @@ use crate::memory::note::{self as said_note, Noted};
 use crate::memory::MemoryChanges;
 use crate::messages::{Content, Image, Message, MessageRole};
 use crate::projects::work::reports::GO_ON;
-use crate::projects::work::{TasksReported, SENT_BACK};
+use crate::projects::work::{TasksReported, BRANCH_MOVED, SENT_BACK};
 use crate::prompt::ImagesLeftOut;
 use crate::shell::{self, OutputLine, RanCommand};
 use crate::skills::SkillsTold;
@@ -154,14 +154,20 @@ pub enum AskedBy {
     /// A project's [check](crate::projects::work::TaskCheck) that failed. The
     /// text is what the agent is told of it.
     TheirCheck,
+    /// The person, with a button: their branch had changed in the same places
+    /// as the agent, whose change was
+    /// [fitted to it](crate::projects::work::FitTask). The text is what the
+    /// agent is told of that.
+    TheirBranch,
 }
 
 impl AskedBy {
     /// Who wrote a question with this text.
     fn of(text: &str) -> Self {
-        match text.starts_with(SENT_BACK) {
-            true => Self::TheirCheck,
-            false => Self::ThePerson,
+        match text {
+            check if check.starts_with(SENT_BACK) => Self::TheirCheck,
+            branch if branch.starts_with(BRANCH_MOVED) => Self::TheirBranch,
+            _ => Self::ThePerson,
         }
     }
 }
@@ -206,6 +212,14 @@ impl Question {
     pub(crate) fn of_their_check(text: String) -> Self {
         Self {
             by: AskedBy::TheirCheck,
+            ..Self::new(text)
+        }
+    }
+
+    /// What an agent is told whose change clashes with the branch.
+    pub(crate) fn of_their_branch(text: String) -> Self {
+        Self {
+            by: AskedBy::TheirBranch,
             ..Self::new(text)
         }
     }

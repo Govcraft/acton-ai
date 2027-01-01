@@ -196,6 +196,7 @@ async fn it_has_these_tools_and_no_other() {
         tools,
         [
             "calculate",
+            "fit_task",
             "get_context_remaining",
             "glob",
             "grep",
@@ -525,7 +526,7 @@ async fn an_agent_with_few_tools_can_coordinate() {
         let its = each.find(|tools| tools.iter().any(|tool| tool == "start_task"));
         its.expect("it was asked").clone()
     };
-    assert_eq!(tools.len(), 6, "{tools:?}");
+    assert_eq!(tools.len(), 7, "{tools:?}");
     assert!(tools.contains(&"glob".to_string()), "{tools:?}");
     app.ends().await;
 }

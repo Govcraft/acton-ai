@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use super::aside::Aside;
 use super::change::Brought;
+use super::fitted::{Clash, Move, Version};
 use crate::owner_only;
 use crate::types::WorktreeId;
 
@@ -83,11 +84,28 @@ pub(super) struct About {
     /// That its change is out of it for the moment.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) aside: Option<Aside>,
+    /// Where its change clashed with the branch that it was fitted to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) clash: Option<Clash>,
+    /// What was in it before that, or after, where the person went back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) other: Option<Version>,
+    /// That its files are on their way from one of these to the other.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) moves: Option<Move>,
 }
 
-/// What is known of a worktree while its change is out of it, in a form that
-/// a program from before this can't read. It leaves such a worktree alone.
-/// Otherwise it would take the files there for what the agent made.
+impl About {
+    /// Whether what is in its folder is what the agent made.
+    pub(super) const fn is_in_one_piece(&self) -> bool {
+        self.aside.is_none() && self.moves.is_none()
+    }
+}
+
+/// What is known of a worktree while its change is out of it or on its way,
+/// in a form that a program from before this can't read. It leaves such a
+/// worktree alone. Otherwise it would take the files there for what the agent
+/// made.
 #[derive(Serialize, Deserialize)]
 struct ChangeIsOut<A> {
     change_is_out: A,
@@ -166,6 +184,11 @@ impl Place {
         self.of_one(id).join(MERGE)
     }
 
+    /// The folder of the entry that holds the other version.
+    pub(super) fn holder(&self, id: &WorktreeId) -> PathBuf {
+        self.of_one(id).join("other")
+    }
+
     /// The file whose lock whoever took the change out holds.
     pub(super) fn aside_lock(&self, id: &WorktreeId) -> PathBuf {
         self.of_one(id).join("aside.lock")
@@ -207,11 +230,11 @@ impl Place {
     pub(super) fn save(&self, about: &About) -> io::Result<()> {
         let folder = self.of_one(&about.id);
         owner_only::create_dir_all(&folder)?;
-        let text = match about.aside {
-            Some(_) => serde_json::to_vec_pretty(&ChangeIsOut {
+        let text = match about.is_in_one_piece() {
+            false => serde_json::to_vec_pretty(&ChangeIsOut {
                 change_is_out: about,
             })?,
-            None => serde_json::to_vec_pretty(about)?,
+            true => serde_json::to_vec_pretty(about)?,
         };
         write_whole(&folder.join(ABOUT), &text)
     }

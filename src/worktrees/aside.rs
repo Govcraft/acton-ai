@@ -27,7 +27,7 @@ use super::git::{listed, Checkout};
 use super::kept::About;
 #[cfg(test)]
 use super::steps::Cut;
-use super::steps::{add_all, commit, Index, Steps};
+use super::steps::{add_all, commit, Index, Looked, Steps};
 use crate::types::WorktreeId;
 
 /// That the change is out of a worktree, in its record.
@@ -52,7 +52,7 @@ pub(super) struct Aside {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-enum Head {
+pub(super) enum Head {
     /// On a branch that the agent made, by the whole name of its ref.
     Branch(String),
     At(String),
@@ -66,8 +66,20 @@ impl Out {
     /// The same lock for a git command that writes files. It may live on for
     /// a moment when this program is killed, and nobody is to put files back
     /// under it.
-    fn for_git(&self) -> std::io::Result<Stdio> {
+    pub(super) fn for_git(&self) -> std::io::Result<Stdio> {
         Ok(self.0.try_clone()?.into())
+    }
+}
+
+impl Head {
+    /// Has the worktree's `HEAD` be there again.
+    pub(super) async fn restore(&self, files: &Checkout) -> Result<(), WorktreeError> {
+        let back = match self {
+            Self::Branch(name) => files.git(["symbolic-ref", "HEAD", name]),
+            Self::At(commit) => files.git(["update-ref", "--no-deref", "HEAD", commit]),
+        };
+        back.read().await?;
+        Ok(())
     }
 }
 
@@ -77,26 +89,11 @@ impl Steps {
         self.in_one_piece(id).await?;
         let out = self.lock_aside(id)?;
         let looked = self.look(id).await?;
-        let (mut about, start, change) = (looked.about, looked.start, looked.change);
-        let files = self.with_files(&about)?;
-        let differs = self.differs(&start, &change).await?;
+        let files = self.with_files(&looked.about)?;
         let scratch = self.place.scratch()?;
         let index = scratch.path().join("out");
-
-        // What is read back later is read now in the same way. What can't be
-        // told apart now wouldn't come back right.
-        let now = files_now(&files, &index, &about, &change, &differs).await?;
-        let is_under = |path: &PathBuf| {
-            let mut left = looked.left_out.iter().map(LeftOut::path);
-            left.any(|left| path.starts_with(left) || left.starts_with(path))
-        };
-        let is_told_apart = now.tree == self.tree_of(&change).await?
-            && now.left_out == looked.left_out
-            && !differs.iter().any(is_under);
-        if !is_told_apart {
-            let why = "what the agent changed can't be taken out and put back exactly";
-            return Err(WorktreeError::Failed(why.to_string()));
-        }
+        let differs = self.read_exactly(&files, &index, &looked).await?;
+        let (mut about, start, change) = (looked.about, looked.start, looked.change);
 
         let beside = self.place.fresh_aside(id)?;
         let drafts = scratch.path().join("as-git-writes");
@@ -132,6 +129,33 @@ impl Steps {
             return Err(why);
         }
         Ok(out)
+    }
+
+    /// Reads the files of a worktree into `index` in the way in which they
+    /// are read when they are back, and returns the paths of the change. Fails
+    /// where that isn't the change that `looked` found: it wouldn't come back
+    /// right.
+    pub(super) async fn read_exactly(
+        &self,
+        files: &Checkout,
+        index: &Path,
+        looked: &Looked,
+    ) -> Result<BTreeSet<PathBuf>, WorktreeError> {
+        let change = looked.change.as_str();
+        let differs = self.differs(&looked.start, change).await?;
+        let now = files_now(files, index, &looked.about, change, &differs).await?;
+        let is_under = |path: &PathBuf| {
+            let mut left = looked.left_out.iter().map(LeftOut::path);
+            left.any(|left| path.starts_with(left) || left.starts_with(path))
+        };
+        let is_told_apart = now.tree == self.tree_of(change).await?
+            && now.left_out == looked.left_out
+            && !differs.iter().any(is_under);
+        if !is_told_apart {
+            let why = "what the agent changed can't be taken out and put back exactly";
+            return Err(WorktreeError::Failed(why.to_string()));
+        }
+        Ok(differs)
     }
 
     async fn files_go(
@@ -205,11 +229,7 @@ impl Steps {
             None if own.exists() => std::fs::remove_file(&own)?,
             None => {}
         }
-        let head = match &aside.head {
-            Head::Branch(name) => files.git(["symbolic-ref", "HEAD", name]),
-            Head::At(commit) => files.git(["update-ref", "--no-deref", "HEAD", commit]),
-        };
-        head.read().await?;
+        aside.head.restore(&files).await?;
         about.aside = None;
         self.place.save(about)?;
         // Whoever comes next makes it anew.
@@ -270,19 +290,22 @@ impl Steps {
         Ok(gone)
     }
 
-    /// Puts the change back where a program that took it out was killed.
+    /// Puts the change back where a program that took it out was killed, and
+    /// writes the files that were on their way where that happened then.
     pub(super) async fn in_one_piece(
         &self,
         id: &WorktreeId,
     ) -> Result<Vec<LeftOut>, WorktreeError> {
-        if self.about(id)?.aside.is_none() {
+        let about = self.about(id)?;
+        if about.is_in_one_piece() {
             return Ok(Vec::new());
         }
         let out = self.lock_aside(id)?;
+        self.arrives(id, &out).await?;
         self.bring_back(id, &out).await
     }
 
-    fn lock_aside(&self, id: &WorktreeId) -> Result<Out, WorktreeError> {
+    pub(super) fn lock_aside(&self, id: &WorktreeId) -> Result<Out, WorktreeError> {
         self.about(id)?;
         let file = crate::owner_only::options()
             .read(true)
@@ -298,7 +321,7 @@ impl Steps {
     }
 
     /// The worktree for git, which has its files and its own part of git.
-    fn with_files(&self, about: &About) -> Result<Checkout, WorktreeError> {
+    pub(super) fn with_files(&self, about: &About) -> Result<Checkout, WorktreeError> {
         let own = about.own.clone().filter(|own| own.is_dir());
         match own {
             Some(own) if self.has_files(about) => {
@@ -312,7 +335,11 @@ impl Steps {
     }
 
     /// Every path that is in one of two commits and not the same in both.
-    async fn differs(&self, start: &str, change: &str) -> Result<BTreeSet<PathBuf>, WorktreeError> {
+    pub(super) async fn differs(
+        &self,
+        start: &str,
+        change: &str,
+    ) -> Result<BTreeSet<PathBuf>, WorktreeError> {
         let mut paths = BTreeSet::new();
         for file in self.files_between(start, change).await? {
             if let HowChanged::Renamed(was) = file.how {
@@ -326,11 +353,11 @@ impl Steps {
     /// Waits here to be killed where a test asks for it. Halfway through the
     /// files means that one of those of `commit` is there already.
     #[cfg(test)]
-    async fn killed_at(&self, at: Cut, files: &Checkout, commit: &str) {
+    pub(super) async fn killed_at(&self, at: Cut, files: &Checkout, commit: &str) {
         if self.cut != Some(at) {
             return;
         }
-        if at != Cut::AsideNoted {
+        if !matches!(at, Cut::AsideNoted | Cut::VersionNoted) {
             let scratch = self.place.scratch().expect("a folder");
             let index = scratch.path().join("halfway");
             let one = ["checkout", commit, "--", "short.txt"];
@@ -364,7 +391,7 @@ async fn files_now(
 /// Fills the new `index` with the files of `change`, and with those of
 /// `differs` as they are now. They are looked at by name, because git may
 /// ignore one of them.
-async fn known_by_name(
+pub(super) async fn known_by_name(
     files: &Checkout,
     index: &Path,
     change: &str,
@@ -426,7 +453,7 @@ async fn keep_exact(
     Ok(exact)
 }
 
-async fn head_of(files: &Checkout) -> Result<Head, WorktreeError> {
+pub(super) async fn head_of(files: &Checkout) -> Result<Head, WorktreeError> {
     let branch = files.git(["symbolic-ref", "-q", "HEAD"]).said().await?;
     if branch.code == Some(0) {
         let name = String::from_utf8_lossy(&branch.out).trim().to_string();

@@ -7,6 +7,7 @@
 
 mod again;
 mod checks;
+mod fits;
 mod gate;
 mod lead;
 mod others;
@@ -322,6 +323,8 @@ enum Asker {
     Coordinates(OutboundEnvelope),
     /// The coordinator, which told this task something.
     Told(OutboundEnvelope, Box<Task>),
+    /// The person, who wants another version of its change.
+    Fits(fits::Fits),
 }
 
 impl Asker {
@@ -339,6 +342,7 @@ impl Asker {
                 let result = result.map(|_| *task);
                 tell::the_asker(&asker, HandedOut { result }).await;
             }
+            Self::Fits(fits) => fits.hears(result.map(drop)).await,
         }
     }
 }
@@ -447,6 +451,7 @@ impl ProjectWork {
         lead::handlers(&mut work);
         again::handlers(&mut work);
         checks::handlers(&mut work);
+        fits::handlers(&mut work);
         others::handlers(&mut work);
         work.after_start(|actor| {
             let me = actor.handle().clone();
@@ -1187,6 +1192,14 @@ fn own_worktree(actor: &Work, number: u32) -> Result<(ActorHandle, WorktreeId), 
 
 fn hear(actor: &Work, askers: Vec<Asker>, result: &Result<TaskRuns, TaskError>) {
     for asker in askers {
+        let asker = match asker {
+            // It is open, and only now that can begin.
+            Asker::Fits(fits) if result.is_ok() => {
+                fits::begins(actor, fits);
+                continue;
+            }
+            asker => asker,
+        };
         let result = result.clone();
         let hears = async move { asker.hears(result).await };
         actor.handle().tracker().spawn(hears);

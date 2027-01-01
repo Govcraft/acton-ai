@@ -117,6 +117,73 @@ impl Request for CheckTask {
     type Response = TaskOpened;
 }
 
+/// Has the agent of a task fit its change to the person's branch, where the
+/// two [clash](crate::worktrees::NotMerged::Clashes), so that it can be merged.
+///
+/// The task's worktree begins at the branch's last commit then, with git's
+/// marks in the files that clash, and the agent is told to put them right. It
+/// costs what an agent costs, so send it when the person presses a button and
+/// never for a model. What the agent makes of it is another change with
+/// another id: show it before it is merged. The one before can be
+/// [put back](SwapTaskVersions).
+///
+/// Nothing was moved when this fails. The reply comes as soon as the agent is
+/// told, and what clashed is in
+/// [`Change::fitted`](crate::worktrees::Change::fitted).
+#[acton_message]
+pub struct FitTask {
+    /// Its number.
+    pub number: u32,
+    /// The change that the person looked at.
+    pub change: ChangeId,
+    /// Whether the person agreed that its chat goes to somebody new, when
+    /// they had to be asked.
+    pub agreed: bool,
+}
+
+/// Reply to [`FitTask`].
+#[acton_message]
+pub struct TaskFitted {
+    /// Why the change is as it was, if it is.
+    /// [`NotFitted`](TaskError::NotFitted) when nothing clashes, or when
+    /// something else has to be put right first, such as another task that
+    /// has to be merged before. [`UsedUp`](TaskError::UsedUp) when an agent
+    /// may use no more.
+    pub result: Result<(), TaskError>,
+}
+
+impl Request for FitTask {
+    type Response = TaskFitted;
+}
+
+/// Puts the change from before [`FitTask`] back in the task's worktree with
+/// what came of its check, or the fitted one again. The one that is there now
+/// stays in git, so this can be taken back.
+///
+/// Say before what goes: everything that the agent did since. It is only for
+/// a task that has a
+/// [change before](crate::worktrees::Change::has_other_version).
+#[acton_message]
+pub struct SwapTaskVersions {
+    /// Its number.
+    pub number: u32,
+    /// The change that the person looked at, which goes.
+    pub change: ChangeId,
+    /// As for [`FitTask`].
+    pub agreed: bool,
+}
+
+/// Reply to [`SwapTaskVersions`].
+#[acton_message]
+pub struct TaskVersionsSwapped {
+    /// Why the change is as it was, if it is.
+    pub result: Result<(), TaskError>,
+}
+
+impl Request for SwapTaskVersions {
+    type Response = TaskVersionsSwapped;
+}
+
 /// The command that checks the work in a folder of the project.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]

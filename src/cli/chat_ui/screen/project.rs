@@ -3,6 +3,7 @@
 
 mod going_on;
 
+use std::path::PathBuf;
 use std::time::Instant;
 
 use going_on::GoingOn;
@@ -175,6 +176,18 @@ fn spent(view: &ProjectView) -> Option<String> {
     (spending.microusd > 0).then(|| format!("{}, no limit", usd(spending.microusd)))
 }
 
+/// The names of a few of `files`, and how many more there are.
+fn some_of(files: &[PathBuf]) -> String {
+    const NAMED: usize = 3;
+    let named = files.iter().take(NAMED);
+    let named = named.map(|file| make_safe(&file.to_string_lossy()).replace('\n', " "));
+    let named = named.collect::<Vec<_>>().join(", ");
+    match files.len().saturating_sub(NAMED) {
+        0 => named,
+        more => format!("{named} and {more} more"),
+    }
+}
+
 /// Why the person is asked, to them.
 const fn why(why: &WhyAsked) -> &'static str {
     match why {
@@ -182,6 +195,7 @@ const fn why(why: &WhyAsked) -> &'static str {
         WhyAsked::ManyStarts => "asks, after many tasks since you last wrote",
         WhyAsked::EachTime => "asks each time, as the project says",
         WhyAsked::PersonsTask => "asks, because you handed it out yourself",
+        WhyAsked::ChangesWhatIsThere => "asks, because you may have read the change",
     }
 }
 
@@ -261,9 +275,12 @@ impl Screen {
     }
 
     fn asked_start(&mut self, ticket: u64, start: &AskedStart, view: &ProjectView, at: Instant) {
-        let what = match start.task {
-            Some(task) => format!("The coordinator wants to tell task {task} more"),
-            None => "The coordinator wants to start a task".to_string(),
+        let what = match (start.task, &start.clashes) {
+            (Some(task), Some(_)) => {
+                format!("The coordinator wants task {task} fitted to your branch")
+            }
+            (Some(task), None) => format!("The coordinator wants to tell task {task} more"),
+            (None, _) => "The coordinator wants to start a task".to_string(),
         };
         let head = Line::plain("  ")
             .with(Tone::Busy, "?")
@@ -296,6 +313,12 @@ impl Screen {
             let begins = format!("begins with what task {from} changed, which is not merged");
             rows.push(Line::plain("      ").with(Tone::Dim, begins));
         }
+        if let Some(files) = &start.clashes {
+            let says = |text| Line::plain("      ").with(Tone::Dim, text);
+            rows.push(says(format!("both changed {}", some_of(files))));
+            let other = "its change becomes another one, and you can go back to the one before";
+            rows.push(says(other.to_string()));
+        }
         let quoted = |text: &str| {
             Line::plain("      ")
                 .with(Tone::Dim, "│ ")
@@ -317,6 +340,7 @@ impl Screen {
             rows.push(Line::plain("      ").with(Tone::Busy, note));
         }
         let tool = match start.task {
+            Some(task) if start.clashes.is_some() => format!("fitting task {task}"),
             Some(task) => format!("telling task {task}"),
             None => "this task".to_string(),
         };
@@ -694,6 +718,7 @@ mod tests {
             writes: false,
             folder: "/code/shop".into(),
             from_task: None,
+            clashes: None,
             why,
         }
     }

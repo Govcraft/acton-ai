@@ -83,6 +83,42 @@ pub struct Change {
     /// Whose work this change brings along: this one began with it, and the
     /// person did not merge it. Say so before they decide.
     pub brings: Vec<Brought>,
+    /// Where it clashed with the branch, when it was
+    /// [fitted to it](super::FitToBranch). `None` for one that was not.
+    pub fitted: Option<Fitted>,
+    /// Whether the worktree has the change from before it was fitted too, or
+    /// the fitted one, where the person [went back](super::SwapVersions).
+    pub has_other_version: bool,
+}
+
+/// Where a change clashed with the branch that it was fitted to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Fitted {
+    /// The files that clashed. Tell the agent, and the person who looks at
+    /// what it made of them.
+    pub clashed: Vec<PathBuf>,
+    /// Those of them without git's marks, as when one side deleted the file
+    /// or it is a picture. Nothing in the file says that it clashed.
+    pub not_marked: Vec<PathBuf>,
+    /// The first lines of the newest commits that changed them on the branch
+    /// since the worktree was made.
+    pub commits: Vec<String>,
+}
+
+/// Why a change was not fitted to the branch. It is as it was.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum NotFitted {
+    /// It can be merged as it is.
+    NothingClashes,
+    /// Another reason keeps it from being merged, which an agent can't put
+    /// right.
+    NotNow(NotMerged),
+    /// There is no other version to go to.
+    NoOtherVersion,
+    /// The step did not work.
+    Failed(WorktreeError),
 }
 
 /// A worktree whose change another one began with.
@@ -323,9 +359,12 @@ pub enum NotMerged {
     },
     /// The folder is in the middle of something of git's, such as a rebase.
     Unfinished(String),
-    /// These files changed on the branch in the same places. The agent has
-    /// to fit its change in.
+    /// These files changed on the branch in the same places. Have it
+    /// [fitted to the branch](super::FitToBranch).
     Clashes(Vec<PathBuf>),
+    /// It was [fitted to the branch](super::FitToBranch), and in these files
+    /// an agent still has to choose between the two sides that git marked.
+    StillClashes(Vec<PathBuf>),
     /// It builds on edits in these files that the person has not committed.
     /// It fits once they have, or as [`Edits`](MergeAs::Edits).
     NeedsEditsCommitted(Vec<PathBuf>),
@@ -421,6 +460,11 @@ impl std::fmt::Display for NotMerged {
             Self::Clashes(files) => {
                 write!(f, "the branch changed in the same places: {}", names(files))
             }
+            Self::StillClashes(files) => write!(
+                f,
+                "git's marks for where it clashes with the branch are still in {}",
+                names(files)
+            ),
             Self::NeedsEditsCommitted(files) => write!(
                 f,
                 "it builds on edits that aren't committed: {}",
@@ -460,6 +504,46 @@ impl std::fmt::Display for NotKept {
 }
 
 impl std::error::Error for NotKept {}
+
+impl std::fmt::Display for NotFitted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NothingClashes => f.write_str("it clashes with nothing on the branch"),
+            Self::NotNow(why) => why.fmt(f),
+            Self::NoOtherVersion => f.write_str("there is no other version of the change"),
+            Self::Failed(error) => error.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for NotFitted {}
+
+impl From<WorktreeError> for NotFitted {
+    fn from(error: WorktreeError) -> Self {
+        Self::Failed(error)
+    }
+}
+
+impl From<super::git::GitFailed> for NotFitted {
+    fn from(failed: super::git::GitFailed) -> Self {
+        Self::Failed(failed.into())
+    }
+}
+
+impl From<std::io::Error> for NotFitted {
+    fn from(error: std::io::Error) -> Self {
+        Self::Failed(error.into())
+    }
+}
+
+impl From<NotMerged> for NotFitted {
+    fn from(why: NotMerged) -> Self {
+        match why {
+            NotMerged::Failed(error) => Self::Failed(error),
+            why => Self::NotNow(why),
+        }
+    }
+}
 
 impl From<WorktreeError> for NotKept {
     fn from(error: WorktreeError) -> Self {

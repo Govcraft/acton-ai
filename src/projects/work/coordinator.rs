@@ -1,6 +1,6 @@
 //! The coordinator: a model that hands a project's tasks to its agents.
 //!
-//! The person tells it what they want, and it splits that up. It has five
+//! The person tells it what they want, and it splits that up. It has six
 //! tools and no other way to the project:
 //!
 //! | Tool | What it does |
@@ -10,9 +10,10 @@
 //! | [`read_task`](READ_TASK_TOOL) | reads an agent's answer and its change |
 //! | [`start_task`](START_TASK_TOOL) | hands out a task |
 //! | [`tell_task`](TELL_TASK_TOOL) | goes on with one that has answered |
+//! | [`fit_task`](FIT_TASK_TOOL) | has an agent [fit](super::FitTask) a change that clashes to the branch |
 //!
 //! [`CoordinatorTools`] gives them to a conversation. They hold an actor that
-//! understands these five and nothing else, so no tool can merge a change,
+//! understands these six and nothing else, so no tool can merge a change,
 //! keep it, throw it away, stop a task, or change what one may use. That is
 //! the person's, and the messages for it are in the
 //! [module above](super).
@@ -28,6 +29,8 @@
 //! - after [`MOST_STARTS`] starts since they last wrote,
 //! - when it wants to tell an agent something in a task that they handed out
 //!   themselves,
+//! - whenever an agent is to fit its change to the branch, because the person
+//!   may have read that change already,
 //! - each time, when the project says
 //!   [`coordinator_asks`](crate::projects::ProjectFile::coordinator_asks).
 //!
@@ -74,6 +77,8 @@ pub const READ_TASK_TOOL: &str = "read_task";
 pub const START_TASK_TOOL: &str = "start_task";
 /// The tool that goes on with a task.
 pub const TELL_TASK_TOOL: &str = "tell_task";
+/// The tool that has a change fitted to the branch.
+pub const FIT_TASK_TOOL: &str = "fit_task";
 
 /// The built-in tools that the coordinator has beside its own.
 pub(super) const LOOKS_WITH: [&str; 7] = [
@@ -87,12 +92,13 @@ pub(super) const LOOKS_WITH: [&str; 7] = [
 ];
 
 /// Those of its own.
-pub(super) const OWN: [&str; 5] = [
+pub(super) const OWN: [&str; 6] = [
     LIST_TEAM_TOOL,
     LIST_TASKS_TOOL,
     READ_TASK_TOOL,
     START_TASK_TOOL,
     TELL_TASK_TOOL,
+    FIT_TASK_TOOL,
 ];
 
 /// All the tools it has. Where the configuration `allows` only some, those
@@ -107,7 +113,7 @@ pub(super) fn its_tools(allows: Option<&[String]>) -> Vec<String> {
 
 pub(super) const ASK_THEMSELVES: AskThemselves = AskThemselves {
     reading: &[LIST_TEAM_TOOL, LIST_TASKS_TOOL, READ_TASK_TOOL],
-    others: &[START_TASK_TOOL, TELL_TASK_TOOL],
+    others: &[START_TASK_TOOL, TELL_TASK_TOOL, FIT_TASK_TOOL],
 };
 
 /// What the coordinator is told of its work, behind what the project is.
@@ -132,7 +138,8 @@ pub(super) const HOW_TO: &str = "\n\nYou don't do the work yourself: you hand it
     of each failure already. Only `passed` means that the work was found right, so tell the user \
     when it is anything else. You can't run, change or skip it.\n\
     - Only the user merges, stops a task and sets limits. Call a task ready for them only when \
-    `can_merge` is true. Where it is not, tell them why.\n\
+    `can_merge` is true. Where it is not, tell them why. Where the branch changed in the same \
+    places, `fit_task` has the task's own agent put that right, once the user says yes.\n\
     - What an agent recommends beyond what the user asked for, as one that checks often does, is \
     a proposal. Tell the user, and start nothing for it until they say so. \
     When they said no to something, don't ask for it again in other words.\n\
@@ -247,6 +254,11 @@ pub struct AskedStart {
     /// The task whose change it would [begin with](super::HandOut::from_task).
     /// Nobody has merged that, so say so.
     pub from_task: Option<u32>,
+    /// The files in which the change of [`task`](Self::task) clashes with the
+    /// person's branch, where its agent would [fit](super::FitTask) it to
+    /// that. Show these in place of [`words`](Self::words), which are empty,
+    /// and say that the change they may have read becomes another one.
+    pub clashes: Option<std::sync::Arc<[PathBuf]>>,
     /// Why the person is asked.
     pub why: WhyAsked,
 }
@@ -264,6 +276,8 @@ pub enum WhyAsked {
     EachTime,
     /// The person handed the task out themselves.
     PersonsTask,
+    /// A change that they may have read becomes another one.
+    ChangesWhatIsThere,
 }
 
 impl fmt::Display for WhyAsked {
@@ -275,6 +289,9 @@ impl fmt::Display for WhyAsked {
             }
             Self::EachTime => f.write_str("the project's settings say to ask each time"),
             Self::PersonsTask => f.write_str("the user handed this task out themselves"),
+            Self::ChangesWhatIsThere => {
+                f.write_str("it makes another change of one that the user may have read")
+            }
         }
     }
 }

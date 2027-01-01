@@ -123,6 +123,7 @@ mod check;
 pub mod coordinator;
 mod earlier;
 mod files;
+mod fitted;
 mod from_task;
 mod messages;
 pub(crate) mod reports;
@@ -140,13 +141,14 @@ pub use check::{CheckFailure, CheckOutcome, TaskCheck, Undecided, USUAL_MINUTES,
 pub use earlier::READ_EARLIER_CHANGE_TOOL;
 pub(super) use files::{has_tasks, unless_unfinished};
 pub use files::{UnfinishedTasks, UnreadableTask};
+pub(crate) use fitted::BRANCH_MOVED;
 pub use from_task::NotFromTask;
 pub use messages::{
-    AnswerCheck, CheckAnswered, CheckCommand, CheckTask, ChecksLooked, EnterProject, FollowUp,
-    FollowedUp, HandOut, HandedOut, LeaveProject, LookAtChecks, LookAtTask, LookAtTasks, OpenTask,
-    ProjectEntered, ProjectLeft, PutOffTasks, ReadTaskDiff, RenameTask, SetTaskBudget, SettleTask,
-    StartTask, StopTask, TaskChangeLooked, TaskDiffRead, TaskOpened, TaskSaid, TasksLooked,
-    TasksPutOff, WatchTasks, WatchingTasks,
+    AnswerCheck, CheckAnswered, CheckCommand, CheckTask, ChecksLooked, EnterProject, FitTask,
+    FollowUp, FollowedUp, HandOut, HandedOut, LeaveProject, LookAtChecks, LookAtTask, LookAtTasks,
+    OpenTask, ProjectEntered, ProjectLeft, PutOffTasks, ReadTaskDiff, RenameTask, SetTaskBudget,
+    SettleTask, StartTask, StopTask, SwapTaskVersions, TaskChangeLooked, TaskDiffRead, TaskFitted,
+    TaskOpened, TaskSaid, TaskVersionsSwapped, TasksLooked, TasksPutOff, WatchTasks, WatchingTasks,
 };
 pub use reports::{ReportedLimit, ReportedState, TaskReport, TasksReported};
 pub use runs::{RuntimeHeld, TaskInstructions, TaskRuns, WorkConfig};
@@ -158,7 +160,7 @@ use crate::accounting::allowances::Used;
 use crate::accounting::Allowance;
 use crate::session::note::NewPlace;
 use crate::types::ChangeId;
-use crate::worktrees::{MergeAs, NotKept, NotMade, NotMerged, WorktreeError};
+use crate::worktrees::{MergeAs, NotFitted, NotKept, NotMade, NotMerged, WorktreeError};
 
 /// How [`TaskError::NobodyToAsk`] begins.
 pub(crate) const WOULD_BE_ASKED: &str = "the user would have to be asked";
@@ -585,6 +587,9 @@ pub enum TaskError {
     NotMerged(NotMerged),
     /// The change did not become a branch.
     NotABranch(NotKept),
+    /// The change was not fitted to the branch, or the one before was not put
+    /// back.
+    NotFitted(NotFitted),
     /// It can't be closed, because it has a change that nobody decided
     /// about.
     HasChange,
@@ -620,7 +625,7 @@ pub enum TaskError {
     /// To the coordinator: the person stopped this task and has not written
     /// since.
     PersonStoppedIt,
-    /// To the coordinator: the agent is at it, or is about to begin.
+    /// The agent is at it, or is about to begin.
     AtWork,
     /// Nothing checks its work: the project names no command for its folder,
     /// or it changes no files.
@@ -684,6 +689,7 @@ impl fmt::Display for TaskError {
             Self::Worktree(why) => why.fmt(f),
             Self::NotMerged(why) => why.fmt(f),
             Self::NotABranch(why) => why.fmt(f),
+            Self::NotFitted(why) => why.fmt(f),
             Self::HasChange => {
                 f.write_str("the task has a change that was not merged, kept or thrown away")
             }

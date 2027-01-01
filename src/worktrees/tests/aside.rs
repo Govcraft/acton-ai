@@ -13,9 +13,9 @@ const PART: &str = "ACTON_AI_TEST_KILLED_PROGRAM";
 
 /// Something in a folder, as far as it can be seen: what it is and how it may
 /// be used, and what is in it.
-type Seen = BTreeMap<PathBuf, (String, Vec<u8>)>;
+pub(super) type Seen = BTreeMap<PathBuf, (String, Vec<u8>)>;
 
-fn seen(top: &Path) -> Seen {
+pub(super) fn seen(top: &Path) -> Seen {
     let mut all = Seen::new();
     let mut folders = vec![top.to_path_buf()];
     while let Some(folder) = folders.pop() {
@@ -46,7 +46,7 @@ fn seen(top: &Path) -> Seen {
 }
 
 /// Says which names differ, where any do.
-fn is_same(now: &Seen, before: &Seen, at: &str) {
+pub(super) fn is_same(now: &Seen, before: &Seen, at: &str) {
     let names = now.keys().chain(before.keys());
     let differ = names.filter(|name| now.get(*name) != before.get(*name));
     let differ: Vec<_> = differ.collect();
@@ -109,7 +109,7 @@ impl Repository {
 }
 
 /// What git says of a worktree, in the words of a command that asks it.
-fn said_by_git(top: &Path) -> (String, String, String) {
+pub(super) fn said_by_git(top: &Path) -> (String, String, String) {
     let asked = |words: &[&str]| git_in(top, words);
     (
         asked(&["rev-parse", "HEAD"]),
@@ -403,8 +403,15 @@ async fn the_program_that_is_killed() {
         "noted" => Some(Cut::AsideNoted),
         "going" => Some(Cut::AsideGoing),
         "coming" => Some(Cut::AsideComing),
+        "version noted" => Some(Cut::VersionNoted),
+        "version coming" => Some(Cut::VersionComing),
         _ => None,
     };
+    if point.starts_with("version") {
+        let looked = steps.look(&id).await.expect("looked at");
+        let fitted = steps.fit_to_branch(&looked).await;
+        fitted.expect("fitted");
+    }
     let out = steps.take_out(&id).await.expect("taken out");
     let files = steps.place.files(&id);
     write(&files, "report.xml", "by the command\n");
@@ -417,7 +424,7 @@ async fn the_program_that_is_killed() {
 }
 
 /// A program that came to `point` with the change of `tree`.
-fn program_at(shop: &Repository, tree: &Worktree, point: &str) -> Child {
+pub(super) fn program_at(shop: &Repository, tree: &Worktree, point: &str) -> Child {
     let came = shop.dir.path().join(format!("came-to-{point}"));
     let part = [
         shop.top().display().to_string(),

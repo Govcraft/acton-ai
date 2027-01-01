@@ -16,7 +16,7 @@ use super::task::{Task, TaskStage};
 use super::{TaskError, WorkConfig};
 use crate::projects::ProjectFile;
 use crate::types::WorktreeId;
-use crate::worktrees::{Change, MakeWorktreeFrom, NotMerged, Worktree};
+use crate::worktrees::{Change, MakeWorktreeFrom, NotFitted, NotMerged, Worktree};
 
 /// The most files that an agent is told the names of.
 const MOST_NAMED: usize = 60;
@@ -173,7 +173,9 @@ impl Numbers {
     }
 
     pub(super) fn in_error(&self, mut why: TaskError) -> TaskError {
-        if let TaskError::NotMerged(NotMerged::ComesAfter { made_for }) = &mut why {
+        if let TaskError::NotMerged(NotMerged::ComesAfter { made_for })
+        | TaskError::NotFitted(NotFitted::NotNow(NotMerged::ComesAfter { made_for })) = &mut why
+        {
             self.name(made_for);
         }
         why

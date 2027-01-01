@@ -16,8 +16,8 @@ use acton_reactive::prelude::*;
 
 use super::aside::Out;
 use super::change::{
-    BeganWith, Change, FileDiff, LeftOut, MergeAs, Merged, NotKept, NotMade, NotMerged, Worktree,
-    WorktreeError,
+    BeganWith, Change, FileDiff, Fitted, LeftOut, MergeAs, Merged, NotFitted, NotKept, NotMade,
+    NotMerged, Worktree, WorktreeError,
 };
 use super::from::Gone;
 use super::kept::{bytes_in, About};
@@ -400,6 +400,58 @@ impl Request for PutChangeBack {
     type Response = ChangePutBack;
 }
 
+/// Has the worktree begin at the last commit of the person's branch, with the
+/// change on top, where the two [clash](NotMerged::Clashes).
+///
+/// The files that clash have git's marks then. Tell an agent to put them
+/// right, with the names of the [files](super::Fitted). It costs what an agent
+/// costs, so ask the person first, and send this when nobody works in the
+/// worktree and its files are [there](UseWorktree). A branch or a commit that
+/// the agent made itself stays where it is.
+#[acton_message]
+pub struct FitToBranch {
+    /// Which one.
+    pub worktree: WorktreeId,
+    /// The change that the person looked at.
+    pub change: ChangeId,
+}
+
+/// Reply to [`FitToBranch`].
+#[acton_message]
+pub struct ChangeFitted {
+    /// Where the two clash, or why the change is as it was.
+    pub result: Result<Fitted, NotFitted>,
+}
+
+impl Request for FitToBranch {
+    type Response = ChangeFitted;
+}
+
+/// Puts the change from before [`FitToBranch`] back in the worktree, or the
+/// fitted one again. The other one stays in git, with what the agent did to it
+/// since.
+///
+/// The change has the id then that it had before, unless a file shows that the
+/// agent told git to ignore in the other one.
+#[acton_message]
+pub struct SwapVersions {
+    /// Which one.
+    pub worktree: WorktreeId,
+    /// The change that the person looked at, which goes.
+    pub change: ChangeId,
+}
+
+/// Reply to [`SwapVersions`].
+#[acton_message]
+pub struct VersionsSwapped {
+    /// Why the change is as it was, if it is.
+    pub result: Result<(), NotFitted>,
+}
+
+impl Request for SwapVersions {
+    type Response = VersionsSwapped;
+}
+
 /// Asks which worktrees there are.
 #[acton_message]
 pub struct ListWorktrees {
@@ -478,6 +530,8 @@ enum Asked {
     TakeOut(TakeChangeOut),
     /// With the lock, where this program took the change out.
     PutBack(PutChangeBack, Option<Arc<Out>>),
+    Fit(FitToBranch),
+    Swap(SwapVersions),
     List(ListWorktrees),
     Tidy,
 }
@@ -496,6 +550,8 @@ enum Said {
     Thrown(ThrownAway),
     TakenOut(ChangeTakenOut),
     PutBack(ChangePutBack),
+    Fitted(ChangeFitted),
+    Swapped(VersionsSwapped),
     Listed(WorktreesListed),
     Tidied,
 }
@@ -587,6 +643,14 @@ impl Worktrees {
                 let asked = Asked::PutBack(ctx.message().clone(), None);
                 take(actor, asked, Some(ctx.reply_envelope()));
             })
+            .mutate_on_sync::<FitToBranch>(|actor, ctx| {
+                let asked = Asked::Fit(ctx.message().clone());
+                take(actor, asked, Some(ctx.reply_envelope()));
+            })
+            .mutate_on_sync::<SwapVersions>(|actor, ctx| {
+                let asked = Asked::Swap(ctx.message().clone());
+                take(actor, asked, Some(ctx.reply_envelope()));
+            })
             .mutate_on_sync::<ListWorktrees>(|actor, ctx| {
                 let asked = Asked::List(ctx.message().clone());
                 take(actor, asked, Some(ctx.reply_envelope()));
@@ -642,6 +706,8 @@ async fn tell_asker(asker: &OutboundEnvelope, said: Said) {
         Said::Thrown(thrown) => tell::the_asker(asker, thrown).await,
         Said::TakenOut(taken) => tell::the_asker(asker, taken).await,
         Said::PutBack(back) => tell::the_asker(asker, back).await,
+        Said::Fitted(fitted) => tell::the_asker(asker, fitted).await,
+        Said::Swapped(swapped) => tell::the_asker(asker, swapped).await,
         Said::Listed(listed) => tell::the_asker(asker, listed).await,
         Said::Tidied => {}
     }
@@ -698,6 +764,8 @@ impl Asked {
                 | Self::Keep(_)
                 | Self::Throw(_)
                 | Self::TakeOut(_)
+                | Self::Fit(_)
+                | Self::Swap(_)
         )
     }
 
@@ -734,6 +802,12 @@ impl Asked {
             }),
             Self::PutBack(..) => Said::PutBack(ChangePutBack {
                 result: Err(why.into()),
+            }),
+            Self::Fit(_) => Said::Fitted(ChangeFitted {
+                result: Err(NotFitted::Failed(why.into())),
+            }),
+            Self::Swap(_) => Said::Swapped(VersionsSwapped {
+                result: Err(NotFitted::Failed(why.into())),
             }),
             Self::List(_) => Said::Listed(WorktreesListed {
                 result: match why {
@@ -837,6 +911,18 @@ impl WorktreesConfig {
                 result: match held {
                     Some(out) => steps.bring_back(&worktree, &out).await,
                     None => steps.in_one_piece(&worktree).await,
+                },
+            }),
+            Asked::Fit(fit) => Said::Fitted(ChangeFitted {
+                result: match looked(steps, &fit.worktree, &fit.change).await {
+                    Ok(looked) => steps.fit_to_branch(&looked).await,
+                    Err(error) => Err(error.into()),
+                },
+            }),
+            Asked::Swap(swap) => Said::Swapped(VersionsSwapped {
+                result: match looked(steps, &swap.worktree, &swap.change).await {
+                    Ok(looked) => steps.swap_versions(&looked).await,
+                    Err(error) => Err(error.into()),
                 },
             }),
             Asked::List(ListWorktrees { with_room }) => Said::Listed(WorktreesListed {
@@ -973,7 +1059,7 @@ impl Steps {
                 }
                 continue;
             }
-            if about.aside.is_some() && is_there(&about) {
+            if !about.is_in_one_piece() && is_there(&about) {
                 match self.in_one_piece(&about.id).await {
                     Ok(_) | Err(WorktreeError::ChangeIsOut) => {}
                     Err(error) => tracing::warn!(id = %about.id, %error, "a change is not back"),
