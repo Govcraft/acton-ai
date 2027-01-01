@@ -246,8 +246,8 @@ pub(super) async fn hand_out(
 impl WorkConfig {
     /// The folders of a project as they are now.
     pub(super) async fn folders_of(&self, project: &ProjectFile) -> Vec<Standing> {
-        let folders = project.folders_at(&self.home);
-        let looking = runtime::task::spawn_blocking(move || look_at(folders)).await;
+        let (folders, apart) = (project.folders_at(&self.home), self.kept_apart());
+        let looking = runtime::task::spawn_blocking(move || look_at(folders, &apart)).await;
         looking.unwrap_or_default()
     }
 
@@ -258,9 +258,9 @@ impl WorkConfig {
         project: &ProjectFile,
         said: Option<PathBuf>,
     ) -> Result<PathBuf, TaskError> {
-        let folders = project.folders_at(&self.home);
+        let (folders, apart) = (project.folders_at(&self.home), self.kept_apart());
         let finding = runtime::task::spawn_blocking(move || {
-            let found = look_at(folders);
+            let found = look_at(folders, &apart);
             let one = match &said {
                 None => found.first().ok_or(TaskError::NoFolder)?,
                 Some(folder) => meant(&found, folder).ok_or_else(|| {

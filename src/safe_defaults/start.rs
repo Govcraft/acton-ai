@@ -189,6 +189,14 @@ impl SafeStart {
         self
     }
 
+    /// Every folder a sign-in can be in, and what the application keeps for
+    /// itself.
+    pub(crate) fn kept_apart(&self) -> Vec<PathBuf> {
+        let named = self.sign_ins.iter().chain(&self.own_files);
+        let named = named.map(|path| std::path::absolute(path).unwrap_or_else(|_| path.clone()));
+        sign_in_folders().into_iter().chain(named).collect()
+    }
+
     /// Has the file tools leave `file` as it is, and lets them read it: the
     /// configuration this run was given by name. The person's own
     /// `config.toml` files are held the same way without being named.

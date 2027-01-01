@@ -157,6 +157,8 @@ pub(super) enum Changed {
     GoesOn {
         by_itself: bool,
     },
+    /// Its agent did not get to work after all, and it is as it was.
+    GoesBack(Broke),
     /// This model takes it up.
     WorksWith(AnsweredBy),
     /// It stays broken off.
@@ -175,6 +177,24 @@ pub(super) enum Changed {
     AnsweredBy(Option<String>, String),
     /// The coordinator was told this of the tasks.
     Knows(BTreeMap<u32, String>),
+}
+
+/// How far a task was before an agent was to take it up.
+#[derive(Clone, Debug)]
+pub(super) struct Broke {
+    stage: TaskStage,
+    ended_by: Option<EndedBy>,
+    went_on: bool,
+}
+
+impl Broke {
+    pub(super) fn of(task: &Task) -> Self {
+        Self {
+            stage: task.stage.clone(),
+            ended_by: task.ended_by,
+            went_on: task.went_on,
+        }
+    }
 }
 
 /// The task as its file says from now on.
@@ -431,6 +451,13 @@ fn make_change(folder: &Path, number: u32, change: Changed) -> Result<Task, Task
             is_at(&mut task, TaskStage::Working);
             task.went_on = by_itself;
         }
+        Changed::GoesBack(before) => {
+            if task.stage == TaskStage::Working {
+                is_at(&mut task, before.stage);
+                task.ended_by = before.ended_by;
+                task.went_on = before.went_on;
+            }
+        }
         Changed::WorksWith(model) => task.worked_with = Some(model),
         Changed::PutOff => task.put_off = task.stage == TaskStage::BrokenOff,
         Changed::EndsAs(stage) => task.ends_as = stage,
@@ -510,6 +537,13 @@ pub(super) mod tests {
         assert_eq!(said(&broken), (Some(EndedBy::Died), false, false));
         assert!(change(Changed::PutOff).put_off);
 
+        // Its chat did not take it up, so it waits as before.
+        let before = Broke::of(&change(Changed::Nothing));
+        change(Changed::GoesOn { by_itself: true });
+        let back = change(Changed::GoesBack(before.clone()));
+        assert_eq!(back.stage, TaskStage::BrokenOff);
+        assert_eq!(said(&back), (Some(EndedBy::Died), false, false));
+
         let goes_on = change(Changed::GoesOn { by_itself: true });
         assert_eq!(goes_on.stage, TaskStage::Working);
         assert_eq!(said(&goes_on), (None, true, false));
@@ -521,6 +555,9 @@ pub(super) mod tests {
         let said_so = "Done.".to_string();
         let answered = change(Changed::Stage(TaskStage::Answered { said: said_so }));
         assert_eq!(said(&answered), (None, false, false));
+        // It has gone further meanwhile.
+        let stays = change(Changed::GoesBack(before));
+        assert_eq!(stays.stage, answered.stage);
     }
 
     #[test]
