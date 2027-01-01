@@ -13,7 +13,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 use tokio::io::AsyncWriteExt;
-use tokio::process::Command;
+use tokio::process::{ChildStdin, Command};
 use tokio::time::timeout;
 
 use super::command::RunningCommand;
@@ -191,7 +191,9 @@ impl ProcessSandbox {
             let run = async {
                 let mut command = RunningCommand::spawn(&mut cmd)
                     .map_err(|err| SandboxError::new(format!("spawn failed: {err}")))?;
-                send_request(&mut command, &request).await?;
+                // Open until the child has ended: to the child, its end is
+                // that of this program.
+                let _stdin = send_request(&mut command, &request).await?;
                 let (stdout, stderr) = command.read_output().await.map_err(wait_failed)?;
                 if stdout.is_empty() {
                     let status = command.finish_and_stop().await.map_err(wait_failed)?;
@@ -225,8 +227,11 @@ impl ProcessSandbox {
     }
 }
 
-/// Writes the request to the child and closes its standard input.
-async fn send_request(command: &mut RunningCommand, request: &Request) -> Result<(), SandboxError> {
+/// Writes the request to the child's standard input, which is returned.
+async fn send_request(
+    command: &mut RunningCommand,
+    request: &Request,
+) -> Result<ChildStdin, SandboxError> {
     let mut stdin = command
         .take_stdin()
         .ok_or_else(|| SandboxError::new("child stdin was not piped"))?;
@@ -237,9 +242,10 @@ async fn send_request(command: &mut RunningCommand, request: &Request) -> Result
         SandboxError::new(format!("failed to write request to child stdin: {err}"))
     })?;
     stdin
-        .shutdown()
+        .flush()
         .await
-        .map_err(|err| SandboxError::new(format!("failed to close child stdin: {err}")))
+        .map_err(|err| SandboxError::new(format!("failed to write request to child: {err}")))?;
+    Ok(stdin)
 }
 
 fn wait_failed(err: std::io::Error) -> SandboxError {
