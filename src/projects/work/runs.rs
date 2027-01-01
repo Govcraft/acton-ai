@@ -11,7 +11,7 @@ use runtime::sync::watch;
 
 use super::coordinator::{self, CoordinatorTools};
 use super::earlier::{self, EarlierChange};
-use super::files::{ChangeTask, Changed, TaskKept};
+use super::files::{Broke, ChangeTask, Changed, TaskKept};
 use super::from_task::{self, Source};
 use super::steps::Doer;
 use super::task::{EndedBy, Task, TaskStage, COORDINATOR};
@@ -228,9 +228,25 @@ impl WorkConfig {
     pub(super) fn worktrees_of(&self, folder: &Path) -> WorktreesConfig {
         let config = WorktreesConfig::new(folder, &self.worktrees);
         let config = config.time_source(self.time.clone());
+        let closed = self.kept_apart().into_iter();
+        closed.fold(config, WorktreesConfig::closed)
+    }
+
+    /// Where a sign-in is, and what the application keeps for itself. No
+    /// task works in there, and none gets a copy of it.
+    pub(super) fn kept_apart(&self) -> Vec<PathBuf> {
+        let start = SafeStart::new(&self.home);
+        let start = match &self.starts {
+            Some(change) => change(start),
+            None => start,
+        };
         let held = self.ai.safeguards();
-        let closed = held.closed.iter().chain(&held.shielded);
-        closed.fold(config, |config, path| config.closed(path))
+        let mut apart = start.kept_apart();
+        apart.extend(held.closed.into_iter().chain(held.shielded));
+        apart.push(self.tasks.clone());
+        apart.sort();
+        apart.dedup();
+        apart
     }
 
     /// The configuration of one task, with the providers alone that may see
@@ -1053,6 +1069,7 @@ impl Setup {
             }
         };
         let is_new = task.conversation.is_none();
+        let before = Broke::of(&task);
         let mut ai = None;
         let result = self.run(&mut task, opened, &mut ai).await;
         if let Err(why) = &result {
@@ -1062,6 +1079,11 @@ impl Setup {
                 let why = why.to_string();
                 if let Ok(failed) = self.keep(Changed::Stage(TaskStage::Failed { why })).await {
                     task = failed;
+                }
+            } else if !is_new {
+                // Nobody works on it, whatever was noted on the way.
+                if let Ok(waits) = self.keep(Changed::GoesBack(before)).await {
+                    task = waits;
                 }
             }
             if let Some(spent) = self.let_go(ai, Some(&task)).await {
@@ -1344,6 +1366,23 @@ impl Setup {
         made.map_err(gone)?.result.map_err(TaskError::NotMade)
     }
 
+    /// What is kept apart and lies in the worktree at `folder` all the same,
+    /// because it is committed in the repository of the folder `of`.
+    async fn copied_to(&self, folder: &Path, of: &Path) -> Vec<PathBuf> {
+        let (apart, folder, of) = (
+            self.how.kept_apart(),
+            folder.to_path_buf(),
+            of.to_path_buf(),
+        );
+        let looking = runtime::task::spawn_blocking(move || {
+            let of = acton_sandbox::resolved(&of);
+            let apart = apart.iter().map(|path| acton_sandbox::resolved(path));
+            let copies = apart.filter_map(|path| Some(folder.join(path.strip_prefix(&of).ok()?)));
+            copies.filter(|copy| copy.exists()).collect()
+        });
+        looking.await.unwrap_or_default()
+    }
+
     /// The runtime of the task, whose tools work in `folder`.
     async fn launch(
         &self,
@@ -1365,6 +1404,10 @@ impl Setup {
         }
         let start = SafeStart::new(folder);
         let mut start = others.iter().fold(start, SafeStart::also_reads);
+        if folder != task.folder {
+            let copied = self.copied_to(folder, &task.folder).await;
+            start = copied.into_iter().fold(start, SafeStart::sign_in);
+        }
         if !task.writes {
             let tools = BuiltinTools::available().into_iter();
             start = start.builtin_tools(tools.filter(|tool| !CHANGES_FILES.contains(tool)));

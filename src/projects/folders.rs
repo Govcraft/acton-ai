@@ -4,11 +4,15 @@ use std::fmt;
 use std::path::{Component, Path, PathBuf};
 
 use super::file::ProjectFile;
+use crate::safe_defaults::sign_in_folders;
 
 /// Why no work begins in a folder that a project names.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum FolderTrouble {
+    /// It is where the application keeps files of its own or a sign-in, or it
+    /// lies in there. No model reads those.
+    KeptApart,
     /// There is no folder at its path, as on a disk that is not connected.
     Missing,
     /// It is this other one, which the project names before it. Links are
@@ -36,6 +40,10 @@ impl fmt::Display for FolderUnusable {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let folder = self.folder.display();
         match &self.why {
+            FolderTrouble::KeptApart => write!(
+                f,
+                "{folder} holds files that the application keeps for itself, or a sign-in"
+            ),
             FolderTrouble::Missing => write!(f, "there is no folder {folder}"),
             FolderTrouble::SameAs(other) if *other == self.folder => {
                 write!(f, "the project names the folder {folder} twice")
@@ -69,7 +77,7 @@ impl ProjectFile {
     /// [`ProjectView::folders`]: super::work::ProjectView::folders
     #[must_use]
     pub fn unusable_folders(&self, home: &Path) -> Vec<FolderUnusable> {
-        let found = look_at(self.folders_at(home)).into_iter();
+        let found = look_at(self.folders_at(home), &sign_in_folders()).into_iter();
         found.filter_map(|one| one.usable().err()).collect()
     }
 }
@@ -111,10 +119,15 @@ fn whole(path: &Path) -> PathBuf {
 }
 
 /// Looks at the folders of a project, in its order. Of two that overlap, the
-/// first is as good as any.
+/// first is as good as any. None of those in `apart` is used, and nothing in
+/// them.
 ///
 /// It blocks.
-pub(super) fn look_at(folders: Vec<PathBuf>) -> Vec<Standing> {
+pub(super) fn look_at(folders: Vec<PathBuf>, apart: &[PathBuf]) -> Vec<Standing> {
+    let apart: Vec<PathBuf> = apart
+        .iter()
+        .map(|one| acton_sandbox::resolved(one))
+        .collect();
     let mut found: Vec<Standing> = Vec::with_capacity(folders.len());
     for path in folders {
         let real = whole(&path);
@@ -129,9 +142,12 @@ pub(super) fn look_at(folders: Vec<PathBuf>) -> Vec<Standing> {
                 is_around.then(|| FolderTrouble::Around(name()))
             }
         });
+        let is_apart = apart.iter().any(|one| real.starts_with(one));
         let is_there = real.is_dir();
         found.push(Standing {
-            trouble: before.or((!is_there).then_some(FolderTrouble::Missing)),
+            trouble: (is_apart.then_some(FolderTrouble::KeptApart))
+                .or(before)
+                .or((!is_there).then_some(FolderTrouble::Missing)),
             path,
             real,
         });
@@ -193,7 +209,10 @@ mod tests {
             root.join("client"),
         );
         let troubles = |folders: &[&PathBuf]| {
-            let found = look_at(folders.iter().map(|folder| (*folder).clone()).collect());
+            let found = look_at(
+                folders.iter().map(|folder| (*folder).clone()).collect(),
+                &[],
+            );
             let troubles = found.into_iter().map(|one| one.trouble);
             troubles.collect::<Vec<_>>()
         };
@@ -228,9 +247,9 @@ mod tests {
         let (_dir, root) = place();
         let (shop, link) = (root.join("shop"), root.join("link"));
         std::os::unix::fs::symlink(&shop, &link).expect("linked");
-        let found = look_at(vec![shop.clone(), link.clone()]);
+        let found = look_at(vec![shop.clone(), link.clone()], &[]);
         assert_eq!(found[1].trouble, Some(FolderTrouble::SameAs(shop.clone())));
-        let only = look_at(vec![link.clone()]);
+        let only = look_at(vec![link.clone()], &[]);
         assert!(only[0].is_usable());
         let one = meant(&only, &shop).expect("it leads there");
         assert_eq!(one.path, link);
@@ -239,7 +258,8 @@ mod tests {
     #[test]
     fn a_folder_is_meant_by_its_path_or_by_a_name_of_its_own() {
         let (_dir, root) = place();
-        let all = |folders: &[&str]| look_at(folders.iter().map(|one| root.join(one)).collect());
+        let all =
+            |folders: &[&str]| look_at(folders.iter().map(|one| root.join(one)).collect(), &[]);
         let found = all(&["shop", "client"]);
         let is = |found: &[Standing], said: &Path| meant(found, said).map(|one| one.path.clone());
         assert_eq!(is(&found, Path::new("client")), Some(root.join("client")));
