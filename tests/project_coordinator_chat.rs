@@ -606,6 +606,44 @@ async fn it_hears_which_change_fits_no_more_and_that_a_merge_was_refused() {
     app.ends().await;
 }
 
+#[tokio::test]
+async fn it_hears_when_a_refused_merge_would_work_by_now() {
+    let machine = Machine::new();
+    let app = machine
+        .app(|project| project.budget = tokens(1_000_000))
+        .await;
+    let talk = app.talks().await;
+    let own = app.hands_out("write milk.txt fresh").await;
+    app.answered(own).await;
+    // The person has a file of that name themselves.
+    let theirs = machine.shop().join("milk.txt");
+    std::fs::write(&theirs, "mine").expect("written");
+    let change = app.change(own).await.expect("read");
+    let merge = Settle::Merge {
+        change: change.id.clone(),
+        onto: "main".to_string(),
+        how: MergeAs::Commit("Add milk".to_string()),
+    };
+    let refused = app.settle(own, merge).await;
+    assert!(refused.is_err(), "{refused:?}");
+    let says = async |words: &str| {
+        talk.says(words).await;
+        let heard = machine.model.heard_last("News of the project's tasks.");
+        let heard = heard.expect("it is told");
+        let line = heard.lines().rfind(|line| line.contains(r#""task":"#));
+        line.expect("there is some").to_string()
+    };
+    let news = says("it did not work").await;
+    assert!(news.contains(r#""can_not_merge":"#), "{news}");
+    assert!(!news.contains("fits_now"), "{news}");
+    std::fs::remove_file(&theirs).expect("removed");
+    let news = says("I moved my file").await;
+    assert!(news.contains(r#""merge_refused":"#), "{news}");
+    assert!(news.contains(r#""fits_now":true"#), "{news}");
+    assert!(!news.contains("can_not_merge"), "{news}");
+    app.ends().await;
+}
+
 fn is_news(row: &str) -> bool {
     row.starts_with("news: ")
 }

@@ -22,7 +22,7 @@ use crate::accounting::{Allowance, SpendCarried};
 use crate::owner_only;
 use crate::session::note::AnsweredBy;
 use crate::tell;
-use crate::types::{ConversationId, WorktreeId};
+use crate::types::{ConversationId, ProjectVisitId, WorktreeId};
 use crate::worktrees::write_whole;
 
 const ENDING: &str = "json";
@@ -210,6 +210,8 @@ pub(super) enum Changed {
     Fitted,
     /// The other version of its change is in its worktree now.
     Swapped,
+    /// This program has its chat open now.
+    OpensIn(ProjectVisitId),
     /// Its chat begins.
     Begins(ConversationId),
     Title(String),
@@ -573,6 +575,7 @@ fn make_change(folder: &Path, number: u32, change: Changed) -> Result<Task, Task
             task.provider = provider;
         }
         Changed::Knows(knows) => task.knows = knows,
+        Changed::OpensIn(visit) => task.opened_in = Some(visit),
         Changed::Worktree(worktree) => task.worktree = Some(worktree),
         Changed::Begins(conversation) => {
             task.conversation = Some(conversation);
@@ -616,6 +619,7 @@ pub(super) mod tests {
             check: None,
             other_check: None,
             merge_refused: None,
+            opened_in: None,
             ends_as: None,
             ended_by: None,
             went_on: false,

@@ -865,4 +865,40 @@ async fn a_task_that_rests_lets_another_program_have_it() {
     app.ends().await;
 }
 
+#[tokio::test]
+async fn what_is_allowed_for_the_whole_chat_counts_when_it_was_closed_here() {
+    let machine = Machine::new();
+    let app = machine.app(|_| {}).await;
+    let one = app.hands_out("run touch first.txt").await;
+    let now = |view: &ProjectView| view.task(one).map(|one| one.now.clone());
+    let asks = |view: &ProjectView| now(view) == Some(TaskNow::Asks(1));
+    let view = app.once(asks).await;
+    // Nobody opens it: the question is answered where all of them are shown.
+    let runs = view.task(one).and_then(|one| one.runs.clone());
+    let runs = runs.expect("it is open");
+    let ticket = runs.session.view().asked_calls[0].ticket;
+    let chat = runs.session.running().await.expect("it runs");
+    let always = AnswerCall::new(ticket, Answer::Always);
+    assert!(chat.ask(always).await.expect("it answers").taken);
+    drop((runs, chat, view));
+    app.answered(one).await;
+    app.once(|view| now(view) == REST).await;
+
+    // Its chat was closed meanwhile, and it isn't asked about again.
+    let told = app.follow_up(one, "run touch second.txt").await;
+    told.expect("it is told");
+    app.answered(one).await;
+    app.once(|view| now(view) == REST).await;
+
+    // Another program only opens it. What was said here is over then.
+    let other = machine.app(|_| {}).await;
+    other.open(one).await.expect("it is open");
+    other.ends().await;
+    let told = app.follow_up(one, "run touch third.txt").await;
+    told.expect("it is told");
+    app.once(asks).await;
+    app.stop(one).await.expect("it stops");
+    app.ends().await;
+}
+
 const REST: Option<TaskNow> = Some(TaskNow::AtRest);

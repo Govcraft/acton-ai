@@ -30,7 +30,8 @@ const OF_LIMITS: &str = " Where a limit is `raised`, work can go on.";
 const OF_MERGES: &str = " Where a task has `can_not_merge`, the user can't merge it as their \
                          branch is now, whatever you read of it before. Tell them so, with the \
                          reason, before you speak of it as ready. `merge_refused` is why it did \
-                         not work when they tried. `fit_task` helps where the branch changed in \
+                         not work when they tried, and with `fits_now` it would by now. \
+                         `fit_task` helps where the branch changed in \
                          the same places.";
 
 /// What follows the tasks when the person raised the project's limit.
@@ -90,6 +91,9 @@ pub struct TaskReport {
     /// Why they could not merge it when they tried last, and nothing was done.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub merge_refused: Option<String>,
+    /// Whether that is over: it can be merged by now.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fits_now: bool,
     /// What the person is asked, for one that waits for them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waits_for: Option<String>,
@@ -338,6 +342,7 @@ mod tests {
             limit: None,
             can_not_merge: None,
             merge_refused: None,
+            fits_now: false,
             waits_for: None,
             check: (task == 1).then_some(CheckOutcome::Passed),
             state: ReportedState::Answered {
