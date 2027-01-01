@@ -21,7 +21,7 @@ use super::super::{
 use crate::agents::{AgentsLooked, LookAtAgents};
 use crate::approval::refusal::{declined_saying, NOT_STARTED};
 use crate::config::tool::PERSON_REPLY;
-use crate::projects::work::runs::GIT_LIMIT;
+use crate::projects::work::runs::{asks_for, GIT_LIMIT};
 use crate::projects::FolderUnusable;
 use crate::tell;
 use crate::types::ChangeId;
@@ -51,7 +51,16 @@ const NOT_IN_THE_FOLDER: &str = "What it changed is in its own copy of the files
 
 /// What `can_merge` says of a change, for a model that would call it ready.
 const CAN_MERGE_MEANS: &str = "Whether the user could merge the task's change as their branch is \
-                               now. Don't call one ready where this is not true: tell them why.";
+                               now. Don't call one ready where this is not true: tell them why. \
+                               It changes when they merge another task, so look again then. Only \
+                               you see it: no agent knows `can_merge`, so don't ask one for it.";
+
+/// What `same_files_as` says.
+const SAME_FILES_MEANS: &str = "These tasks changed some of the same files. Once the user merges \
+                                one, the other may not fit any more. Say so before they begin.";
+
+/// The most files that are named which two tasks changed.
+const MOST_SHARED: usize = 10;
 
 /// How long a list waits for the looks at the changes in it.
 const LIST_LIMIT: Duration = Duration::from_secs(10);
@@ -191,16 +200,23 @@ impl Way {
             Errand::ListTasks => {
                 let view = self.view().await?;
                 let mut tasks: Vec<_> = view.tasks.iter().map(in_a_line).collect();
+                let mut shares = false;
                 if view.folders.len() > 1 {
                     for (says, task) in tasks.iter_mut().zip(view.tasks.iter()) {
                         says["folder"] = json!(task.task.folder);
                     }
                 }
-                self.say_what_can_be_merged(&view, &mut tasks).await;
+                let changes = self.say_what_can_be_merged(&view, &mut tasks).await;
+                if say_what_is_shared(&view, &changes, &mut tasks) {
+                    shares = true;
+                }
                 let has_changes = tasks.iter().any(|says| says.get("can_merge").is_some());
                 let mut says = json!({ "tasks": tasks, "spent": spent(&view.spending) });
                 if has_changes {
                     says["can_merge_means"] = json!(CAN_MERGE_MEANS);
+                }
+                if shares {
+                    says["same_files_means"] = json!(SAME_FILES_MEANS);
                 }
                 if view.tasks.iter().any(|one| one.task.is_unmerged()) {
                     says["not_merged_means"] = json!(
@@ -257,24 +273,35 @@ impl Way {
     }
 
     /// Adds to what is said of each task that has answered whether its change
-    /// can be merged. `tasks` are those of `view`, in the same order.
-    async fn say_what_can_be_merged(&self, view: &ProjectView, tasks: &mut [Value]) {
+    /// can be merged. `tasks` are those of `view`, in the same order. Returns
+    /// the changes that were looked at, by the tasks' numbers.
+    async fn say_what_can_be_merged(
+        &self,
+        view: &ProjectView,
+        tasks: &mut [Value],
+    ) -> Vec<(u32, Arc<Change>)> {
         let looks = view.tasks.iter().zip(tasks).map(|(one, says)| async move {
             let has_answered = matches!(one.task.stage, TaskStage::Answered { .. })
                 && matches!(one.now, TaskNow::AtRest | TaskNow::Open);
             if !has_answered || !one.task.is_unmerged() {
-                return;
+                return None;
             }
             let number = one.task.number;
             let look = self
                 .work
                 .ask_with_timeout(LookAtTask { number }, LIST_LIMIT);
             match look.await.map(|looked| looked.result) {
-                Ok(Ok(change)) => say_if_it_merges(&change, says),
-                Ok(Err(_)) | Err(_) => says["can_merge"] = json!("not known"),
+                Ok(Ok(change)) => {
+                    say_if_it_merges(&change, says);
+                    Some((number, change))
+                }
+                Ok(Err(_)) | Err(_) => {
+                    says["can_merge"] = json!("not known");
+                    None
+                }
             }
         });
-        join_all(looks).await;
+        join_all(looks).await.into_iter().flatten().collect()
     }
 
     /// What it is told in place of a start that did not say which files the
@@ -634,6 +661,42 @@ fn say_if_it_merges(change: &Change, says: &mut Value) {
     }
 }
 
+/// Adds to what is said of each task with which others it changed the same
+/// files. One that began with the change of another has that one's files too,
+/// and is left out. Says whether there are any.
+fn say_what_is_shared(
+    view: &ProjectView,
+    changes: &[(u32, Arc<Change>)],
+    tasks: &mut [Value],
+) -> bool {
+    let mut are_any = false;
+    for (one, says) in view.tasks.iter().zip(tasks) {
+        let task = &one.task;
+        let own = changes.iter().find(|(number, _)| *number == task.number);
+        let Some((_, own)) = own else { continue };
+        let others = changes.iter().filter_map(|(number, change)| {
+            let other = &view.task(*number)?.task;
+            let is_apart = *number != task.number
+                && other.folder == task.folder
+                && !has_it_from(task, other, view)
+                && !has_it_from(other, task, view);
+            let has = |path: &PathBuf| change.files.iter().any(|file| file.path == *path);
+            let shared = own.files.iter().map(|file| &file.path);
+            let shared = shared
+                .filter(|path| is_apart && has(path))
+                .take(MOST_SHARED);
+            let shared: Vec<_> = shared.map(|path| path.display().to_string()).collect();
+            (!shared.is_empty()).then(|| json!({ "task": number, "files": shared }))
+        });
+        let others: Vec<Value> = others.collect();
+        if !others.is_empty() {
+            says["same_files_as"] = json!(others);
+            are_any = true;
+        }
+    }
+    are_any
+}
+
 /// What there is to know of the task whose change this one began with.
 fn about_its_start(change: &Change, writes: bool) -> Option<String> {
     let mut says = Vec::new();
@@ -729,6 +792,11 @@ fn in_a_line(view: &TaskView) -> Value {
     });
     if let Some(from) = view.task.from_task {
         says["from_task"] = json!(from);
+    }
+    if let (TaskNow::Asks(_), Some(runs)) = (&view.now, &view.runs) {
+        if let Some(asks) = asks_for(&runs.session.view()) {
+            says["waits_for"] = json!(asks);
+        }
     }
     if is_under_way(&view.now) {
         says[NOT_FINISHED] = says["state"].clone();

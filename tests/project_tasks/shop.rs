@@ -468,7 +468,8 @@ impl App {
         let is_answered = |view: &ProjectView| {
             let task = view.task(number);
             task.is_some_and(|one| {
-                matches!(one.task.stage, TaskStage::Answered { .. }) && one.now == TaskNow::Open
+                matches!(one.task.stage, TaskStage::Answered { .. })
+                    && matches!(one.now, TaskNow::Open | TaskNow::AtRest)
             })
         };
         let view = self.once(is_answered).await;

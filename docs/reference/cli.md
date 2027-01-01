@@ -730,7 +730,7 @@ The project is the one about the folder you are in. `--project KEY`, before the 
 | `task rename N "TITLE"` | Gives it another title |
 
 - Edits of yours that are not committed stay as they are in a merge. Where your branch changed in the same places, nothing is merged and `task merge` says which files clash. [`task fit`](#when-two-changes-clash) has the agent put that right.
-- A task that is open in another program says `open elsewhere`. Stop it there before you go on with it here.
+- A task that is open in another program says `open elsewhere`. A few seconds after its agent has answered there, that program lets go of it, and you can merge it here or go on with it. A chat that somebody has open with `task open` keeps it until they leave.
 - Where git can't make worktrees, as in a folder without a repository, an agent works in your folder itself. There every change needs your OK, so without `task open` it can only look.
 
 ### Have one task check another
@@ -862,7 +862,8 @@ What an agent in a task needs your OK for is asked in this chat too, with the nu
 - It is the agent that `--coordinator` names, with that agent's model and instructions. Without one it is an agent without a role on your default provider.
 - What it costs itself counts for the project's limit.
 - When that limit is used up, no task goes on and the coordinator can't answer. The chat says so, and with which `/limit` they go on. The coordinator hears that you raised it, and the same of the limit of a task.
-- One program at a time has the chat. A task that is open here can't be opened with `acton-ai task open` at the same time.
+- One program at a time has the chat. A task whose agent works can't be opened or merged in another terminal at the same time. A few seconds after it has answered it can. When the coordinator tells it more, its chat is opened again, and the agent asks again for what you allowed it before.
+- The coordinator hears with your next message when a change can't be merged any more, as after you merged another one, and when a merge of yours was refused.
 - `/sessions`, `/new`, `/back`, `/settings`, `/model` and `/agent` are not there, and neither are `/receipt`, `/case`, `/context`, `/again` and your own `!` commands.
 - It needs a terminal that can keep the input box at the bottom.
 

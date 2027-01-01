@@ -11,6 +11,7 @@ mod open;
 mod typed;
 pub(super) mod words;
 
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -680,6 +681,17 @@ impl Command<'_> {
             }
         };
         let Some(onto) = change.goes_to(&how).map(str::to_string) else {
+            // The project refuses it too, and keeps that they tried. Its
+            // coordinator hears of it then.
+            if let Some(onto) = change.branch.clone() {
+                let change = change.id.clone();
+                let how = Settle::Merge { change, onto, how };
+                let tried = self.desk.ask(SettleTask { number, how }).await?;
+                if let Ok(task) = tried.result {
+                    // It fits since the look.
+                    return self.is_settled(number, &task).await;
+                }
+            }
             return Err(CliError::request(not_fitting(number, &change)));
         };
         for line in began(&change) {
@@ -776,10 +788,15 @@ impl Command<'_> {
     async fn settle(&self, number: u32, how: Settle) -> Result<(), CliError> {
         let done = self.desk.ask(SettleTask { number, how }).await?;
         let task = self.say_of(number, done.result)?;
+        self.is_settled(number, &task).await
+    }
+
+    /// Says what became of a task that the person decided about.
+    async fn is_settled(&self, number: u32, task: &Task) -> Result<(), CliError> {
         if self.output.mode() == OutputMode::Json {
             self.output.write_json(&told(&self.task(number).await?))?;
         } else {
-            self.output.status(&settled(&task))?;
+            self.output.status(&settled(task))?;
         }
         Ok(())
     }
@@ -873,7 +890,7 @@ impl Command<'_> {
                     project: &self.desk.project.key,
                     task: number,
                     text: &response.text,
-                    refused: answers.refused.len(),
+                    refused: NonZeroUsize::new(answers.refused.len()),
                     change: change.map(told_change),
                     check: check.map(|check| told_check(check, change)),
                 })?,
@@ -1074,17 +1091,12 @@ struct Answered<'a> {
     task: u32,
     text: &'a str,
     /// How many calls were refused because nobody could be asked.
-    #[serde(skip_serializing_if = "is_none")]
-    refused: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    refused: Option<NonZeroUsize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     change: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     check: Option<Value>,
-}
-
-#[allow(clippy::trivially_copy_pass_by_ref)] // serde passes it so
-const fn is_none(count: &usize) -> bool {
-    *count == 0
 }
 
 /// A task as `--json` prints it.

@@ -124,7 +124,7 @@ pub(super) fn begins(actor: &mut Work, number: u32) {
         return;
     };
     let child = entry.child.as_ref().and_then(|(_, child)| child.current());
-    let Some(child) = child.filter(|_| entry.runs.is_some()) else {
+    let Some(child) = child.filter(|_| entry.runs.is_some() && !entry.rest.lets_go) else {
         return;
     };
     if std::mem::take(&mut entry.is_to_check) {

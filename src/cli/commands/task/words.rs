@@ -403,7 +403,9 @@ pub(in crate::cli::commands) fn not_done(
                 who_answers(place)
             )
         }
-        TaskError::OpenElsewhere => format!("{said}. Stop it there first"),
+        TaskError::OpenElsewhere => {
+            format!("{said}. Wait until its agent has answered there, or stop it there")
+        }
         TaskError::IsOver => format!(
             "you are done with task {number} already. `{program} task show {number}` says what \
              became of it"

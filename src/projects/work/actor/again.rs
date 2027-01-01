@@ -136,6 +136,10 @@ pub(super) fn said_so(actor: &mut Work, number: u32, asker: OutboundEnvelope) {
     let Some(entry) = actor.model.tasks.get_mut(&number) else {
         return said(actor, asker, Err(TaskError::NoSuchTask));
     };
+    let later = rests::Later::GoesOn(asker);
+    let Some(rests::Later::GoesOn(asker)) = entry.keeps_for_later(later) else {
+        return;
+    };
     entry.trouble = None;
     let task = entry.task.clone();
     if let Some(runs) = entry.runs.clone() {

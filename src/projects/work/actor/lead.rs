@@ -15,11 +15,14 @@ use super::super::reports::{
     ReportedLimit, ReportedState, ReportsForTurn, ReportsFound, ReportsTold, TaskReport,
     TasksReported,
 };
+use super::super::runs::asks_for;
 use super::super::steps::{coordinator, Coordinates};
 use super::super::task::COORDINATOR;
 use super::*;
 use crate::session::chat::{TasksHaveNews, TasksStopped};
 use crate::types::ConversationId;
+use crate::worktrees::NotMerged;
+use futures::future::join_all;
 
 /// How long the coordinator waits for more answers before it goes on, so
 /// that those which come close together are one turn.
@@ -28,6 +31,17 @@ const GOES_ON_AFTER: Duration = Duration::from_secs(1);
 /// The end of what the coordinator knows of a task that had used up its limit
 /// then. Of the project, which has no number, it is all there is to know.
 const USED_UP: &str = ":used up";
+
+/// What stands before the digest of why a change can't be merged, in what the
+/// coordinator knows of its task.
+const UNFIT: &str = ":can't merge ";
+
+/// The same before why the person could not merge it when they tried.
+const REFUSED: &str = ":refused ";
+
+/// How long it takes at most to see which changes still fit, before the
+/// coordinator is told of them. It is told without the rest.
+const FITS_WITHIN: Duration = Duration::from_millis(1500);
 
 /// The coordinator's chat, beside what it may start.
 #[derive(Debug, Default)]
@@ -41,6 +55,9 @@ pub(super) struct Hears {
     knows: BTreeMap<u32, String>,
     /// What its next turn was given of each task, until that is told.
     given: BTreeMap<u32, String>,
+    /// Why the person can't merge the change of each task that was looked at
+    /// last, or `None` when they can.
+    unfit: BTreeMap<u32, Option<String>>,
     /// What had it go on by itself, or could have.
     woke: BTreeMap<u32, String>,
     /// It goes on in a moment, for this much news.
@@ -60,6 +77,15 @@ struct CoordinatorFound {
     asker: OutboundEnvelope,
 }
 
+/// To itself: this came of looking which changes can still be merged, for the
+/// coordinator, whose chat holds so many bytes in a note.
+#[acton_message]
+struct FitsSeen {
+    fits: BTreeMap<u32, Option<String>>,
+    holds: usize,
+    asker: OutboundEnvelope,
+}
+
 /// To itself: the coordinator may go on now.
 #[acton_message]
 struct GoesOn;
@@ -75,9 +101,15 @@ struct News {
 
 impl Entry {
     /// What the coordinator hears of this task. `None` while there is nothing
-    /// to say of it. `knew` is what it heard last, and `is_used_up` whether
-    /// nothing is left of what the task may use.
-    fn news(&self, knew: Option<&String>, is_used_up: bool) -> Option<News> {
+    /// to say of it. `knew` is what it heard last, `is_used_up` whether nothing
+    /// is left of what the task may use, and `unfit` why its change can't be
+    /// merged, when somebody looked.
+    fn news(
+        &self,
+        knew: Option<&String>,
+        is_used_up: bool,
+        unfit: Option<&Option<String>>,
+    ) -> Option<News> {
         let own = |text: &String| text.clone();
         let state = match (&self.now, &self.task.stage) {
             (TaskNow::Asks(_), _) => ReportedState::WaitsForTheUser,
@@ -110,15 +142,45 @@ impl Entry {
         );
         let check = self.task.check.as_ref().map(|check| check.outcome.clone());
         let check = check.filter(|_| matches!(state, ReportedState::Answered { .. }));
-        let whole = match &check {
-            Some(check) => serde_json::to_vec(&(&state, check)),
-            None => serde_json::to_vec(&state),
+        let waits_for = matches!(state, ReportedState::WaitsForTheUser);
+        let waits_for = self.runs.as_ref().filter(|_| waits_for);
+        let waits_for = waits_for.and_then(|runs| asks_for(&runs.session.view()));
+        let whole = match (&check, &waits_for) {
+            (Some(check), _) => serde_json::to_vec(&(&state, check)),
+            (None, Some(asks)) => serde_json::to_vec(&(&state, asks)),
+            (None, None) => serde_json::to_vec(&state),
         };
-        let whole = whole.unwrap_or_default();
-        let mut known_by = blake3::hash(&whole).to_hex()[..16].to_string();
-        // What changed can be the limit alone.
-        let knew_it_all = knew.and_then(|knew| knew.strip_suffix(USED_UP)) == Some(&known_by);
-        let is_the_same = knew_it_all || knew == Some(&known_by);
+        let digest = |of: &[u8]| blake3::hash(of).to_hex()[..16].to_string();
+        let mut known_by = digest(&whole.unwrap_or_default());
+        // What changed can be the limit alone, or whether it can be merged.
+        let knew_used_up = knew.is_some_and(|knew| knew.ends_with(USED_UP));
+        let knew_it = knew.map(|knew| knew.strip_suffix(USED_UP).unwrap_or(knew));
+        let knew_it = knew_it.map(|it| it.split_once(REFUSED).map_or(it, |(it, _)| it));
+        let (knew_it, knew_unfit) = match knew_it.and_then(|it| it.split_once(UNFIT)) {
+            Some((it, unfit)) => (Some(it), Some(unfit)),
+            None => (knew_it, None),
+        };
+        let is_the_same = knew_it == Some(known_by.as_str());
+        let knew_it_all = is_the_same && knew_used_up;
+        let may_be_merged = self.task.is_unmerged() && state_is_an_answer(&state);
+        let unfit = unfit.filter(|_| may_be_merged);
+        let is_unfit = match unfit {
+            Some(unfit) => unfit.as_ref().map(|why| digest(why.as_bytes())),
+            // Nobody looked, so it is taken to be as it was.
+            None => knew_unfit
+                .filter(|_| may_be_merged && is_the_same)
+                .map(str::to_string),
+        };
+        if let Some(is_unfit) = is_unfit {
+            known_by.push_str(UNFIT);
+            known_by.push_str(&is_unfit);
+        }
+        let merge_refused = self.task.merge_refused.clone();
+        let merge_refused = merge_refused.filter(|_| may_be_merged);
+        if let Some(why) = &merge_refused {
+            known_by.push_str(REFUSED);
+            known_by.push_str(&digest(why.as_bytes()));
+        }
         let limit = if self.task.stage.is_over() {
             None
         } else if is_used_up {
@@ -135,6 +197,9 @@ impl Entry {
                 title: self.task.title.clone(),
                 agent: self.task.agent.clone(),
                 not_merged: self.task.is_unmerged(),
+                can_not_merge: unfit.cloned().flatten(),
+                merge_refused,
+                waits_for,
                 limit,
                 check,
                 state,
@@ -146,13 +211,47 @@ impl Entry {
     }
 }
 
+const fn state_is_an_answer(state: &ReportedState) -> bool {
+    matches!(state, ReportedState::Answered { .. })
+}
+
 impl ProjectWork {
+    /// The tasks whose change the person could merge, as far as that is known
+    /// without a look at it.
+    fn may_be_merged(&self) -> Vec<(u32, ActorHandle, WorktreeId)> {
+        let waits = self.tasks.values().filter(|entry| {
+            let rests = matches!(entry.now, TaskNow::AtRest | TaskNow::Open);
+            let has_answered = matches!(entry.task.stage, TaskStage::Answered { .. });
+            rests && has_answered && entry.task.is_unmerged()
+        });
+        let waits = waits.filter_map(|entry| {
+            let worktrees = self.worktrees.get(&entry.task.folder)?.clone();
+            Some((entry.task.number, worktrees, entry.task.worktree.clone()?))
+        });
+        waits.collect()
+    }
+
+    /// What the coordinator's next turn has to hear, and that it was given.
+    fn gives_news(&mut self, holds: usize) -> ReportsFound {
+        let news = self.news();
+        let known_by = news
+            .iter()
+            .map(|news| (news.report.task, news.known_by.clone()));
+        self.hears.given = known_by.collect();
+        let reports: Vec<_> = news.into_iter().map(|news| news.report).collect();
+        let limit = self.limit_is_raised();
+        let is_news = limit || !reports.is_empty();
+        let news = is_news.then(|| TasksReported::with_limit(reports, limit, holds));
+        ReportsFound { news }
+    }
+
     /// What the coordinator has not been told yet, by the tasks' numbers.
     fn news(&self) -> Vec<News> {
         let knows = &self.hears.knows;
         let news = self.tasks.values().filter_map(|entry| {
             let knew = knows.get(&entry.task.number);
-            entry.news(knew, self.used_by(entry).is_used_up())
+            let unfit = self.hears.unfit.get(&entry.task.number);
+            entry.news(knew, self.used_by(entry).is_used_up(), unfit)
         });
         news.filter(|news| knows.get(&news.report.task) != Some(&news.known_by))
             .collect()
@@ -189,7 +288,15 @@ impl ProjectWork {
         if own.is_none_or(|own| own.now != TaskNow::Open) {
             return 0;
         }
-        let woke = |news: &News| self.hears.woke.get(&news.report.task) == Some(&news.known_by);
+        // Whether it can be merged is nothing to go on for.
+        let of_work = |known_by: &str| {
+            let cut = [UNFIT, REFUSED].iter().filter_map(|it| known_by.find(it));
+            known_by[..cut.min().unwrap_or(known_by.len())].to_string()
+        };
+        let woke = |news: &News| {
+            let woke = self.hears.woke.get(&news.report.task);
+            woke.is_some_and(|woke| of_work(woke) == of_work(&news.known_by))
+        };
         let waits = self.answers_to_hear().into_iter();
         waits.filter(|news| !woke(news)).count()
     }
@@ -282,16 +389,37 @@ pub(super) fn handlers(work: &mut ManagedActor<Idle, ProjectWork, Supervising>) 
     });
     work.mutate_on_sync::<ReportsForTurn>(|actor, ctx| {
         let holds = ctx.message().holds;
-        let news = actor.model.news();
-        let known_by = news
-            .iter()
-            .map(|news| (news.report.task, news.known_by.clone()));
-        actor.model.hears.given = known_by.collect();
-        let reports: Vec<_> = news.into_iter().map(|news| news.report).collect();
-        let limit = actor.model.limit_is_raised();
-        let is_news = limit || !reports.is_empty();
-        let news = is_news.then(|| TasksReported::with_limit(reports, limit, holds));
-        answer(actor, ctx.reply_envelope(), ReportsFound { news });
+        let asker = ctx.reply_envelope();
+        let looks = actor.model.may_be_merged();
+        if looks.is_empty() {
+            let found = actor.model.gives_news(holds);
+            return answer(actor, asker, found);
+        }
+        // What the person merged since, here or anywhere, can keep others from
+        // being merged, and nobody else would tell the coordinator.
+        let (numbers, me) = (actor.model.numbers(), actor.handle().clone());
+        actor.handle().tracker().spawn(async move {
+            let looks = looks.into_iter().map(|(number, worktrees, worktree)| {
+                let numbers = &numbers;
+                async move {
+                    let look = LookAtChange { worktree };
+                    let looked = worktrees.ask_with_timeout(look, FITS_WITHIN).await;
+                    let change = numbers.in_change(looked.ok()?.result.ok()?);
+                    let unfit = change.fits.as_ref().err();
+                    let unfit = unfit.filter(|why| !matches!(why, NotMerged::Nothing));
+                    Some((number, unfit.map(ToString::to_string)))
+                }
+            });
+            let fits = join_all(looks).await.into_iter().flatten().collect();
+            let seen = FitsSeen { fits, holds, asker };
+            tell::while_running(&me, seen).await;
+        });
+    });
+    work.mutate_on_sync::<FitsSeen>(|actor, ctx| {
+        let FitsSeen { fits, holds, asker } = ctx.message().clone();
+        actor.model.hears.unfit = fits;
+        let found = actor.model.gives_news(holds);
+        answer(actor, asker, found);
     });
     work.mutate_on_sync::<ReportsTold>(|actor, ctx| {
         let told = &ctx.message().news;
@@ -409,6 +537,7 @@ pub(super) fn hears(actor: &mut Work) {
         model.hears.knows.remove(&number);
         model.hears.given.remove(&number);
         model.hears.woke.remove(&number);
+        model.hears.unfit.remove(&number);
     }
     let is_news = model.is_used_up() && !model.hears.knows.contains_key(&COORDINATOR);
     if is_news {

@@ -339,6 +339,10 @@ async fn it_knows_which_change_can_not_be_merged() {
     // The third one changed nothing.
     assert_eq!(times(r#""can_merge":true"#), 2, "{listed}");
     assert_eq!(times(r#""not_merged":false"#), 1, "{listed}");
+    for other in [1, 2] {
+        let same = format!(r#""same_files_as":[{{"files":["milk.txt"],"task":{other}}}]"#);
+        assert!(listed.contains(&same), "{listed}");
+    }
 
     let change = app.change(1).await.expect("it is read");
     let merge = Settle::Merge {
