@@ -936,6 +936,7 @@ mod tests {
             why_not: None,
             chat_is_gone: false,
             spending: crate::projects::work::Spending::default(),
+            spent_on_checks: crate::projects::work::Spending::default(),
         }
     }
 

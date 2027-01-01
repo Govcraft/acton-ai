@@ -81,6 +81,10 @@ pub struct Task {
     /// adds to this every few seconds.
     #[serde(default, skip_serializing_if = "SpendCarried::is_empty")]
     pub spent: SpendCarried,
+    /// How much of that was used by the [second agent](TaskCheck::by_agent)
+    /// that checks its work, all of its looks together.
+    #[serde(default, skip_serializing_if = "SpendCarried::is_empty")]
+    pub spent_on_checks: SpendCarried,
     /// When it was handed out, in seconds since 1970.
     pub(super) made_at: u64,
     /// How far it is.

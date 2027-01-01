@@ -335,6 +335,58 @@ async fn work_is_checked_with_the_projects_command() {
     );
 }
 
+/// Another agent looks at what one changed, and says what is wrong with it.
+#[tokio::test]
+async fn a_second_agent_looks_at_the_work() {
+    let verdict = |verdict: &str, why: &str| {
+        let says = json!({ "verdict": verdict, "why": why });
+        Round::tool_call(verdict, "verdict", says)
+    };
+    let server = MockServer::start(vec![
+        writes("milk.txt"),
+        Round::text("There is milk."),
+        verdict("failed", "There is no price on it."),
+        Round::text("That is all."),
+        writes("price.txt"),
+        Round::text("It has a price now."),
+        verdict("passed", "Milk and price are there."),
+        Round::text("That is all."),
+    ])
+    .await;
+    let place = place(&server);
+    let new = ["agent", "new", "reviewer", "--description", "Looks closely"];
+    place.run(&new).await;
+    place
+        .run(&["project", "new", "Shop", "--checker", "reviewer"])
+        .await;
+    let done = place.run(&["task", "new", "Add milk"]).await;
+    for said in [
+        "It has a price now.",
+        "Its check passed: reviewer says that it is right. Its agent was sent back to work once \
+         before.",
+        "reviewer said why:\n  Milk and price are there.",
+    ] {
+        assert!(done.contains(said), "{said}: {done}");
+    }
+    let shown = place.run(&["task", "show", "1"]).await;
+    let used = "The agent that checks its work used";
+    assert!(shown.contains(used), "{shown}");
+    let shown = place.json(&["task", "show", "1"]).await;
+    assert_eq!(shown["check"]["by_agent"]["agent"], json!("reviewer"));
+    let of = |what: &str| shown[what].as_u64().expect("a number");
+    let (all, checks) = (of("used_tokens"), of("used_on_checks_tokens"));
+    assert!(checks > 0 && checks < all, "{checks} of {all}");
+
+    let edited = place
+        .run(&["project", "edit", "shop", "--no-checker"])
+        .await;
+    let none = place.refused(&["task", "check", "1"]).await;
+    assert!(
+        none.contains("no check") || none.contains("nothing"),
+        "{edited}{none}"
+    );
+}
+
 /// A command that the person did not type runs once they agreed to it.
 #[tokio::test]
 async fn a_command_from_elsewhere_waits_for_the_persons_word() {

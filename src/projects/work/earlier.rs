@@ -11,7 +11,6 @@ use serde_json::{json, Value};
 
 use super::coordinator::{files_of, MOST_OF_A_CHANGE};
 use super::runs::GIT_LIMIT;
-use crate::approval::desk::AskThemselves;
 use crate::messages::ToolDefinition;
 use crate::tools::{MayChange, ToolError, ToolExecutionFuture, ToolExecutorTrait};
 use crate::types::WorktreeId;
@@ -19,11 +18,6 @@ use crate::worktrees::ReadStart;
 
 /// The tool that shows what the task before changed.
 pub const READ_EARLIER_CHANGE_TOOL: &str = "read_earlier_change";
-
-pub(super) const ASK_THEMSELVES: AskThemselves = AskThemselves {
-    reading: &[READ_EARLIER_CHANGE_TOOL],
-    others: &[],
-};
 
 /// What is said where the change is longer than one reading.
 const MORE: &str = "There is more of it than fits here. Call this again with `file` for one file \

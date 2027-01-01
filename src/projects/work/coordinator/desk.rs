@@ -22,6 +22,7 @@ use crate::agents::{AgentsLooked, LookAtAgents};
 use crate::approval::refusal::{declined_saying, NOT_STARTED};
 use crate::config::tool::PERSON_REPLY;
 use crate::projects::work::runs::{asks_for, GIT_LIMIT};
+use crate::projects::work::TaskCheck;
 use crate::projects::FolderUnusable;
 use crate::tell;
 use crate::types::ChangeId;
@@ -840,8 +841,9 @@ fn state(view: &TaskView) -> String {
                 TaskStage::Answered { .. } => match &view.task.check {
                     Some(check) => {
                         format!(
-                            "answered. The project's check of its work: {}",
-                            check.outcome
+                            "answered. The project's check of its work: {}{}",
+                            check.outcome,
+                            why_said(check)
                         )
                     }
                     None => "answered".to_string(),
@@ -862,6 +864,18 @@ fn state(view: &TaskView) -> String {
     };
     now.to_string()
 }
+
+/// What a second agent gave as its reason, for a model that reads it.
+fn why_said(check: &TaskCheck) -> String {
+    let said = check.by_agent.as_ref().filter(|said| !said.why.is_empty());
+    said.map_or_else(String::new, |said| {
+        let why: String = said.why.chars().take(MOST_WHY).collect();
+        format!(". {} said why: {why}", said.agent)
+    })
+}
+
+/// The most characters of a second agent's reason in a list of tasks.
+const MOST_WHY: usize = 600;
 
 fn spent(spending: &Spending) -> Value {
     #[allow(clippy::cast_precision_loss)] // it is read, not counted with

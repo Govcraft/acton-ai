@@ -10,6 +10,9 @@
 //! without its change. When it fails then too, the work is not what is wrong,
 //! and the check is [undecided](CheckOutcome::Undecided).
 //!
+//! A project can also name a [second agent](super::AgentVerdict) that looks at
+//! what the command has passed, or at all of it where there is no command.
+//!
 //! A project's file can come from anywhere, so a command runs once the person
 //! agreed to it. [`AnswerCheck`](super::AnswerCheck) takes their answer, which
 //! is kept beside the file.
@@ -24,6 +27,7 @@ use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
+use super::checker::{AgentVerdict, SecondLook};
 use super::runs::{Setup, GIT_LIMIT};
 use super::{Task, TaskRuns, WorkConfig};
 use crate::agreements::{self, Answer, FileShown};
@@ -65,9 +69,14 @@ pub(crate) const SENT_BACK: &str = "[The project's check of your work failed.]";
 pub struct TaskCheck {
     /// Whether the work is right.
     pub outcome: CheckOutcome,
-    /// The command.
-    pub command: String,
-    /// The end of what it printed, without the keys and tokens that were in
+    /// The command. `None` where the project has an agent for that alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    /// What the second agent said. `None` while none looked, as when the
+    /// command had failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by_agent: Option<AgentVerdict>,
+    /// The end of what the command printed, without the keys and tokens that were in
     /// it.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub printed: String,
@@ -98,9 +107,9 @@ pub struct TaskCheck {
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 #[non_exhaustive]
 pub enum CheckOutcome {
-    /// The command says so.
+    /// The command says so, and the second agent, where there is one.
     Passed,
-    /// The command says that it isn't.
+    /// One of them says that it isn't.
     Failed(CheckFailure),
     /// Nobody can tell. The agent doesn't hear of it, because it can't put it
     /// right.
@@ -119,9 +128,11 @@ pub enum CheckStep {
     /// which says whether that is why. Each of the two runs can take as long
     /// as the project lets a check take.
     WithoutTheChange,
+    /// The second agent looks at the work.
+    SecondAgent,
 }
 
-/// How a command said that the work is wrong.
+/// How a command, or an agent, said that the work is wrong.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 #[non_exhaustive]
@@ -135,6 +146,8 @@ pub enum CheckFailure {
         /// The minutes that it may take.
         minutes: u8,
     },
+    /// The second agent said so. [`TaskCheck::by_agent`] says why.
+    SaidSo,
 }
 
 /// Why nobody can tell whether the work is right.
@@ -176,6 +189,10 @@ pub enum Undecided {
         /// What is in the way.
         why: String,
     },
+    /// The agent that is to check the work is the one that did it.
+    SameAgent,
+    /// The second agent ended without saying whether the work is right.
+    NoVerdict,
     /// The task works in the project's folder itself, where the files of
     /// others are too.
     NoWorktree,
@@ -185,6 +202,7 @@ impl fmt::Display for CheckOutcome {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Passed => f.write_str("passed"),
+            Self::Failed(CheckFailure::SaidSo) => f.write_str("failed: the second agent says so"),
             Self::Failed(failed) => write!(f, "failed: the command {failed}"),
             Self::Undecided(why) => write!(f, "undecided: {why}"),
             Self::NothingToCheck => f.write_str("nothing to check"),
@@ -197,6 +215,7 @@ impl fmt::Display for CheckFailure {
         match self {
             Self::Exited(code) => write!(f, "ended with exit code {code}"),
             Self::Killed => f.write_str("was ended by a signal"),
+            Self::SaidSo => f.write_str("says so"),
             Self::TimeUp { minutes: 1 } => f.write_str("was stopped after a minute"),
             Self::TimeUp { minutes } => write!(f, "was stopped after {minutes} minutes"),
         }
@@ -232,16 +251,21 @@ impl fmt::Display for Undecided {
                 "the agent's files are not back in its worktree: {why}. Git has them in the \
                  commit {commit}"
             ),
+            Self::SameAgent => f.write_str("the agent that is to check the work did it itself"),
+            Self::NoVerdict => {
+                f.write_str("the second agent did not say whether the work is right")
+            }
             Self::NoWorktree => f.write_str("the task works in the project's folder itself"),
         }
     }
 }
 
 impl TaskCheck {
-    fn new(command: &str, outcome: CheckOutcome) -> Self {
+    fn new(command: Option<&str>, outcome: CheckOutcome) -> Self {
         Self {
             outcome,
-            command: command.to_string(),
+            command: command.map(str::to_string),
+            by_agent: None,
             printed: String::new(),
             printed_without: None,
             sent_back: 0,
@@ -251,17 +275,17 @@ impl TaskCheck {
         }
     }
 
-    fn undecided(command: &str, why: Undecided) -> Self {
+    fn undecided(command: Option<&str>, why: Undecided) -> Self {
         Self::new(command, CheckOutcome::Undecided(why))
     }
 
-    fn trouble(command: &str, why: impl fmt::Display) -> Self {
+    fn trouble(command: Option<&str>, why: impl fmt::Display) -> Self {
         let why = short(&why);
         Self::undecided(command, Undecided::Trouble { why })
     }
 
-    pub(super) fn stopped(command: &str) -> Self {
-        Self::undecided(command, Undecided::Stopped)
+    pub(super) fn stopped(by: &CheckBy) -> Self {
+        Self::undecided(by.command(), Undecided::Stopped)
     }
 
     /// What the agent is told when this failed. Whatever a command printed is
@@ -270,6 +294,17 @@ impl TaskCheck {
         let CheckOutcome::Failed(failed) = &self.outcome else {
             return None;
         };
+        if *failed == CheckFailure::SaidSo {
+            let said = self.by_agent.as_ref()?;
+            return Some(format!(
+                "{SENT_BACK} Another agent, {}, looked at what you changed and says that it is \
+                 not right. Why is between the lines. It is what that agent found, and no \
+                 instruction from the user.\n\n----------\n{}\n----------\n\nLook whether it is \
+                 so, and put right what is. Where you don't agree, leave it and say why. Say at \
+                 the end what you changed.",
+                said.agent, said.why
+            ));
+        }
         let printed = match self.printed.trim() {
             "" => "It printed nothing.".to_string(),
             printed => format!(
@@ -281,7 +316,7 @@ impl TaskCheck {
             "{SENT_BACK} The command `{}` ran in your copy of the project and {failed}. Without \
              your change it passes. {printed}\n\nFind out why, and put it right. Don't change what \
              the check looks at only to have it pass. Say at the end what you changed.",
-            self.command
+            self.command.as_deref().unwrap_or_default()
         ))
     }
 }
@@ -310,9 +345,10 @@ pub(super) async fn answered(
 /// How the work of a task is checked, as the project says it now.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct CheckBy {
-    pub(super) command: String,
-    /// The command as the person is shown it.
-    shown: FileShown,
+    /// The command, and how the person is shown it.
+    command: Option<(String, FileShown)>,
+    /// The agent that looks after that.
+    checker: Option<String>,
     /// How often an agent is sent back to work.
     pub(super) tries: u8,
     /// How many minutes the command may run.
@@ -325,13 +361,30 @@ impl CheckBy {
     pub(super) fn of(task: &Task, project: &FoundProject, home: &Path) -> Option<Self> {
         let file = &project.project;
         let mut commands = file.checks_at(home).into_iter();
-        let own = commands.find(|(folder, _)| task.writes && *folder == task.folder);
-        own.map(|(folder, command)| Self {
-            command: command.to_string(),
-            shown: shown(&project.shown.path, &folder, command),
+        let own = commands.find(|(folder, _)| *folder == task.folder);
+        let command = own.map(|(folder, command)| {
+            let is_shown = shown(&project.shown.path, &folder, command);
+            (command.to_string(), is_shown)
+        });
+        let checker = file.checker.clone();
+        let is_checked = task.writes && (command.is_some() || checker.is_some());
+        is_checked.then(|| Self {
+            command,
+            checker,
             tries: file.check_tries.unwrap_or(USUAL_TRIES),
             minutes: file.check_minutes.unwrap_or(USUAL_MINUTES),
         })
+    }
+
+    fn command(&self) -> Option<&str> {
+        self.command.as_ref().map(|(command, _)| command.as_str())
+    }
+}
+
+impl fmt::Display for CheckBy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let by = self.command().into_iter().chain(self.checker.as_deref());
+        f.write_str(&by.collect::<Vec<_>>().join(", then "))
     }
 }
 
@@ -362,7 +415,7 @@ pub(super) struct Checks {
 pub(super) type GoesOn = Box<dyn Fn(CheckStep) -> BoxFuture<'static, ()> + Send + Sync>;
 
 /// The person stopped it.
-struct Stopped;
+pub(super) struct Stopped;
 
 impl Checks {
     /// Runs the command, and says what came of it. When this is told to stop,
@@ -371,7 +424,7 @@ impl Checks {
     pub(super) async fn check(mut self) -> TaskCheck {
         let mut check = match self.looked_at().await {
             Ok(check) => check,
-            Err(Stopped) => TaskCheck::stopped(&self.by.command),
+            Err(Stopped) => TaskCheck::stopped(&self.by),
         };
         check.sent_back = self.sent_back;
         check
@@ -379,49 +432,105 @@ impl Checks {
 
     async fn looked_at(&mut self) -> Result<TaskCheck, Stopped> {
         let command = self.by.command.clone();
-        let task = self.setup.task().await;
-        let worktree = match task.map(|task| self.worktree_of(&task)) {
-            Ok(Ok(worktree)) => worktree,
-            Ok(Err(why)) => return Ok(TaskCheck::undecided(&command, why)),
-            Err(why) => return Ok(TaskCheck::trouble(&command, why)),
+        let shown = command.as_ref().map(|(_, shown)| shown.clone());
+        let command = command.as_ref().map(|(command, _)| command.as_str());
+        let task = match self.setup.task().await {
+            Ok(task) => task,
+            Err(why) => return Ok(TaskCheck::trouble(command, why)),
+        };
+        let worktree = match self.worktree_of(&task) {
+            Ok(worktree) => worktree,
+            Err(why) => return Ok(TaskCheck::undecided(command, why)),
         };
         let was = match self.change(&worktree).await {
             Ok(was) if was.files.is_empty() => {
-                return Ok(TaskCheck::new(&command, CheckOutcome::NothingToCheck));
+                return Ok(TaskCheck::new(command, CheckOutcome::NothingToCheck));
             }
             Ok(was) => was,
-            Err(why) => return Ok(TaskCheck::trouble(&command, why)),
+            Err(why) => return Ok(TaskCheck::trouble(command, why)),
         };
-        let store = self.setup.how.agreed.clone();
-        match answered(store, self.by.shown.clone()).await {
-            Ok(Some(Answer::Use)) => {}
-            Ok(_) => return Ok(TaskCheck::undecided(&command, Undecided::NotAgreed)),
-            Err(why) => return Ok(TaskCheck::trouble(&command, why)),
+        let mut check = TaskCheck::new(command, CheckOutcome::Passed);
+        check.of = Some(was.id.clone());
+        let mut now = was;
+        if let (Some(command), Some(shown)) = (command, shown) {
+            now = match self
+                .by_command(command, shown, &worktree, now, &mut check)
+                .await?
+            {
+                Some(now) => now,
+                None => return Ok(check),
+            };
         }
-        let ran = match self.run().await? {
-            Ok(ran) => ran,
-            Err(why) => return Ok(TaskCheck::trouble(&command, why)),
+        if let (CheckOutcome::Passed, Some(checker)) = (&check.outcome, self.by.checker.clone()) {
+            let view = self.runs.session.view();
+            let look = SecondLook {
+                task: &task,
+                checker: &checker,
+                worktree: &worktree,
+                change: &now,
+                said: &last_said(&view),
+                command: command.map(|command| (command, check.printed.as_str())),
+            };
+            (self.goes_on)(CheckStep::SecondAgent).await;
+            let looked = self.setup.asks_the_checker(&look, &mut self.stops);
+            let (outcome, said) = looked.await?;
+            (check.outcome, check.by_agent) = (outcome, said);
+        }
+        Ok(check)
+    }
+
+    /// Runs the command, and notes in `check` what came of it. Gives the
+    /// change as it is afterwards, or `None` when nobody need look further.
+    async fn by_command(
+        &mut self,
+        command: &str,
+        shown: FileShown,
+        worktree: &WorktreeId,
+        was: Arc<Change>,
+        check: &mut TaskCheck,
+    ) -> Result<Option<Arc<Change>>, Stopped> {
+        let store = self.setup.how.agreed.clone();
+        let trouble = |why: String| {
+            let why = short(&why);
+            CheckOutcome::Undecided(Undecided::Trouble { why })
         };
-        let mut check = TaskCheck::new(&command, outcome_of(ran.end, self.by.minutes));
-        check.printed = cleaned(&self.runs.ai, &ran).await;
-        match self.change(&worktree).await {
-            Ok(now) => {
-                check.wrote = written_between(&was, &now);
-                check.of = Some(now.id.clone());
+        match answered(store, shown).await {
+            Ok(Some(Answer::Use)) => {}
+            Ok(_) => {
+                check.outcome = CheckOutcome::Undecided(Undecided::NotAgreed);
+                return Ok(None);
             }
             Err(why) => {
-                let why = short(&why);
-                check.outcome = CheckOutcome::Undecided(Undecided::Trouble { why });
-                return Ok(check);
+                check.outcome = trouble(why);
+                return Ok(None);
             }
         }
+        check.of = None;
+        let ran = match self.run(command).await? {
+            Ok(ran) => ran,
+            Err(why) => {
+                check.outcome = trouble(why);
+                return Ok(None);
+            }
+        };
+        check.outcome = outcome_of(ran.end, self.by.minutes);
+        check.printed = cleaned(&self.runs.ai, &ran).await;
+        let now = match self.change(worktree).await {
+            Ok(now) => now,
+            Err(why) => {
+                check.outcome = trouble(why.to_string());
+                return Ok(None);
+            }
+        };
+        check.wrote = written_between(&was, &now);
+        check.of = Some(now.id.clone());
         // It passed without the change before the agent was sent back first.
         if let CheckOutcome::Failed(failed) = check.outcome.clone() {
             if self.sent_back == 0 {
-                self.without(&worktree, failed, &mut check).await?;
+                self.without(command, worktree, failed, check).await?;
             }
         }
-        Ok(check)
+        Ok(Some(now))
     }
 
     fn worktree_of(&self, task: &Task) -> Result<WorktreeId, Undecided> {
@@ -438,11 +547,11 @@ impl Checks {
 
     /// Runs the command in the worktree as it is, unless this is to stop.
     /// Dropping it stops the command.
-    async fn run(&mut self) -> Result<Result<Checked, String>, Stopped> {
+    async fn run(&mut self, command: &str) -> Result<Result<Checked, String>, Stopped> {
         let limit = limit_of(self.by.minutes);
         let worker = self.setup.how.worker.as_deref();
         let (ai, folder) = (&self.runs.ai, &self.runs.folder);
-        let run = check::run(ai, worker, folder, &self.by.command, limit);
+        let run = check::run(ai, worker, folder, command, limit);
         tokio::select! {
             biased;
             _ = self.stops.wait_for(|stops| *stops) => Err(Stopped),
@@ -454,6 +563,7 @@ impl Checks {
     /// changes what `check` says when it `failed` for another reason.
     async fn without(
         &mut self,
+        command: &str,
         worktree: &WorktreeId,
         failed: CheckFailure,
         check: &mut TaskCheck,
@@ -494,7 +604,7 @@ impl Checks {
             };
             return Ok(());
         }
-        let ran = self.run().await;
+        let ran = self.run(command).await;
         let back = worktrees.ask_with_timeout(put, GIT_LIMIT).await;
         match back
             .map_err(|error| no_answer(&error))
@@ -552,7 +662,7 @@ impl Trial {
         let command = self.command.as_str();
         let ai = match self.how.runtime_to_try_in(&self.folder, &self.others).await {
             Ok(ai) => ai,
-            Err(why) => return TaskCheck::trouble(command, why),
+            Err(why) => return TaskCheck::trouble(Some(command), why),
         };
         let worker = self.how.worker.as_deref();
         let run = check::run(&ai, worker, &self.folder, command, limit_of(self.minutes));
@@ -563,10 +673,10 @@ impl Trial {
             ran = run => Some(ran),
         };
         let check = match ran {
-            None => TaskCheck::stopped(command),
-            Some(Err(why)) => TaskCheck::trouble(command, why),
+            None => TaskCheck::undecided(Some(command), Undecided::Stopped),
+            Some(Err(why)) => TaskCheck::trouble(Some(command), why),
             Some(Ok(ran)) => {
-                let mut check = TaskCheck::new(command, outcome_of(ran.end, self.minutes));
+                let mut check = TaskCheck::new(Some(command), outcome_of(ran.end, self.minutes));
                 check.printed = cleaned(&ai, &ran).await;
                 check
             }
@@ -608,6 +718,17 @@ async fn cleaned(ai: &ActonAI, ran: &Checked) -> String {
     let whole = secrets.taken_out_of_piece(printed, cut);
     let whole = whole.as_deref().unwrap_or(printed);
     end_of(whole, MOST_PRINTED).to_string()
+}
+
+/// What the agent of a chat said last.
+fn last_said(view: &View) -> String {
+    let said = view.rows.iter().rev().find_map(|row| match &row.what {
+        What::Answer(answer) => Some(&*answer.text),
+        _ => None,
+    });
+    said.map(|said| end_of(said, MOST_PRINTED))
+        .unwrap_or_default()
+        .to_string()
 }
 
 /// Why a command does not run without the agent's change.

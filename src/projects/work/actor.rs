@@ -536,6 +536,7 @@ impl ProjectWork {
             runs: entry.runs.clone(),
             chat_is_gone: entry.chat_is_gone,
             spending: self.used_by(entry),
+            spent_on_checks: self.used_on_checks(&entry.task),
             why_not: self.why_not(entry),
         });
         ProjectView {
@@ -556,9 +557,20 @@ impl ProjectWork {
         if let Some(uses) = &entry.uses {
             return Spending::new(&uses.used, may_use);
         }
+        Spending::new(&self.cost_of(&entry.task.spent), may_use)
+    }
+
+    fn cost_of(&self, spent: &SpendCarried) -> Used {
         let pricing = self.how.as_ref().map(|how| how.ai.pricing());
-        let used = Used::of(&entry.task.spent, &pricing.unwrap_or_default());
-        Spending::new(&used, may_use)
+        Used::of(spent, &pricing.unwrap_or_default())
+    }
+
+    /// What the second agent used that checks a task's work.
+    fn used_on_checks(&self, task: &Task) -> Spending {
+        if task.spent_on_checks.is_empty() {
+            return Spending::default();
+        }
+        Spending::new(&self.cost_of(&task.spent_on_checks), Allowance::default())
     }
 
     /// What a task may use.

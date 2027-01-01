@@ -98,6 +98,9 @@ pub enum ProjectCommand {
         /// Have no command check the tasks' work.
         #[arg(long, conflicts_with = "check")]
         no_check: bool,
+        /// Have no agent check the tasks' work.
+        #[arg(long, conflicts_with = "checker")]
+        no_checker: bool,
         /// Have no agent hand out its tasks: the coordinator is one without
         /// a role, on your default provider.
         #[arg(long, conflicts_with = "coordinator")]
@@ -189,6 +192,11 @@ pub struct ProjectParts {
     /// giving it here.
     #[arg(long, value_name = "COMMAND", allow_hyphen_values = true)]
     pub check: Vec<String>,
+    /// An agent of yours that looks at what another one changed and says
+    /// whether it is right, once the command has passed or where there is
+    /// none. It can change nothing. What it uses counts for the task.
+    #[arg(long, value_name = "NAME")]
+    pub checker: Option<String>,
     /// How often an agent goes back to work after a check that failed, from 0
     /// to 5. Without this it is twice.
     #[arg(long, value_name = "NUMBER")]
@@ -230,6 +238,7 @@ impl ProjectParts {
             && self.task_budget_usd.is_none()
             && self.task_budget_tokens.is_none()
             && self.check.is_empty()
+            && self.checker.is_none()
             && self.check_tries.is_none()
             && self.check_minutes.is_none()
             && self.coordinator.is_none()
@@ -260,6 +269,9 @@ impl ProjectParts {
         }
         if !self.check.is_empty() {
             project.check = Some(checks(&self.check, &project.folders)?);
+        }
+        if self.checker.is_some() {
+            project.checker.clone_from(&self.checker);
         }
         if self.check_tries.is_some() {
             project.check_tries = self.check_tries;
@@ -408,6 +420,7 @@ impl Command<'_> {
                 no_budget,
                 no_task_budget,
                 no_check,
+                no_checker,
                 no_coordinator,
                 parts,
             } => {
@@ -417,6 +430,7 @@ impl Command<'_> {
                     || *no_budget
                     || *no_task_budget
                     || *no_check
+                    || *no_checker
                     || *no_coordinator;
                 if rename.is_none() && !takes_away && parts.is_empty() {
                     return self.in_editor(project).await;
@@ -443,6 +457,9 @@ impl Command<'_> {
                 }
                 if *no_check {
                     changed.check = None;
+                }
+                if *no_checker {
+                    changed.checker = None;
                 }
                 if *no_coordinator {
                     changed.coordinator = None;
@@ -742,6 +759,7 @@ fn told(found: &FoundProject) -> Value {
                 .map(|(folder, command)| (folder.clone(), json!(command)))
                 .collect(),
         },
+        "checker": project.checker,
         "check_tries": project.check_tries,
         "check_minutes": project.check_minutes,
         "coordinator": project.coordinator,
