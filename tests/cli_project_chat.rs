@@ -172,6 +172,52 @@ async fn work_is_told_to_the_coordinator_and_merged_in_its_chat() {
     assert!(asked.contains("Count in dozens."), "{asked}");
 }
 
+/// The question says in which folder the task would work.
+#[tokio::test]
+async fn the_folder_of_a_task_stands_in_its_question() {
+    let elsewhere = json!({ "words": "Add a price", "changes_files": true, "folder": "client" });
+    let leads = MockServer::start(vec![
+        Round::tool_call("starts", "start_task", elsewhere),
+        Round::text("As you like."),
+    ])
+    .await;
+    let works = MockServer::start(vec![Round::text("There is a till.")]).await;
+    let place = place(&leads, &works).await;
+    let client = place.home.path().join("client");
+    std::fs::create_dir(&client).expect("the folder is made");
+    let edit = "project edit shop --coordinator-asks true --folder . --folder ../client";
+    place.run(&edit.split(' ').collect::<Vec<_>>()).await;
+
+    let mut chat = place.command(&["project", "chat"]);
+    chat.env("ACTON_AI_CHAT_UI", "pinned");
+    let drawn = on_a_terminal(
+        chat,
+        &[
+            (&["Count in dozens."], Then::Answer(b"y")),
+            (&["used in chats here"], Then::Enter("We need a price.")),
+            (
+                &[
+                    "The coordinator wants to start a task",
+                    "Add a price",
+                    "in client",
+                ],
+                Then::Answer(b"n"),
+            ),
+            (
+                &["As you like."],
+                Then::Enter("/task new \"Look at it\" --in client --read-only"),
+            ),
+            (&["1 answered"], Then::Press(b"\x04")),
+        ],
+    )
+    .await;
+    let shown = words(&drawn);
+    assert!(shown.contains("~/shop, ~/client"), "{shown}");
+    let task = place.json(&["task", "show", "1"]).await;
+    let whole = dunce::canonicalize(&client).expect("it is there");
+    assert_eq!(task["folder"], json!(whole));
+}
+
 #[tokio::test]
 async fn a_message_waits_until_nothing_is_under_way() {
     let leads = MockServer::start(vec![

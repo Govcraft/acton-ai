@@ -242,7 +242,7 @@ impl Command<'_> {
             .iter()
             .filter(|one| !one.task.stage.is_over())
             .collect();
-        for line in listed(&open) {
+        for line in listed(&view, &open) {
             self.aside(&line)?;
         }
         let (program, key) = (program_name(), &self.desk.project.key);

@@ -7,9 +7,9 @@ use crate::approval::make_safe;
 use crate::cli::chat_ui::chats_view::{place_said, who_answers};
 use crate::cli::chat_ui::{grouped, usd};
 use crate::cli::program_name;
-use crate::cli::projects::limit;
+use crate::cli::projects::{folder_in, limit};
 use crate::cli::settings::tilde;
-use crate::projects::work::{Spending, Task, TaskError, TaskNow, TaskStage, TaskView};
+use crate::projects::work::{ProjectView, Spending, Task, TaskError, TaskNow, TaskStage, TaskView};
 use crate::projects::FoundProject;
 use crate::worktrees::{Change, ChangedFile, HowChanged, LeftOut, MergeAs, NotKept, NotMerged};
 
@@ -76,8 +76,8 @@ pub(in crate::cli::commands) fn amount(spending: &Spending) -> String {
     }
 }
 
-/// The tasks, a line for each.
-pub(in crate::cli::commands) fn listed(tasks: &[&TaskView]) -> Vec<String> {
+/// The tasks of `project`, a line for each.
+pub(in crate::cli::commands) fn listed(project: &ProjectView, tasks: &[&TaskView]) -> Vec<String> {
     let agent = |view: &TaskView| {
         let agent = view.task.agent.as_deref();
         agent.map_or_else(|| "-".to_string(), line_of)
@@ -95,7 +95,9 @@ pub(in crate::cli::commands) fn listed(tasks: &[&TaskView]) -> Vec<String> {
         let title = line_of(&view.task.title);
         let used = view.spending.microusd;
         let used = (used > 0).then(|| usd(used));
-        let more = used.into_iter().chain(more);
+        let place = folder_in(project, &view.task.folder);
+        let place = place.map(|place| format!("in {place}"));
+        let more = place.into_iter().chain(used).chain(more);
         let more: String = more.map(|more| format!(" · {more}")).collect();
         format!("{number:>numbers$}  {stage:<stages$}  {agent:<agents$}  {title}{more}")
     };
@@ -302,6 +304,9 @@ pub(in crate::cli::commands) fn not_done(
     match why {
         TaskError::NoSuchTask => {
             format!("{key} has no task {number}. `{program} task list --all` lists them")
+        }
+        TaskError::NotItsFolder { .. } => {
+            format!("{said}. `{program} project show {key}` lists its folders")
         }
         TaskError::NoAgent { .. } => format!(
             "{said}. `{program} agent list` lists your agents, and `{program} project show {key}` \

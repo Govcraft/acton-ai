@@ -11,7 +11,7 @@ use crate::approval::make_safe;
 use crate::cli::chat_ui::project::{safety, CallOfTask, ForProject, ProjectNow};
 use crate::cli::chat_ui::slash::{self, Place, SlashAction};
 use crate::cli::chat_ui::{question, usd};
-use crate::cli::projects::parse_dollars;
+use crate::cli::projects::{folder_in, parse_dollars};
 use crate::projects::work::coordinator::{AskedStart, StartAnswer, WhyAsked};
 use crate::projects::work::{ProjectView, TaskNow, TaskStage, TaskView};
 use crate::types::StartQuestionId;
@@ -239,10 +239,13 @@ impl Screen {
             (true, false) => "may change the files in your folder",
             (false, _) => "only reads",
         };
+        let first = view.folder(None).is_none_or(|one| one.path == start.folder);
+        let place = folder_in(view, &start.folder).filter(|_| !first);
+        let place = place.map_or_else(String::new, |place| format!(" · in {place}"));
         let who = Line::plain("      ")
             .with(Tone::Accent, agent)
             .with(Tone::Plain, format!(", on {provider}"))
-            .with(Tone::Dim, format!(" · {does}"));
+            .with(Tone::Dim, format!("{place} · {does}"));
         let text = make_safe(start.words.trim());
         let all: Vec<&str> = text.lines().collect();
         let mut rows = vec![who];

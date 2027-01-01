@@ -243,6 +243,48 @@ async fn what_is_no_project_is_refused_and_says_why() {
 }
 
 #[tokio::test]
+async fn a_project_has_the_folders_it_is_given() {
+    let place = Place::new();
+    let root = dunce::canonicalize(place.home.path()).expect("it is there");
+    let within = place.shop.join("tills");
+    for folder in [&within, &root.join("client")] {
+        std::fs::create_dir(folder).expect("the folder is made");
+    }
+    let two = "project new Shop --folder . --folder ../client";
+    let made = place.run(&two.split(' ').collect::<Vec<_>>()).await;
+    assert!(made.contains("It is about ~/shop, ~/client."), "{made}");
+    let shown = place.json(&["project", "show", "shop"]).await;
+    let both = json!([root.join("shop"), root.join("client")]);
+    assert_eq!(shown["folders"], both);
+
+    // One that lies in another would be changed by the tasks of both.
+    let nested = "project edit shop --folder . --folder tills";
+    let nested = place.refused(&nested.split(' ').collect::<Vec<_>>()).await;
+    assert!(nested.contains("shop/tills lies in"), "{nested}");
+    let shown = place.json(&["project", "show", "shop"]).await;
+    assert_eq!(shown["folders"], both, "nothing is saved");
+
+    // Those that are given take the place of all there were.
+    let edit = ["project", "edit", "shop", "--folder", "../client"];
+    place.run(&edit).await;
+    let shown = place.json(&["project", "show", "shop"]).await;
+    assert_eq!(shown["folders"], json!([root.join("client")]));
+
+    // What a person wrote in the file is said too.
+    let file = place.file("shop");
+    let text = std::fs::read_to_string(&file).expect("it is there");
+    let was = root.join("client").display().to_string();
+    let text = text.replace(&was, "~/shop, ~/shop/tills, ~/gone");
+    std::fs::write(&file, text).expect("it is written");
+    let shown = place.run(&["project", "show", "shop"]).await;
+    assert!(
+        shown.contains("There is no folder ~/gone on this machine.")
+            && shown.contains("No task begins in a folder of it:"),
+        "{shown}"
+    );
+}
+
+#[tokio::test]
 async fn a_broken_project_is_put_right_in_the_persons_editor() {
     let place = Place::new();
     place.run(&["project", "new", "Tea"]).await;

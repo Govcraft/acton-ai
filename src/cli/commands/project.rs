@@ -17,7 +17,7 @@ use crate::accounting::{dollars_to_microusd, Allowance};
 use crate::approval::make_safe;
 use crate::cli::error::CliError;
 use crate::cli::output::{OutputMode, OutputWriter};
-use crate::cli::projects::{folders, limit, missing, not_saved, parse_dollars, ProjectDesk};
+use crate::cli::projects::{amiss, folders, limit, not_saved, parse_dollars, whole, ProjectDesk};
 use crate::cli::settings::tilde;
 use crate::cli::trust::TrustArgs;
 use crate::cli::{editor, program_name, ConfigSource};
@@ -132,9 +132,12 @@ pub struct ProjectParts {
     /// What it is for, in one line. Every agent that works on it is told.
     #[arg(long, value_name = "TEXT")]
     pub goal: Option<String>,
-    /// The folder it is about.
-    #[arg(long, value_name = "PATH")]
-    pub folder: Option<PathBuf>,
+    /// A folder it is about. Give it once for each folder of the project,
+    /// such as the repositories of a server and of its client. The first is
+    /// the one that work begins in when nobody says another. `edit` puts
+    /// these in place of all that there were.
+    #[arg(long = "folder", value_name = "PATH")]
+    pub folders: Vec<PathBuf>,
     /// The only agents that work on it, with commas between them. An empty
     /// value is none.
     #[arg(long, value_name = "NAMES")]
@@ -184,7 +187,7 @@ fn names(typed: &str) -> Vec<String> {
 impl ProjectParts {
     const fn is_empty(&self) -> bool {
         self.goal.is_none()
-            && self.folder.is_none()
+            && self.folders.is_empty()
             && self.team.is_none()
             && self.providers.is_none()
             && self.at_once.is_none()
@@ -203,8 +206,9 @@ impl ProjectParts {
         if self.goal.is_some() {
             project.goal.clone_from(&self.goal);
         }
-        if let Some(folder) = &self.folder {
-            project.folders = vec![whole(folder)?];
+        if !self.folders.is_empty() {
+            let folders = self.folders.iter().map(|folder| whole(folder));
+            project.folders = folders.collect::<Result<_, _>>()?;
         }
         if let Some(team) = &self.team {
             project.team = Some(names(team));
@@ -250,16 +254,6 @@ impl ProjectParts {
         }
         Ok(())
     }
-}
-
-/// `folder` as a whole path. One that begins with `~` stays as it is: a
-/// project's file can have that.
-fn whole(folder: &Path) -> Result<PathBuf, CliError> {
-    if folder.starts_with("~") {
-        return Ok(folder.to_path_buf());
-    }
-    // Without the `..` in it, where the folder is there to be asked.
-    Ok(dunce::canonicalize(folder).or_else(|_| std::path::absolute(folder))?)
 }
 
 /// Execute the project command.
@@ -449,11 +443,8 @@ impl Command<'_> {
             self.output
                 .status(&format!("These settings have no effect: {unknown}"))?;
         }
-        let gone = missing(found);
-        if !gone.is_empty() {
-            let gone = gone.join(", ");
-            self.output
-                .status(&format!("There is no folder {gone} on this machine."))?;
+        for line in amiss(found) {
+            self.output.status(&line)?;
         }
         let named = project.providers.iter().flatten();
         let unknown = named.filter(|name| {

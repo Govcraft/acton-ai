@@ -4,7 +4,7 @@
 //! [`ProjectKeeper`]. Here is how one is found by what the person typed or by
 //! the folder they are in, and what a terminal says about one.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -16,10 +16,10 @@ use super::program_name;
 use super::settings::tilde;
 use crate::accounting::Allowance;
 use crate::approval::make_safe;
-use crate::projects::work::default_place;
+use crate::projects::work::{default_place, ProjectView};
 use crate::projects::{
-    own_folder, FoundProject, LookAtProjects, ProjectChangeError, ProjectFile, ProjectKeeper,
-    ProjectList, SaveProject, SaveProjectTo,
+    own_folder, FolderTrouble, FoundProject, LookAtProjects, ProjectChangeError, ProjectFile,
+    ProjectKeeper, ProjectList, SaveProject, SaveProjectTo,
 };
 
 /// How long the keeper gets for a look or a change. The files are small and
@@ -181,13 +181,74 @@ pub(crate) fn folders(found: &FoundProject) -> Option<String> {
     (!folders.is_empty()).then(|| folders.join(", "))
 }
 
-/// Which of a project's folders are not on this machine.
-pub(crate) fn missing(found: &FoundProject) -> Vec<String> {
+/// What is wrong with a project's folders, a line for each thing.
+pub(crate) fn amiss(found: &FoundProject) -> Vec<String> {
     let home = dirs::home_dir().unwrap_or_default();
-    let folders = found.project.folders_at(&home).into_iter();
-    let gone = folders.filter(|folder| !folder.is_dir());
-    gone.map(|folder| make_safe(&tilde(&folder)).to_string())
-        .collect()
+    let all = found.project.unusable_folders(&home);
+    let (gone, others): (Vec<_>, Vec<_>) = all
+        .iter()
+        .partition(|one| one.why == FolderTrouble::Missing);
+    let gone: Vec<_> = gone.iter().map(|one| tilde(&one.folder)).collect();
+    let gone = (!gone.is_empty()).then(|| {
+        let gone = make_safe(&gone.join(", "));
+        format!("There is no folder {gone} on this machine.")
+    });
+    let others = others.iter().map(|one| {
+        let why = make_safe(&one.to_string());
+        format!("No task begins in a folder of it: {why}.")
+    });
+    gone.into_iter().chain(others).collect()
+}
+
+/// The folder of a project that `here` is in, where it has several. `None`
+/// leaves it to the project, which takes its first.
+pub(crate) fn folder_around(found: &FoundProject, here: &Path) -> Option<PathBuf> {
+    let home = dirs::home_dir().unwrap_or_default();
+    let whole = |path: &Path| dunce::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let here = whole(here);
+    let folders = found.project.folders_at(&home);
+    let several = folders.len() > 1;
+    let mut around = folders.into_iter().filter(|_| several);
+    around.find(|folder| here.starts_with(whole(folder)))
+}
+
+/// The folder that the person calls `said`: one of the project's by its
+/// name, or else a path from where they are.
+pub(crate) fn folder_called(found: &FoundProject, said: &Path) -> Result<PathBuf, CliError> {
+    let mut folders = found.project.folders.iter();
+    if folders.any(|folder| folder.file_name() == Some(said.as_os_str())) {
+        return Ok(said.to_path_buf());
+    }
+    let whole = whole(said)?;
+    Ok(match (whole.strip_prefix("~"), dirs::home_dir()) {
+        (Ok(rest), Some(home)) => home.join(rest),
+        _ => whole,
+    })
+}
+
+/// `folder` as a whole path. One that begins with `~` stays as it is: a
+/// project's file can have that.
+pub(crate) fn whole(folder: &Path) -> Result<PathBuf, CliError> {
+    if folder.starts_with("~") {
+        return Ok(folder.to_path_buf());
+    }
+    // Without the `..` in it, where the folder is there to be asked.
+    Ok(dunce::canonicalize(folder).or_else(|_| std::path::absolute(folder))?)
+}
+
+/// What to call the folder of a task in a list, where the project has
+/// several: its own name, unless another has that too.
+pub(crate) fn folder_in(view: &ProjectView, folder: &Path) -> Option<String> {
+    if view.folders.len() < 2 {
+        return None;
+    }
+    let name = folder.file_name()?;
+    let same = view.folders.iter();
+    let same = same.filter(|one| one.path != folder && one.path.file_name() == Some(name));
+    Some(match same.count() {
+        0 => make_safe(&name.to_string_lossy()),
+        _ => make_safe(&tilde(folder)),
+    })
 }
 
 /// A limit in words, as in `$2.50 or 2,000,000 tokens`. `None` for no limit.

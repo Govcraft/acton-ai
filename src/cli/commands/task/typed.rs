@@ -124,9 +124,11 @@ impl Command<'_> {
                 agent,
                 read_only,
                 from,
+                folder,
                 budget,
             } => {
-                let task = self.hand_out(words, agent.as_ref(), !read_only, *from, budget);
+                let (agent, folder) = (agent.as_ref(), folder.as_deref());
+                let task = self.hand_out(words, agent, !read_only, *from, folder, budget);
                 task.await?.number
             }
             TaskCommand::Start { task: number } => {
