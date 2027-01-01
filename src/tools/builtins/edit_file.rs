@@ -67,13 +67,17 @@ impl EditFileArgs {
     }
 
     /// Whether the call ran two arguments together, and would put its own
-    /// syntax in the file. Text can really end that way, so it is refused
-    /// once: not when the text it replaces ends the same way, and not when
+    /// syntax in the file, or has the line numbers that `read_file` shows.
+    /// Text can really be like that, so it is refused once: not when the text
+    /// it replaces is the same way, and not when
     /// the model sends the call again. The answer promises that, so it is
     /// given only where the turn counts the calls. A call nobody counted is
     /// applied as it is: refused, it would be refused every time.
     fn garbled(&self) -> Option<ToolError> {
-        let ends = |name, text: &str| edit_feedback::garbled_end(name, text, &ARGUMENTS);
+        let ends = |name, text: &str| {
+            edit_feedback::garbled_end(name, text, &ARGUMENTS)
+                .or_else(|| edit_feedback::numbered_as_read(name, text))
+        };
         if self.sent_before != Some(0) || ends("old_string", &self.old_string).is_some() {
             return None;
         }

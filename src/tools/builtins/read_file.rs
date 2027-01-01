@@ -2,6 +2,7 @@
 //!
 //! Reads file contents and returns them with line numbers.
 
+use super::edit_feedback::NUMBER_WIDTH;
 use crate::known_files::{hash_of, How, Knows, Seen, LONGEST_LINE};
 use crate::tools::security::{PathValidator, Spot};
 use crate::tools::{ToolConfig, ToolError, ToolExecutionFuture, ToolExecutorTrait};
@@ -160,7 +161,7 @@ impl ReadFileTool {
 
         // Format lines with numbers
         let mut formatted = String::new();
-        let line_num_width = end_idx.to_string().len().max(4);
+        let line_num_width = end_idx.to_string().len().max(NUMBER_WIDTH);
 
         for (idx, line) in all_lines
             .iter()

@@ -347,7 +347,11 @@ async fn a_check_that_is_stopped_puts_the_files_back() {
     };
     app.once(is_without).await;
     let task = app.stop(one).await.expect("it is stopped");
-    let stopped = CheckOutcome::Undecided(Undecided::Stopped);
+    // It had failed by then, and that is not lost.
+    let stopped = CheckOutcome::Undecided(Undecided::NotKnownWithout {
+        failed: CheckFailure::Exited(1),
+        why: "it was stopped".to_string(),
+    });
     assert_eq!(task.check.map(|check| check.outcome), Some(stopped));
     assert!(matches!(task.stage, TaskStage::Answered { .. }));
     // Who hears that it stopped finds the agent's files.
