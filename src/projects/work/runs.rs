@@ -45,7 +45,7 @@ use crate::session::chat::{Submit, TryAgain, CLOSE_LIMIT};
 use crate::session::errand::{Errand, ErrandOver, StopErrand, YourTurn};
 use crate::session::note::{AnsweredBy, Ending};
 use crate::session::open::{OpenChat, OpenError, OpenErrorKind, OpenedChat};
-use crate::session::row::{AskedBy, Question, Row, RowId, What};
+use crate::session::row::{Answer, AskedBy, Question, Row, RowId, What};
 use crate::session::sessions::{OpenSession, Session, Sessions};
 use crate::session::view::{Retry, View};
 use crate::shell::ShellOptions;
@@ -60,6 +60,9 @@ use crate::worktrees::{
 
 /// The most characters of an answer that are kept with the task.
 const MOST_SAID: usize = 4000;
+
+/// The most characters that are left out of them to begin with a whole line.
+const MOST_LEFT_OUT: usize = 200;
 
 /// How often what a task uses is written down while it works. A program that
 /// is killed forgets what was used since.
@@ -688,7 +691,7 @@ fn stage_after(view: &View, row: &RowId) -> Option<TaskStage> {
     };
     Some(match answer.ending {
         Ending::Complete => TaskStage::Answered {
-            said: end_of(&answer.text),
+            said: said_at_the_end(answer),
         },
         Ending::Failed => TaskStage::Failed {
             why: answer.why.as_deref().unwrap_or("it failed").to_string(),
@@ -698,11 +701,28 @@ fn stage_after(view: &View, row: &RowId) -> Option<TaskStage> {
     })
 }
 
-/// The end of an answer, where an agent says what it did.
-fn end_of(text: &str) -> String {
-    let text = text.trim();
-    let from = text.char_indices().rev().nth(MOST_SAID - 1);
-    from.map_or(text, |(from, _)| &text[from..]).to_string()
+/// What an agent said once it had called its last tool, which is where it says
+/// what it did. What it wrote between its calls is in its chat. Only the end
+/// of a long one is kept, from a whole line or word on.
+fn said_at_the_end(answer: &Answer) -> String {
+    let last = answer.tools.last().map_or(0, |tool| tool.at);
+    let since = answer.text.get(last..).unwrap_or_default().trim();
+    let text = match since.is_empty() {
+        true => answer.text.trim(),
+        false => since,
+    };
+    let Some((from, _)) = text.char_indices().rev().nth(MOST_SAID - 1) else {
+        return text.to_string();
+    };
+    if from == 0 {
+        return text.to_string();
+    }
+    let end = &text[from..];
+    let begins = end.char_indices().take(MOST_LEFT_OUT);
+    let line = begins.clone().find(|(_, letter)| *letter == '\n');
+    let word = || begins.clone().find(|(_, letter)| letter.is_whitespace());
+    let whole = line.or_else(word).map_or(0, |(at, _)| at);
+    format!("…\n{}", end[whole..].trim_start())
 }
 
 /// A check of the task's work, which is an errand in its chat: nothing else
@@ -2355,6 +2375,41 @@ pub(super) const fn works_in_folder(why: &NotMade) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::session::note::{Consent, Tool};
+
+    fn answer(text: &str, called_at: usize) -> Answer {
+        let args = serde_json::json!({});
+        let mut tool = Tool::new("one", "read_file", args, Consent::NotAsked);
+        tool.at = called_at;
+        Answer {
+            text: text.into(),
+            tools: [tool].into(),
+            ..Answer::default()
+        }
+    }
+
+    #[test]
+    fn what_an_agent_said_at_the_end_is_what_it_wrote_after_its_last_call() {
+        let wrote = "Let me look. I kept both.";
+        assert_eq!(said_at_the_end(&answer(wrote, 12)), "I kept both.");
+        // One that only called something more has said it before.
+        assert_eq!(said_at_the_end(&answer(wrote, wrote.len())), wrote);
+    }
+
+    #[test]
+    fn a_long_answer_is_cut_where_a_line_or_a_word_begins() {
+        let end = "é".repeat(MOST_SAID - 20);
+        let lines = format!("{}cut off\n{end}", "x".repeat(MOST_SAID));
+        assert_eq!(said_at_the_end(&answer(&lines, 0)), format!("…\n{end}"));
+        let words = format!("{}cut off {end}", "x".repeat(MOST_SAID));
+        let said = said_at_the_end(&answer(&words, 0));
+        assert!(said == format!("…\noff {end}") || said == format!("…\n{end}"));
+        let one = "x".repeat(MOST_SAID + 5);
+        let said = said_at_the_end(&answer(&one, 0));
+        assert_eq!(said.chars().count(), MOST_SAID + 2);
+        let whole = "x".repeat(MOST_SAID);
+        assert_eq!(said_at_the_end(&answer(&whole, 0)), whole);
+    }
 
     #[test]
     fn what_names_no_folder_starts_where_the_task_works() {

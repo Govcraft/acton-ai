@@ -34,17 +34,26 @@ fn list<T>(all: &[T], says: impl Fn(&T) -> String) -> String {
 }
 
 /// What each side did to a file that git could not mark, and whose is there.
-fn whose(file: &NotMarked) -> String {
+/// `is_named` says whether git named it: it also counts as clashing by the
+/// name it had before one side renamed it, and is not there by that one.
+///
+/// What it says to do agrees with the rule that [`told`] ends with.
+fn whose(file: &NotMarked, is_named: bool) -> String {
     let at = file.path.display();
     let (theirs, yours) = (&file.on_branch, &file.in_change);
     if (theirs, yours) == (&SideDid::Nothing, &SideDid::Nothing) {
         return format!("{at}: git could not put it together. Read what is there.");
     }
-    let there = match (theirs.has_it(), yours.has_it()) {
-        (false, true) => "Yours is there now. To keep it deleted, delete it again",
-        (true, false) => "The branch's is there now. To have it deleted, delete it again",
-        (true, true) => "The branch's is there now, and yours is not",
-        (false, false) => "Neither is there by this name",
+    let there = match (theirs, yours) {
+        _ if !is_named => "Nothing is there by this name",
+        (SideDid::NeverHadIt, _) => "Yours is there now",
+        (_, SideDid::NeverHadIt) => "The branch's is there now",
+        _ => match (theirs.has_it(), yours.has_it()) {
+            (false, true) => "Yours is there now. Delete it, unless your task needs it",
+            (true, false) => "The branch's is there now. Delete it if your task needs it gone",
+            (true, true) => "The branch's is there now, and yours is not",
+            (false, false) => "Nothing is there by this name",
+        },
     };
     format!("{at}: the branch {theirs}, and you {yours}. {there}.")
 }
@@ -72,10 +81,13 @@ pub(super) fn told(fitted: &Fitted) -> String {
     if !fitted.not_marked.is_empty() {
         says.push_str(&format!(
             "\n\nThese clash too, and nothing in them shows it. Each was left as one side has \
-             it:\n\n{}\nWhat you had is in commit {}, for `git show COMMIT:PATH`. A file that one side deleted was mostly deleted on purpose, \
-             so find out why before you keep it. Name each of these files in your answer, and say \
-             what you did with it: the user can't see it in the files.",
-            list(&fitted.not_marked, whose),
+             it:\n\n{}\nWhat you had is in commit {}, for `git show COMMIT:PATH`. A file that one \
+             side deleted was mostly deleted on purpose, so find out why before you keep it. Name \
+             each of these files in your answer, and say what you did with it: the user can't see \
+             it in the files.",
+            list(&fitted.not_marked, |file| {
+                whose(file, fitted.clashed.contains(&file.path))
+            }),
             fitted.agents_side
         ));
     }
@@ -87,7 +99,8 @@ pub(super) fn told(fitted: &Fitted) -> String {
     }
     says.push_str(
         "\n\nPut it right, so that both changes do what they are for, and leave no mark behind. \
-         Don't undo what the branch has. Say at the end what you chose in each place.",
+         Where only one of them can stay, keep what the branch has, unless your task can't be \
+         done then. Say at the end what you chose in each place.",
     );
     says
 }
@@ -179,7 +192,8 @@ mod tests {
     fn an_agent_hears_whose_file_is_there() {
         let mut fitted = clash("a1");
         let yours = told(&fitted);
-        let deleted = "- tea.txt: the branch deleted it, and you changed it. Yours is there now.";
+        let deleted = "- tea.txt: the branch deleted it, and you changed it. Yours is there now. \
+                       Delete it, unless your task needs it.";
         assert!(yours.contains(deleted), "{yours}");
         assert!(!yours.contains("git's marks"), "{yours}");
         assert!(yours.contains("What you had is in commit c3"), "{yours}");
@@ -192,11 +206,21 @@ mod tests {
             }];
             told(&fitted)
         };
-        let renamed = says(SideDid::Changed, SideDid::RenamedTo("chai.txt".into()));
-        let whose = "changed it, and you renamed it to chai.txt. The branch's is there now.";
-        assert!(renamed.contains(whose), "{renamed}");
+        let gone = says(SideDid::Changed, SideDid::Deleted);
+        let whose = "The branch's is there now. Delete it if your task needs it gone.";
+        assert!(gone.contains(whose), "{gone}");
+        // So that the rule at the end is the same one.
+        let rule = "keep what the branch has, unless your task can't be done then";
+        assert!(gone.contains(rule), "{gone}");
+        let new = says(SideDid::NeverHadIt, SideDid::RenamedFrom("chai.txt".into()));
+        let whose =
+            "the branch never had it, and you renamed chai.txt to it. Yours is there now.\n";
+        assert!(new.contains(whose), "{new}");
         let both = says(SideDid::Changed, SideDid::Changed);
         assert!(both.contains("The branch's is there now, and yours is not."));
+        fitted.clashed = vec!["chai.txt".into()];
+        let old = told(&fitted);
+        assert!(old.contains("Nothing is there by this name."), "{old}");
     }
 
     #[test]

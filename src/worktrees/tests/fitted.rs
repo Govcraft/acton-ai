@@ -216,6 +216,9 @@ async fn whose_file_is_there_is_said_where_git_marks_nothing() {
     assert!(agents.contains("by the agent"), "{agents}");
     let to = |name: &str| SideDid::RenamedTo(name.into());
     assert_eq!(did("moved.txt"), (to("persons.txt"), to("agents.txt")));
+    let from = || SideDid::RenamedFrom("moved.txt".into());
+    assert_eq!(did("agents.txt"), (SideDid::NeverHadIt, from()));
+    assert_eq!(did("persons.txt"), (from(), SideDid::NeverHadIt));
 
     // What the agent makes of them is told against the branch.
     let now = running.look(&tree).await.expect("looked at");
@@ -223,6 +226,8 @@ async fn whose_file_is_there_is_said_where_git_marks_nothing() {
     assert_eq!(made(&now, "short.txt"), MadeOf::AsOnBranch);
     assert_eq!(made(&now, "sign.png"), MadeOf::AsOnBranch);
     assert_eq!(made(&now, "moved.txt"), MadeOf::StaysAway);
+    assert_eq!(made(&now, "agents.txt"), MadeOf::New);
+    assert_eq!(made(&now, "persons.txt"), MadeOf::AsOnBranch);
     std::fs::remove_file(tree.top.join("short.txt")).expect("removed");
     write(&tree.top, "sign.png", "\0by both");
     write(&tree.top, "moved.txt", "here again\n");
@@ -230,6 +235,34 @@ async fn whose_file_is_there_is_said_where_git_marks_nothing() {
     assert_eq!(made(&now, "short.txt"), MadeOf::Deleted);
     assert_eq!(made(&now, "sign.png"), MadeOf::Another);
     assert_eq!(made(&now, "moved.txt"), MadeOf::ComesBack);
+}
+
+/// Git names only the new name of a file that one side renamed.
+#[tokio::test]
+async fn a_file_that_one_side_renamed_and_the_other_deleted_is_named_by_both_names() {
+    let shop = Repository::new();
+    shop.write("moved.txt", &lines(1..=9));
+    shop.commit("a list");
+    let running = Running::over(shop.config()).await;
+    let tree = running.make().await.expect("made");
+    std::fs::remove_file(tree.top.join("moved.txt")).expect("removed");
+    let moved = std::fs::rename(shop.top().join("moved.txt"), shop.top().join("now.txt"));
+    moved.expect("moved");
+    shop.commit("another name");
+
+    let fitted = running.fit(&tree).await.expect("fitted");
+    assert_eq!(fitted.clashed, [Path::new("now.txt")]);
+    let was = NotMarked {
+        path: "moved.txt".into(),
+        on_branch: SideDid::RenamedTo("now.txt".into()),
+        in_change: SideDid::Deleted,
+    };
+    let now = NotMarked {
+        path: "now.txt".into(),
+        on_branch: SideDid::RenamedFrom("moved.txt".into()),
+        in_change: SideDid::NeverHadIt,
+    };
+    assert_eq!(fitted.not_marked, [was, now]);
 }
 
 #[tokio::test]
