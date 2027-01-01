@@ -203,6 +203,10 @@ pub(super) enum Changed {
         check: Box<TaskCheck>,
         said: Option<String>,
     },
+    /// Its change was fitted to the branch, and nobody has checked that.
+    Fitted,
+    /// The other version of its change is in its worktree now.
+    Swapped,
     /// Its chat begins.
     Begins(ConversationId),
     Title(String),
@@ -539,6 +543,8 @@ fn make_change(folder: &Path, number: u32, change: Changed) -> Result<Task, Task
                 task.ends_as = None;
             }
         }
+        Changed::Fitted => task.other_check = task.check.take(),
+        Changed::Swapped => std::mem::swap(&mut task.check, &mut task.other_check),
         Changed::WorksWith(model) => task.worked_with = Some(model),
         Changed::PutOff => task.put_off = task.stage == TaskStage::BrokenOff,
         Changed::EndsAs(stage) => task.ends_as = stage,
@@ -594,6 +600,7 @@ pub(super) mod tests {
             made_at: 0,
             stage: TaskStage::Waiting,
             check: None,
+            other_check: None,
             ends_as: None,
             ended_by: None,
             went_on: false,

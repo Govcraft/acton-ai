@@ -229,7 +229,30 @@ pub(super) fn began(change: &Change) -> impl Iterator<Item = String> + '_ {
             ),
         }
     });
-    since.chain(brings)
+    let fitted = change.fitted.iter().map(|fitted| {
+        let files: Vec<_> = fitted.clashed.iter().map(|file| name(file)).collect();
+        format!(
+            "Its agent fitted it to your branch. Both had changed {}.",
+            files.join(", ")
+        )
+    });
+    since.chain(brings).chain(fitted)
+}
+
+/// Which change a task has, now that the person went back or forth.
+pub(super) fn went_back(number: u32, now: &Change) -> String {
+    let program = program_name();
+    let (has, other) = match now.fitted {
+        None => (
+            "its change from before it was fitted to your branch",
+            "What its agent did since is kept",
+        ),
+        Some(_) => (
+            "the change that was fitted to your branch",
+            "The one from before is kept",
+        ),
+    };
+    format!("Task {number} has {has}. {other}: `{program} task fit {number} --back` swaps them.")
 }
 
 /// Which tasks keep the work of one that is thrown away.
@@ -301,8 +324,12 @@ pub(super) fn not_fitting(number: u32, change: &Change) -> String {
             format!("`{program} task merge {number} --as-edits` puts it in your files")
         }
         NotMerged::Clashes(_) => format!(
-            "`{program} task keep {number} BRANCH` keeps it as a branch, for you to merge with git"
+            "`{program} task fit {number}` has its agent fit it to your branch, and `{program} \
+             task keep {number} BRANCH` keeps it as a branch, for you to merge with git"
         ),
+        NotMerged::StillClashes(_) => {
+            format!("`{program} task fit {number}` tells its agent once more")
+        }
         NotMerged::OtherBranch { now: None } => "Switch to a branch first".to_string(),
         NotMerged::NobodyToCommitAs => {
             "Set `user.name` and `user.email` in git, or merge with `--as-edits`".to_string()

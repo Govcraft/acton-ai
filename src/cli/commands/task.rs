@@ -18,7 +18,7 @@ use serde_json::{json, Value};
 pub(super) use self::typed::does;
 use self::words::{
     after, amount, began, changed, diff_line, kept_by, left, listed, nobody_allowed, not_done,
-    not_fitting, row, settled, shown,
+    not_fitting, row, settled, shown, went_back,
 };
 use super::chat::{answer_in, until_answered, Arriving};
 use crate::accounting::{dollars_to_microusd, Allowance};
@@ -36,9 +36,9 @@ use crate::cli::trust::TrustArgs;
 use crate::cli::ConfigSource;
 use crate::error::ActonAIError;
 use crate::projects::work::{
-    FollowUp, HandOut, LookAtTask, OpenTask, QueuedFor, ReadTaskDiff, RenameTask, SetTaskBudget,
-    Settle, SettleTask, StartTask, StopTask, Task, TaskError, TaskNow, TaskRuns, TaskStage,
-    TaskView, WatchTasks,
+    FitTask, FollowUp, HandOut, LookAtTask, OpenTask, QueuedFor, ReadTaskDiff, RenameTask,
+    SetTaskBudget, Settle, SettleTask, StartTask, StopTask, SwapTaskVersions, Task, TaskError,
+    TaskNow, TaskRuns, TaskStage, TaskView, WatchTasks,
 };
 use crate::worktrees::{Change, ChangedFile, HowChanged, MergeAs};
 
@@ -68,7 +68,10 @@ impl TaskArgs {
     pub(crate) const fn runs(&self) -> bool {
         matches!(
             self.command,
-            TaskCommand::New { .. } | TaskCommand::Start { .. } | TaskCommand::Say { .. }
+            TaskCommand::New { .. }
+                | TaskCommand::Start { .. }
+                | TaskCommand::Say { .. }
+                | TaskCommand::Fit { back: false, .. }
         )
     }
 }
@@ -191,6 +194,20 @@ pub enum TaskCommand {
         /// and below that what was asked.
         #[arg(long, short, value_name = "TEXT")]
         message: Option<String>,
+    },
+    /// Have a task's agent fit its change to your branch, where both changed
+    /// the same places. The change becomes another one: look at it before you
+    /// merge.
+    Fit {
+        /// Its number, as `list` gives it.
+        task: u32,
+        /// Go back to the change from before that, or from that one to the
+        /// fitted one again. No agent works for it.
+        #[arg(long)]
+        back: bool,
+        /// Agree that the whole chat goes to another provider than before.
+        #[arg(long)]
+        elsewhere: bool,
     },
     /// Delete what a task changed. This cannot be undone.
     ThrowAway {
@@ -367,6 +384,22 @@ impl Command<'_> {
                     message: message.clone().unwrap_or_else(|| task.commit_message()),
                 };
                 self.settle(*number, how).await
+            }
+            TaskCommand::Fit {
+                task: number,
+                back,
+                elsewhere,
+            } => {
+                let (number, back) = (*number, *back);
+                let fit = self.fit(number, back, *elsewhere);
+                let Some(fitted) = self.unless_stopped(ended, fit).await else {
+                    return self.stopped(number, ended).await;
+                };
+                fitted?;
+                match back {
+                    true => Ok(()),
+                    false => self.wait_for(number, ended).await,
+                }
             }
             TaskCommand::ThrowAway { task, force } => self.throw_away(*task, *force).await,
             TaskCommand::Close { task } => self.settle(*task, Settle::Close).await,
@@ -629,6 +662,40 @@ impl Command<'_> {
         let change = change.id.clone();
         self.settle(number, Settle::Merge { change, onto, how })
             .await
+    }
+
+    /// Has the change fitted to the branch, or goes back to the other one.
+    /// The agent is told then, and nobody waits for it here.
+    async fn fit(&self, number: u32, back: bool, agreed: bool) -> Result<(), CliError> {
+        let change = self.change(number).await?;
+        let id = change.id.clone();
+        let done = match back {
+            false => {
+                let fit = FitTask {
+                    number,
+                    change: id,
+                    agreed,
+                };
+                self.desk.ask(fit).await?.result
+            }
+            true => {
+                let swap = SwapTaskVersions {
+                    number,
+                    change: id,
+                    agreed,
+                };
+                self.desk.ask(swap).await?.result
+            }
+        };
+        done.map_err(|why| self.refused(Some(number), &why))?;
+        if back {
+            let now = self.change(number).await?;
+            return self
+                .output
+                .status(&went_back(number, &now))
+                .map_err(Into::into);
+        }
+        Ok(())
     }
 
     async fn throw_away(&self, number: u32, force: bool) -> Result<(), CliError> {
@@ -899,6 +966,7 @@ fn told_change(change: &Change) -> Value {
         "why_not": fits.err().map(ToString::to_string),
         "left_out": left(change).collect::<Vec<_>>(),
         "comes_after": change.after.as_ref().map(|after| &after.made_for),
+        "clashed": change.fitted.as_ref().map(|fitted| &fitted.clashed),
         "brings": change.brings.iter().map(|one| &one.made_for).collect::<Vec<_>>(),
     })
 }

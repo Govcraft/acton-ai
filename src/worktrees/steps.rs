@@ -7,6 +7,7 @@ use super::change::{
     moment, Change, ChangedFile, ComesAfter, FileDiff, HowChanged, LeftOut, NotMade, NotMerged,
     Worktree, WorktreeError,
 };
+use super::fitted::Clash;
 use super::git::{as_git_reads, is_too_old, parts, path_of, Checkout, GitFailed};
 use super::kept::{write_whole, About, Began, Place};
 use crate::types::{ChangeId, WorktreeId};
@@ -55,6 +56,10 @@ pub(super) enum Cut {
     AsideGoing,
     #[cfg(test)]
     AsideComing,
+    #[cfg(test)]
+    VersionNoted,
+    #[cfg(test)]
+    VersionComing,
 }
 
 /// What a look found, by git's names for it.
@@ -177,6 +182,9 @@ impl Steps {
             rests_since: None,
             goes: false,
             aside: None,
+            clash: None,
+            other: None,
+            moves: None,
         }
     }
 
@@ -558,6 +566,8 @@ impl Steps {
             wants_signing: self.wants_signing().await,
             after,
             brings: looked.began.brings.clone(),
+            fitted: looked.about.clash.as_ref().map(Clash::shown),
+            has_other_version: looked.about.other.is_some(),
         })
     }
 
@@ -624,13 +634,14 @@ impl Steps {
     /// Takes away what git keeps of a worktree. Git's own command for it
     /// reads the worktree's `.git` file, which an agent can have changed.
     fn drop_own(&self, about: &About) -> Result<(), WorktreeError> {
-        let files = self.place.files(&about.id).join(".git");
+        let folders = [self.place.files(&about.id), self.place.holder(&about.id)];
+        let files = folders.map(|folder| folder.join(".git"));
         let Ok(entries) = std::fs::read_dir(self.theirs.shared.join("worktrees")) else {
             return Ok(());
         };
         for entry in entries.flatten() {
             let leads_to = std::fs::read(entry.path().join("gitdir"));
-            let is_it = leads_to.is_ok_and(|to| path_of(to.trim_ascii_end()) == files);
+            let is_it = leads_to.is_ok_and(|to| files.contains(&path_of(to.trim_ascii_end())));
             if is_it {
                 self.drop_own_at(&entry.path())?;
             }
@@ -754,7 +765,7 @@ impl Steps {
     }
 
     /// The folders in `commit` that are repositories of their own.
-    async fn repositories_in(&self, commit: &str) -> Result<Vec<PathBuf>, GitFailed> {
+    pub(super) async fn repositories_in(&self, commit: &str) -> Result<Vec<PathBuf>, GitFailed> {
         let asked = ["ls-tree", "-r", "-z", "--full-tree", commit];
         let entries = self.theirs.git(asked).read().await?;
         let entries = parts(&entries).filter(|entry| entry.starts_with(REPOSITORY));
@@ -967,7 +978,7 @@ fn is_in(folders: &[PathBuf], path: &Path) -> bool {
 }
 
 /// `path` for git, where no character in it means anything else.
-fn literally(path: &Path) -> std::ffi::OsString {
+pub(super) fn literally(path: &Path) -> std::ffi::OsString {
     let mut said = std::ffi::OsString::from(":(top,literal)");
     said.push(path);
     said

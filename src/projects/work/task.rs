@@ -106,6 +106,10 @@ pub struct Task {
     /// version that knows nothing of this leaves the task's file as it is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub check: Option<TaskCheck>,
+    /// The same of the other version of its change, where it was
+    /// [fitted to the branch](super::FitTask).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) other_check: Option<TaskCheck>,
     /// How far it is once its worktree is gone. The person's decision is
     /// noted here before it is carried out, because the program can be killed
     /// between that and the note that it was.

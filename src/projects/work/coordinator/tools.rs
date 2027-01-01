@@ -1,4 +1,4 @@
-//! The five tools of the coordinator, as a model is told about them.
+//! The six tools of the coordinator, as a model is told about them.
 
 use std::path::PathBuf;
 
@@ -8,7 +8,9 @@ use tokio::sync::watch;
 
 use super::super::WorkConfig;
 use super::desk::{Begins, CoordinatorDesk, Do, Errand};
-use super::{LIST_TASKS_TOOL, LIST_TEAM_TOOL, READ_TASK_TOOL, START_TASK_TOOL, TELL_TASK_TOOL};
+use super::{
+    FIT_TASK_TOOL, LIST_TASKS_TOOL, LIST_TEAM_TOOL, READ_TASK_TOOL, START_TASK_TOOL, TELL_TASK_TOOL,
+};
 use crate::config::tool::PERSON_REPLY;
 use crate::conversation::ConversationBuilder;
 use crate::error::ActonAIError;
@@ -78,15 +80,17 @@ enum Kind {
     ReadTask,
     StartTask,
     TellTask,
+    FitTask,
 }
 
 impl Kind {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::ListTeam,
         Self::ListTasks,
         Self::ReadTask,
         Self::StartTask,
         Self::TellTask,
+        Self::FitTask,
     ];
 
     const fn name(self) -> &'static str {
@@ -96,6 +100,7 @@ impl Kind {
             Self::ReadTask => READ_TASK_TOOL,
             Self::StartTask => START_TASK_TOOL,
             Self::TellTask => TELL_TASK_TOOL,
+            Self::FitTask => FIT_TASK_TOOL,
         }
     }
 
@@ -133,6 +138,12 @@ impl Kind {
                  changed. The task has answered, failed, or was stopped or broken off. Use it to \
                  have a change put right or finished."
             }
+            Self::FitTask => {
+                "For a task whose change can't be merged because the user's branch changed in \
+                 the same places. Its agent gets the branch's files with both sides marked, and \
+                 puts them right. The user is always asked first. It returns once they said \
+                 yes, and you hear when the agent has answered."
+            }
         }
     }
 
@@ -140,7 +151,7 @@ impl Kind {
         let number = json!({ "type": "integer", "description": "The task's number." });
         match self {
             Self::ListTeam | Self::ListTasks => json!({ "type": "object", "properties": {} }),
-            Self::ReadTask => json!({
+            Self::ReadTask | Self::FitTask => json!({
                 "type": "object",
                 "properties": { "task": number },
                 "required": ["task"],
@@ -265,6 +276,7 @@ impl Kind {
                 number: number()?,
                 words: words()?,
             },
+            Self::FitTask => Errand::FitTask { number: number()? },
         })
     }
 }

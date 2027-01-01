@@ -1,0 +1,273 @@
+//! A change that clashes with the branch and is fitted to it.
+
+use super::aside::{is_same, program_at, said_by_git, seen};
+use super::*;
+use crate::worktrees::{Fitted, NotFitted};
+
+/// What the person's branch has of `short.txt` by then.
+const THEIRS: &str = "by the person\n";
+
+impl Running {
+    async fn fit(&self, tree: &Worktree) -> Result<Fitted, NotFitted> {
+        let fit = FitToBranch {
+            worktree: tree.id.clone(),
+            change: self.look(tree).await.expect("looked at").id.clone(),
+        };
+        let fitted = self.worktrees.ask(fit).await;
+        fitted.expect("an answer").result
+    }
+
+    async fn swap(&self, tree: &Worktree) -> Result<(), NotFitted> {
+        let swap = SwapVersions {
+            worktree: tree.id.clone(),
+            change: self.look(tree).await.expect("looked at").id.clone(),
+        };
+        let swapped = self.worktrees.ask(swap).await;
+        swapped.expect("an answer").result
+    }
+}
+
+impl Repository {
+    /// The person's branch goes on, in the places where the agent is too and
+    /// in others.
+    fn goes_on(&self) -> String {
+        self.write("short.txt", THEIRS);
+        let long = lines(1..=20).replace("line 2\n", "line two\n");
+        self.write("long.txt", &long);
+        self.write("theirs.txt", "new on the branch\n");
+        self.commit("the person's")
+    }
+
+    fn tidied(&self) {
+        self.git(&["reflog", "expire", "--expire=now", "--all"]);
+        self.git(&["gc", "--quiet", "--prune=now"]);
+    }
+}
+
+fn text(tree: &Worktree, name: &str) -> String {
+    std::fs::read_to_string(tree.top.join(name)).expect("it is there")
+}
+
+/// What the agent changes: one place that clashes, one that doesn't, and what
+/// is its own.
+fn works(tree: &Worktree) {
+    write(&tree.top, "short.txt", "by the agent\n");
+    let long = lines(1..=20).replace("line 19\n", "line nineteen\n");
+    write(&tree.top, "long.txt", &long);
+    write(&tree.top, "new/one.txt", "new\n");
+    write(&tree.top, "target/app", "built\n");
+}
+
+#[tokio::test]
+async fn a_change_that_clashes_is_fitted_and_put_right_and_merged() {
+    let shop = Repository::new();
+    let running = Running::over(shop.config()).await;
+    let tree = running.make().await.expect("made");
+    git_in(&tree.top, &["checkout", "-q", "-b", "agents/own"]);
+    works(&tree);
+    git_in(&tree.top, &["commit", "-qam", "one of the agent's"]);
+    write(&tree.top, "new/two.txt", "new too\n");
+    let agents = git_in(&tree.top, &["rev-parse", "HEAD"]);
+    let head = shop.goes_on();
+    let folder = shop.whole();
+    let before = running.look(&tree).await.expect("looked at");
+    assert!(!before.has_other_version && before.fitted.is_none());
+    let (was, was_git) = (seen(&tree.top), said_by_git(&tree.top));
+
+    let fitted = running.fit(&tree).await.expect("fitted");
+    assert_eq!(fitted.clashed, [Path::new("short.txt")]);
+    assert_eq!(fitted.not_marked, [] as [PathBuf; 0]);
+    let marked = text(&tree, "short.txt");
+    for part in ["<<<<<<<", THEIRS, "|||||||", "short\n", "by the agent\n"] {
+        assert!(marked.contains(part), "{part}: {marked}");
+    }
+    let long = text(&tree, "long.txt");
+    assert!(long.contains("line two\n") && long.contains("line nineteen\n"));
+    assert_eq!(text(&tree, "theirs.txt"), "new on the branch\n");
+    assert_eq!(text(&tree, "target/app"), "built\n");
+    // To git it begins at the branch, and the agent's own branch stays.
+    assert_eq!(git_in(&tree.top, &["rev-parse", "HEAD"]), head);
+    assert_eq!(shop.git(&["rev-parse", "agents/own"]), agents);
+    let status = git_in(&tree.top, &["status", "--porcelain"]);
+    assert_eq!(
+        status,
+        "M  long.txt\nA  new/one.txt\nA  new/two.txt\nM  short.txt"
+    );
+    assert_eq!(shop.whole(), folder, "the person's files are not touched");
+
+    // Nobody merges git's marks.
+    let now = running.look(&tree).await.expect("looked at");
+    assert_eq!(now.fitted, Some(fitted));
+    assert!(now.has_other_version && now.id != before.id);
+    let marked = NotMerged::StillClashes(vec!["short.txt".into()]);
+    assert_eq!(now.fits, Err(marked.clone()));
+    assert_eq!(running.merge(&tree, &now.id).await, Err(marked.clone()));
+    assert_eq!(running.fit(&tree).await, Err(NotFitted::NotNow(marked)));
+    assert_eq!(now.goes_to(&MergeAs::Edits), None);
+    // What they saw before is not merged for it either.
+    let old = running.merge(&tree, &before.id).await;
+    let since = WorktreeError::ChangedSince;
+    assert_eq!(old, Err(NotMerged::Failed(since)));
+    write(&tree.top, "short.txt", "by both\n");
+    let right = running.look(&tree).await.expect("looked at");
+    assert!(right.fits.is_ok(), "{:?}", right.fits);
+
+    // Back to what was there, and forth again.
+    shop.tidied();
+    let fitted = (seen(&tree.top), right.id.clone());
+    running.swap(&tree).await.expect("gone back");
+    is_same(&seen(&tree.top), &was, "back");
+    let git = said_by_git(&tree.top);
+    assert_eq!(git.0, was_git.0);
+    assert_eq!(
+        git_in(&tree.top, &["branch", "--show-current"]),
+        "agents/own"
+    );
+    let back = running.look(&tree).await.expect("looked at");
+    assert_eq!(back.id, before.id);
+    assert!(back.has_other_version && back.fitted.is_none());
+    assert!(matches!(back.fits, Err(NotMerged::Clashes(_))));
+    shop.tidied();
+    running.swap(&tree).await.expect("gone forth");
+    is_same(&seen(&tree.top), &fitted.0, "forth");
+    assert_eq!(running.look(&tree).await.expect("looked at").id, fitted.1);
+
+    running.merge(&tree, &fitted.1).await.expect("merged");
+    assert_eq!(shop.read("short.txt"), "by both\n");
+    assert_eq!(shop.git(&["rev-parse", "HEAD~1"]), head);
+    assert_eq!(shop.git(&["rev-parse", "agents/own"]), agents);
+    assert_eq!(shop.git(&["worktree", "list"]).lines().count(), 1);
+}
+
+#[tokio::test]
+async fn a_clash_without_marks_is_named() {
+    let shop = Repository::new();
+    let running = Running::over(shop.config()).await;
+    let tree = running.make().await.expect("made");
+    write(&tree.top, "short.txt", "by the agent\n");
+    std::fs::remove_file(shop.top().join("short.txt")).expect("removed");
+    shop.commit("it goes");
+    let fitted = running.fit(&tree).await.expect("fitted");
+    assert_eq!(fitted.clashed, [Path::new("short.txt")]);
+    assert_eq!(fitted.not_marked, fitted.clashed);
+    assert_eq!(text(&tree, "short.txt"), "by the agent\n");
+    let now = running.look(&tree).await.expect("looked at");
+    assert!(now.fits.is_ok(), "{:?}", now.fits);
+}
+
+#[tokio::test]
+async fn only_what_clashes_is_fitted() {
+    let shop = Repository::new();
+    let running = Running::over(shop.config()).await;
+    let tree = running.make().await.expect("made");
+    write(&tree.top, "short.txt", "by the agent\n");
+    assert_eq!(running.fit(&tree).await, Err(NotFitted::NothingClashes));
+    assert_eq!(running.swap(&tree).await, Err(NotFitted::NoOtherVersion));
+
+    // One that began with that change waits until the person has decided.
+    let from = MakeWorktreeFrom {
+        made_for: "another task".to_string(),
+        from: tree.id.clone(),
+        only_reads: false,
+    };
+    let made = running.worktrees.ask(from).await.expect("an answer");
+    let next = made.result.expect("made");
+    write(&next.top, "short.txt", "by the next agent\n");
+    let why = running.fit(&next).await;
+    let waits = |why: &Result<_, NotFitted>| {
+        matches!(why, Err(NotFitted::NotNow(NotMerged::ComesAfter { .. })))
+    };
+    assert!(waits(&why), "{why:?}");
+    let change = running.look(&tree).await.expect("looked at").id.clone();
+    running.merge(&tree, &change).await.expect("merged");
+    // By then the branch went on in the same place.
+    shop.write("short.txt", THEIRS);
+    let head = shop.commit("the person's");
+    let fitted = running.fit(&next).await.expect("fitted");
+    assert_eq!(fitted.clashed, [Path::new("short.txt")]);
+    write(&next.top, "short.txt", "by all\n");
+    let change = running.look(&next).await.expect("looked at").id.clone();
+    running.merge(&next, &change).await.expect("merged");
+    assert_eq!(shop.git(&["rev-parse", "HEAD~1"]), head);
+    assert_eq!(shop.git(&["show", "HEAD:short.txt"]), "by all");
+}
+
+#[tokio::test]
+async fn what_is_in_no_commit_of_the_agents_is_not_written_over() {
+    let shop = Repository::new();
+    let running = Running::over(shop.config()).await;
+    let tree = running.make().await.expect("made");
+    works(&tree);
+    write(&tree.top, ".env", "KEY=agent\n");
+    shop.write(".env", "KEY=branch\n");
+    shop.git(&["add", "--force", ".env"]);
+    shop.goes_on();
+    let before = (seen(&tree.top), said_by_git(&tree.top));
+    let why = running.fit(&tree).await.expect_err("it is in the way");
+    assert!(why.to_string().starts_with(".env is in the way"), "{why}");
+    is_same(&seen(&tree.top), &before.0, "not fitted");
+    assert_eq!(said_by_git(&tree.top), before.1);
+}
+
+#[tokio::test]
+async fn a_fitted_change_rests_and_comes_back() {
+    let shop = Repository::new();
+    let config = shop.config().rest(Duration::ZERO);
+    let running = Running::over(config).await;
+    let tree = running.make().await.expect("made");
+    works(&tree);
+    let first = running.look(&tree).await.expect("looked at").id.clone();
+    shop.goes_on();
+    running.fit(&tree).await.expect("fitted");
+    let fitted = running.look(&tree).await.expect("looked at").id.clone();
+    running.rest(&tree).await;
+    assert!(!tree.top.exists());
+    shop.tidied();
+    let worktree = tree.id.clone();
+    let used = running.worktrees.ask(UseWorktree { worktree }).await;
+    used.expect("an answer").result.expect("in use");
+    assert_eq!(running.look(&tree).await.expect("looked at").id, fitted);
+    running.swap(&tree).await.expect("gone back");
+    assert_eq!(running.look(&tree).await.expect("looked at").id, first);
+    running
+        .throw_away(&tree, None)
+        .await
+        .expect_err("it has one");
+    running
+        .throw_away(&tree, Some(&first))
+        .await
+        .expect("thrown away");
+    assert_eq!(shop.git(&["worktree", "list"]).lines().count(), 1);
+}
+
+#[tokio::test]
+async fn a_program_killed_while_it_fits_a_change_loses_nothing() {
+    for point in ["version noted", "version coming"] {
+        let shop = Repository::new();
+        let tree = shop.begin().await;
+        works(&tree);
+        let before = shop.steps().await.look(&tree.id).await;
+        let before = (before.expect("looked at").id, seen(&tree.top));
+        let head = shop.goes_on();
+        let mut program = program_at(&shop, &tree, point);
+        let running = Running::over(shop.config()).await;
+        let looked = running.look(&tree).await.map(|_| ());
+        assert_eq!(looked, Err(WorktreeError::ChangeIsOut), "{point}");
+        // On Unix this is `kill -9`.
+        program.kill().expect("killed");
+        program.wait().expect("gone");
+        shop.tidied();
+
+        let now = running.look(&tree).await.expect("looked at");
+        assert_eq!(
+            now.fits,
+            Err(NotMerged::StillClashes(vec!["short.txt".into()])),
+            "{point}"
+        );
+        assert_eq!(git_in(&tree.top, &["rev-parse", "HEAD"]), head);
+        assert_eq!(text(&tree, "theirs.txt"), "new on the branch\n");
+        running.swap(&tree).await.expect("gone back");
+        is_same(&seen(&tree.top), &before.1, point);
+        assert_eq!(running.look(&tree).await.expect("looked at").id, before.0);
+    }
+}

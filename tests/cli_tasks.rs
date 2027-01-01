@@ -212,6 +212,55 @@ async fn work_is_handed_out_told_more_and_merged() {
     assert_eq!(list["tasks"], json!([]));
 }
 
+#[tokio::test]
+async fn a_change_that_clashes_is_fitted_and_merged() {
+    let both = json!({ "path": "milk.txt", "content": "fresh and sour\n" });
+    let server = MockServer::start(vec![
+        writes("milk.txt"),
+        Round::text("There is milk now."),
+        Round::tool_call("looks", "read_file", json!({ "path": "milk.txt" })),
+        Round::tool_call("solves", "write_file", both),
+        Round::text("I kept both."),
+    ])
+    .await;
+    let place = place(&server);
+    place.run(&["project", "new", "Shop"]).await;
+    place.run(&["task", "new", "Add milk"]).await;
+    std::fs::write(place.shop.join("milk.txt"), "sour\n").expect("written");
+    git(&place.shop, &["add", "."]);
+    git(&place.shop, &["commit", "--quiet", "-m", "Sour milk"]);
+
+    let way = place.refused(&["task", "merge", "1"]).await;
+    for said in ["same places: milk.txt", "task fit 1` has its agent"] {
+        assert!(way.contains(said), "{said}: {way}");
+    }
+    let none = place.refused(&["task", "fit", "1", "--back"]).await;
+    assert!(none.contains("no other"), "{none}");
+    let done = place.run(&["task", "fit", "1"]).await;
+    for said in [
+        "I kept both.",
+        "Its agent fitted it to your branch. Both had changed milk.txt.",
+        "task merge 1` commits them on main.",
+    ] {
+        assert!(done.contains(said), "{said}: {done}");
+    }
+    let requests = server.requests();
+    let told = requests[2].to_string();
+    assert!(told.contains("- Sour milk"), "{told}");
+    let read = mock_llm::tool_results(&requests[3]);
+    let read = read.last().expect("it read the file");
+    assert!(read.contains("<<<<<<<") && read.contains("sour"), "{read}");
+
+    let back = place.run(&["task", "fit", "1", "--back"]).await;
+    assert!(back.contains("from before it was fitted"), "{back}");
+    place.refused(&["task", "merge", "1"]).await;
+    let forth = place.run(&["task", "fit", "1", "--back"]).await;
+    assert!(forth.contains("has the change that was fitted"), "{forth}");
+    place.run(&["task", "merge", "1"]).await;
+    let milk = std::fs::read_to_string(place.shop.join("milk.txt"));
+    assert_eq!(milk.expect("read"), "fresh and sour\n");
+}
+
 /// A repository with one commit, called `name`, beside the shop.
 fn beside(place: &Place, name: &str) -> PathBuf {
     let at = place.home.path().join(name);

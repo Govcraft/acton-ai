@@ -61,6 +61,13 @@ pub(super) struct Fit {
     index_was: Option<Index>,
 }
 
+impl Fit {
+    /// The branch's last commit.
+    pub(super) fn head(&self) -> &str {
+        &self.head
+    }
+}
+
 /// What is written down before the first file is.
 #[derive(Debug, Serialize, Deserialize)]
 struct Plan {
@@ -94,6 +101,10 @@ struct NewCommit {
 impl Steps {
     /// Tries the change on what the person has now. Writes nothing.
     pub(super) async fn try_on(&self, looked: &Looked, scratch: &Path) -> Result<Fit, NotMerged> {
+        let marked = self.still_clashes(looked).await?;
+        if !marked.is_empty() {
+            return Err(NotMerged::StillClashes(marked));
+        }
         if let Some(after) = &looked.began.after {
             // Its files would clash, or, worse, half of the other change
             // would be missing without a clash.
@@ -678,7 +689,7 @@ impl Steps {
         let mut in_the_way: Vec<PathBuf> = Vec::new();
         for (how, path) in &changes {
             let is_closed = self.closed.iter().any(|closed| path.starts_with(closed));
-            if is_closed || (*how == b'A' && self.is_taken(path, &goes)) {
+            if is_closed || (*how == b'A' && is_taken(&self.theirs.top, path, &goes)) {
                 in_the_way.push(path.clone());
             }
         }
@@ -686,46 +697,6 @@ impl Steps {
             true => Ok(()),
             false => Err(NotMerged::InTheWay(in_the_way)),
         }
-    }
-
-    /// Whether something lies at `path`, or in the place of a folder on the
-    /// way to it, that doesn't go with the merge.
-    fn is_taken(&self, path: &Path, goes: &HashSet<&Path>) -> bool {
-        let folders: Vec<&Path> = path.ancestors().skip(1).collect();
-        for folder in folders.into_iter().rev() {
-            match std::fs::symlink_metadata(self.theirs.top.join(folder)) {
-                Err(_) => return false,
-                Ok(about) if about.is_dir() => {}
-                Ok(_) => return !goes.contains(folder),
-            }
-        }
-        match std::fs::symlink_metadata(self.theirs.top.join(path)) {
-            Err(_) => false,
-            Ok(about) if about.is_dir() => !self.all_go(path, goes),
-            // A disk that doesn't tell `a` from `A` shows the file that is
-            // about to get the other name.
-            Ok(_) => {
-                let same = |gone: &&&Path| {
-                    let (gone, path) = (gone.to_string_lossy(), path.to_string_lossy());
-                    gone.to_lowercase() == path.to_lowercase()
-                };
-                !goes.iter().any(|gone| same(&gone))
-            }
-        }
-    }
-
-    /// Whether every file in `folder` goes with the merge.
-    fn all_go(&self, folder: &Path, goes: &HashSet<&Path>) -> bool {
-        let Ok(entries) = std::fs::read_dir(self.theirs.top.join(folder)) else {
-            return false;
-        };
-        entries.flatten().all(|entry| {
-            let path = folder.join(entry.file_name());
-            match entry.file_type() {
-                Ok(kind) if kind.is_dir() => self.all_go(&path, goes),
-                _ => goes.contains(path.as_path()),
-            }
-        })
     }
 
     /// The files that differ between two trees, each with git's letter for
@@ -883,4 +854,44 @@ fn entries(list: &[u8]) -> HashMap<PathBuf, Entry> {
         Some((path, Entry { mode, blob }))
     });
     entries.collect()
+}
+
+/// Whether something lies at `path` in `top`, or in the place of a folder
+/// on the way to it, that isn't among what `goes`.
+pub(super) fn is_taken(top: &Path, path: &Path, goes: &HashSet<&Path>) -> bool {
+    let folders: Vec<&Path> = path.ancestors().skip(1).collect();
+    for folder in folders.into_iter().rev() {
+        match std::fs::symlink_metadata(top.join(folder)) {
+            Err(_) => return false,
+            Ok(about) if about.is_dir() => {}
+            Ok(_) => return !goes.contains(folder),
+        }
+    }
+    match std::fs::symlink_metadata(top.join(path)) {
+        Err(_) => false,
+        Ok(about) if about.is_dir() => !all_go(top, path, goes),
+        // A disk that doesn't tell `a` from `A` shows the file that is
+        // about to get the other name.
+        Ok(_) => {
+            let same = |gone: &&&Path| {
+                let (gone, path) = (gone.to_string_lossy(), path.to_string_lossy());
+                gone.to_lowercase() == path.to_lowercase()
+            };
+            !goes.iter().any(|gone| same(&gone))
+        }
+    }
+}
+
+/// Whether every file in `folder` of `top` is among what `goes`.
+fn all_go(top: &Path, folder: &Path, goes: &HashSet<&Path>) -> bool {
+    let Ok(entries) = std::fs::read_dir(top.join(folder)) else {
+        return false;
+    };
+    entries.flatten().all(|entry| {
+        let path = folder.join(entry.file_name());
+        match entry.file_type() {
+            Ok(kind) if kind.is_dir() => all_go(top, &path, goes),
+            _ => goes.contains(path.as_path()),
+        }
+    })
 }

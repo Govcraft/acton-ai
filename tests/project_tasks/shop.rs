@@ -35,7 +35,8 @@ pub const PATIENCE: Duration = Duration::from_secs(30);
 /// Does what the last thing it was told says: `write FILE TEXT`,
 /// `run COMMAND`, `thrice COMMAND`, `count ROUNDS`, `spend TOKENS`, `wait`, `call TOOL {ARGUMENTS}`, `held WORDS`,
 /// or anything to say yes to. When a check failed, it does what that printed
-/// after `do: `.
+/// after `do: `. When its change was fitted to the branch, it does what the last
+/// commit there says after that. `solve FILE TEXT` reads the file first.
 #[derive(Debug)]
 pub struct Model {
     /// The system prompt and the tools of each request.
@@ -108,6 +109,11 @@ impl LLMClient for Model {
             let printed = text.lines().find_map(|line| line.strip_prefix("do: "));
             words = printed.unwrap_or("nothing");
         }
+        if text.contains("[The user's branch") {
+            // It does what the last commit there says.
+            let mut commits = text.lines().filter_map(|line| line.strip_prefix("- do: "));
+            words = commits.next_back().unwrap_or("nothing");
+        }
         let mut came = messages[told..].iter();
         // By its last call: a long turn drops its first ones.
         let mut called = came.clone().rev().filter_map(|one| one.tool_calls.as_ref());
@@ -145,6 +151,19 @@ impl LLMClient for Model {
                 ..Usage::default()
             };
             return Ok(calls("bash", json!({ "command": command })).with_usage(usage));
+        }
+        if let Some((path, content)) = words
+            .strip_prefix("solve ")
+            .and_then(|it| it.split_once(' '))
+        {
+            match results {
+                0 => return Ok(calls("read_file", json!({ "path": path }))),
+                1 => {
+                    let writes = json!({ "path": path, "content": content });
+                    return Ok(calls("write_file", writes));
+                }
+                _ => {}
+            }
         }
         if let Some(came) = came {
             let said = format!("It said: {}", came.text());

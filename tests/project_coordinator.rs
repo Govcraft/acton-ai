@@ -123,6 +123,7 @@ async fn it_starts_a_task_and_reads_it_and_can_do_nothing_more() {
     assert_eq!(
         tools,
         [
+            "fit_task",
             "list_tasks",
             "list_team",
             "read_task",
@@ -259,6 +260,64 @@ async fn it_reads_first_that_a_task_is_still_at_work() {
     let read = lead.calls("read_task", json!({ "task": 1 })).await;
     assert!(!read.contains("NOT_FINISHED"), "{read}");
     assert!(read.contains(r#""can_merge":true"#), "{read}");
+    app.ends().await;
+}
+
+#[tokio::test]
+async fn it_asks_before_a_change_is_fitted_to_the_branch() {
+    let machine = Machine::new();
+    let app = machine
+        .app(|project| project.budget = tokens(1_000_000))
+        .await;
+    let lead = Lead::of(&app).await;
+    for (number, words) in [(1, "write milk.txt fresh"), (2, "write milk.txt sour")] {
+        lead.starts("builder", words).await;
+        app.answered(number).await;
+    }
+    let fits = |number: u32| lead.calls("fit_task", json!({ "task": number }));
+    let said = fits(2).await;
+    assert!(said.contains("can be merged as it is"), "{said}");
+
+    let change = app.change(1).await.expect("it is read");
+    let merge = Settle::Merge {
+        change: change.id.clone(),
+        onto: "main".to_string(),
+        how: MergeAs::Commit("do: solve milk.txt both".to_string()),
+    };
+    app.settle(1, merge).await.expect("it is merged");
+    let listed = lead.calls("list_tasks", json!({})).await;
+    assert!(listed.contains("`fit_task`. The user is asked"), "{listed}");
+
+    // The project has a budget, and it asks all the same.
+    let before = app.change(2).await.expect("it is read").id.clone();
+    let no = async {
+        let asked = app.is_asked().await;
+        assert_eq!((asked.task, asked.words.as_str()), (Some(2), ""));
+        assert_eq!(asked.why, WhyAsked::ChangesWhatIsThere);
+        let clashes = asked.clashes.as_ref().expect("it says where");
+        assert_eq!(**clashes, [std::path::PathBuf::from("milk.txt")]);
+        assert!(app.says(&asked, StartAnswer::No(None)).await);
+    };
+    let (said, ()) = tokio::join!(fits(2), no);
+    assert!(
+        said.contains("not started") || said.contains("said no"),
+        "{said}"
+    );
+    assert_eq!(app.change(2).await.expect("it is read").id, before);
+    // It is not asked again until they write.
+    let again = fits(2).await;
+    assert!(app.look().await.asks.is_empty(), "{again}");
+
+    lead.person_writes().await;
+    let yes = async {
+        let asked = app.is_asked().await;
+        assert!(app.says(&asked, StartAnswer::Yes).await);
+    };
+    let (said, ()) = tokio::join!(fits(2), yes);
+    assert!(said.contains(r#""task":2"#), "{said}");
+    app.answered(2).await;
+    let change = app.change(2).await.expect("it is read");
+    assert!(change.fits.is_ok() && change.fitted.is_some(), "{change:?}");
     app.ends().await;
 }
 

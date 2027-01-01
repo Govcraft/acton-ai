@@ -178,6 +178,14 @@ impl Command<'_> {
                 told.map_err(|why| self.refused(Some(*number), &why))?;
                 *number
             }
+            TaskCommand::Fit {
+                task: number,
+                back: false,
+                elsewhere,
+            } => {
+                self.fit(*number, false, *elsewhere).await?;
+                *number
+            }
             TaskCommand::Open { task: number } => {
                 return Err(CliError::request(format!(
                     "its chat opens in a terminal of its own, once you have left this one: \

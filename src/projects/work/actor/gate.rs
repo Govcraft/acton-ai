@@ -14,7 +14,7 @@ use super::super::coordinator::{
 use super::super::steps::{who_does, Doer};
 use super::super::HandedOutBy;
 use super::*;
-use crate::types::StartQuestionId;
+use crate::types::{ChangeId, StartQuestionId};
 
 /// What the coordinator did and what it waits for.
 #[derive(Debug, Default)]
@@ -52,7 +52,16 @@ type Named = (Option<u32>, Option<PathBuf>, String, Option<u32>);
 #[derive(Clone, Debug)]
 enum Ready {
     Start(Box<(HandOut, Doer)>),
-    Tell { number: u32, words: String },
+    Tell {
+        number: u32,
+        words: String,
+    },
+    /// An agent is to fit this change, which clashes in these files.
+    Fit {
+        number: u32,
+        change: ChangeId,
+        clashes: Arc<[PathBuf]>,
+    },
 }
 
 /// What the coordinator says to a task, once there is a place for it.
@@ -137,7 +146,7 @@ impl ProjectWork {
             return Some(TaskError::UsedUp);
         }
         let number = match ready {
-            Some(Ready::Tell { number, .. }) => number,
+            Some(Ready::Tell { number, .. } | Ready::Fit { number, .. }) => number,
             Some(Ready::Start(start)) => return self.source(start.0.from_task).err(),
             None => return None,
         };
@@ -170,6 +179,9 @@ impl ProjectWork {
     /// Why the person is asked first. `None` when they needn't be.
     fn asks_because(&self, ready: &Ready) -> Option<WhyAsked> {
         let project = &self.project.as_ref()?.project;
+        if let Ready::Fit { .. } = ready {
+            return Some(WhyAsked::ChangesWhatIsThere);
+        }
         if project.coordinator_asks {
             return Some(WhyAsked::EachTime);
         }
@@ -185,6 +197,7 @@ impl ProjectWork {
                 }
                 self.answers_here(entry)
             }
+            Ready::Fit { .. } => false,
         };
         (project.budget.is_unlimited() && !is_free).then_some(WhyAsked::NoBudget)
     }
@@ -219,10 +232,16 @@ impl ProjectWork {
                     provider: doer.provider.clone(),
                     words: asked.words.clone(),
                     writes: asked.writes,
+                    clashes: None,
                     why,
                 }
             }
-            Ready::Tell { number, words } => {
+            Ready::Tell { number, .. } | Ready::Fit { number, .. } => {
+                let (words, clashes) = match ready {
+                    Ready::Tell { words, .. } => (words.clone(), None),
+                    Ready::Fit { clashes, .. } => (String::new(), Some(Arc::clone(clashes))),
+                    Ready::Start(_) => return None,
+                };
                 let task = &self.tasks.get(number)?.task;
                 AskedStart {
                     id,
@@ -231,8 +250,9 @@ impl ProjectWork {
                     from_task: None,
                     agent: task.agent.clone(),
                     provider: task.provider.clone(),
-                    words: words.clone(),
+                    words,
                     writes: task.writes,
+                    clashes,
                     why,
                 }
             }
@@ -249,6 +269,8 @@ impl Ready {
                 (None, folder, words, asked.from_task)
             }
             Self::Tell { number, words } => (Some(*number), None, words.clone(), None),
+            // Nobody tells a task nothing, so this is no order of theirs.
+            Self::Fit { number, .. } => (Some(*number), None, String::new(), None),
         }
     }
 }
@@ -264,6 +286,18 @@ pub(super) fn handlers(work: &mut ManagedActor<Idle, ProjectWork, Supervising>) 
             Wished::Start(asked) => finds_who(actor, *asked, None, asker, leash),
             Wished::Tell { number, words } => {
                 looks_at(actor, Ready::Tell { number, words }, asker, leash);
+            }
+            Wished::Fit {
+                number,
+                change,
+                clashes,
+            } => {
+                let ready = Ready::Fit {
+                    number,
+                    change,
+                    clashes,
+                };
+                looks_at(actor, ready, asker, leash);
             }
         }
     });
@@ -470,7 +504,7 @@ fn is_let(actor: &mut Work, open: OpenAsk, said_yes: bool) {
             let agreed_on = said_yes.then_some(doer.provider);
             finds_who(actor, asked, agreed_on, asker, leash);
         }
-        Ready::Tell { .. } => starts(actor, ready, asker),
+        Ready::Tell { .. } | Ready::Fit { .. } => starts(actor, ready, asker),
     }
 }
 
@@ -527,6 +561,9 @@ fn starts(actor: &mut Work, ready: Ready, asker: OutboundEnvelope) {
                 Some(doer),
                 asker,
             );
+        }
+        Ready::Fit { number, change, .. } => {
+            fits::for_the_coordinator(actor, number, change, asker)
         }
         Ready::Tell { number, words } => {
             let Some(entry) = actor.model.tasks.get_mut(&number) else {

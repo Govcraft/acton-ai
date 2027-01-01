@@ -1,6 +1,6 @@
 //! The actor between the coordinator's tools and the project.
 //!
-//! The tools hold this one and not the project's. It understands five
+//! The tools hold this one and not the project's. It understands six
 //! [`Errand`]s, so there is nothing a model can call that merges, throws
 //! away, or changes a budget.
 
@@ -24,7 +24,8 @@ use crate::config::tool::PERSON_REPLY;
 use crate::projects::work::runs::GIT_LIMIT;
 use crate::projects::FolderUnusable;
 use crate::tell;
-use crate::worktrees::{Change, ChangedFile, HowChanged};
+use crate::types::ChangeId;
+use crate::worktrees::{Change, ChangedFile, HowChanged, NotMerged};
 
 /// The most of a change's text that one reading gives, in bytes.
 pub(in crate::projects::work) const MOST_OF_A_CHANGE: usize = 24_000;
@@ -75,6 +76,9 @@ pub(super) enum Errand {
         number: u32,
         words: String,
     },
+    FitTask {
+        number: u32,
+    },
 }
 
 /// Which files the coordinator said that a task begins with.
@@ -120,6 +124,12 @@ pub(in crate::projects::work) enum Wished {
     Tell {
         number: u32,
         words: String,
+    },
+    /// This change of it clashes with the branch in these files.
+    Fit {
+        number: u32,
+        change: ChangeId,
+        clashes: Arc<[PathBuf]>,
     },
 }
 
@@ -235,6 +245,7 @@ impl Way {
                 let what = Wished::Tell { number, words };
                 self.wish(super::TELL_TASK_TOOL, what, leash).await
             }
+            Errand::FitTask { number } => self.fit(number, leash).await,
         }
     }
 
@@ -484,6 +495,38 @@ impl Way {
         }
     }
 
+    async fn fit(&self, number: u32, leash: watch::Receiver<()>) -> Result<Value, String> {
+        let look = LookAtTask { number };
+        let looked = self.work.ask_with_timeout(look, GIT_LIMIT).await;
+        let looked = looked.map_err(|error| error.to_string())?.result;
+        let change = looked.map_err(|why| why.to_string())?;
+        let clashes = match &change.fits {
+            Err(NotMerged::Clashes(files)) => files.clone().into(),
+            Ok(_) => {
+                return Ok(Value::from(format!(
+                    "Nothing was done: the change of task {number} can be merged as it is, and \
+                     only the user does that."
+                )));
+            }
+            Err(why @ NotMerged::StillClashes(_)) => {
+                return Ok(Value::from(format!(
+                    "Nothing was done: {why}. Have its agent finish that with `tell_task`."
+                )));
+            }
+            Err(why) => {
+                return Ok(Value::from(format!(
+                    "Nothing was done, because that would not help: {why}. Tell the user."
+                )));
+            }
+        };
+        let what = Wished::Fit {
+            number,
+            change: change.id.clone(),
+            clashes,
+        };
+        self.wish(super::FIT_TASK_TOOL, what, leash).await
+    }
+
     async fn read(&self, number: u32) -> Result<Value, String> {
         let view = self.view().await?;
         let task = view.task(number).ok_or(TaskError::NoSuchTask);
@@ -585,6 +628,9 @@ fn say_if_it_merges(change: &Change, says: &mut Value) {
     says["can_merge"] = json!(change.fits.is_ok());
     if let Err(why) = &change.fits {
         says["can_not_merge_because"] = json!(why.to_string());
+        if let NotMerged::Clashes(_) = why {
+            says["what_helps"] = json!("`fit_task`. The user is asked first.");
+        }
     }
 }
 
