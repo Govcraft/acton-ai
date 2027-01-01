@@ -49,6 +49,7 @@ use crate::llm::StoodIn;
 use crate::memory::{ConversationCleared, MemoryNews, NewsTold, ReleaseSession};
 use crate::messages::{Content, Message, TurnLifecycle};
 use crate::projects::work::coordinator::PersonWrote;
+use crate::projects::work::news_of_the_version;
 use crate::projects::work::reports::ReportsTold;
 use crate::prompt::BackgroundTurn;
 use crate::providers::ProviderInfo;
@@ -1910,7 +1911,12 @@ fn begin(actor: &mut Chat, setup: &Setup, mut asking: Asking, doing: &mut Doing)
     let news = (!asking.again)
         .then(|| choices::news_of_who_answers(actor, &conversation.history()))
         .flatten();
-    if let Some(news) = news {
+    let fitted = setup.companions.fitted.as_ref().filter(|_| !asking.again);
+    let version = fitted.and_then(|fitted| {
+        let asks = asking.content.to_text();
+        news_of_the_version(&conversation.history(), &asks, fitted.borrow().as_ref())
+    });
+    for news in version.into_iter().chain(news) {
         let note = Arc::from(news.as_str());
         actor.model.rules.apply(Event::Told { note });
         let conversation = conversation.clone();

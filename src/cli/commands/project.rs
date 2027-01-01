@@ -329,17 +329,6 @@ fn checks(given: &[String], folders: &[PathBuf]) -> Result<CheckCommands, CliErr
     each.collect::<Result<_, _>>().map(CheckCommands::ByFolder)
 }
 
-/// The commands in `now` that `before` didn't have for the same folder.
-fn new_checks(before: Option<&ProjectFile>, now: &ProjectFile) -> Vec<(PathBuf, String)> {
-    let home = dirs::home_dir().unwrap_or_default();
-    let before = before.map(|before| before.checks_at(&home));
-    let before = before.unwrap_or_default();
-    let now = now.checks_at(&home).into_iter();
-    let new = now.filter(|one| !before.contains(one));
-    new.map(|(folder, command)| (folder, command.to_string()))
-        .collect()
-}
-
 /// Execute the project command.
 pub async fn execute<'a>(
     args: &ProjectArgs,
@@ -581,13 +570,15 @@ impl Command<'_> {
         saved: &FoundProject,
         before: Option<&ProjectFile>,
     ) -> Result<(), CliError> {
-        let checks = new_checks(before, &saved.project);
-        let (false, Some(kept_in)) = (checks.is_empty(), agreements::shared_file()) else {
+        let (true, Some(kept_in)) = (saved.project.check.is_some(), agreements::shared_file())
+        else {
             return Ok(());
         };
         let agree = AgreeToChecks {
             file: saved.shown.path.clone(),
-            checks,
+            saved: Box::new(saved.project.clone()),
+            before: before.into_iter().cloned().collect(),
+            home: dirs::home_dir().unwrap_or_default(),
             kept_in,
         };
         let kept = self.desk.ask(agree).await?.result;
@@ -647,9 +638,11 @@ impl Command<'_> {
         let why = match self.desk.ask(SaveProject { to, text }).await {
             Ok(saved) => match saved.result {
                 Ok(found) => {
-                    // What can't be read had nothing that could run.
-                    let before = ProjectFile::parse(&before, &found.key).ok();
-                    self.agree(&found, before.as_ref()).await?;
+                    // Nobody knows which command was in one that can't be
+                    // read. The person is asked about that.
+                    if let Ok(before) = ProjectFile::parse(&before, &found.key) {
+                        self.agree(&found, Some(&before)).await?;
+                    }
                     return self.say_saved(&found);
                 }
                 Err(why) => not_saved(&why).to_string(),

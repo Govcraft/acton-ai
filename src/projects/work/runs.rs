@@ -52,9 +52,9 @@ use crate::tell;
 use crate::tools::builtins::BuiltinTools;
 use crate::types::{AllowanceId, ChangeId, WorktreeId};
 use crate::worktrees::{
-    ChangePutBack, FitToBranch, Fitted, ListWorktrees, LookAtChange, MakeWorktree, NotFitted,
-    NotMade, NotMerged, PutChangeBack, RestWorktree, SwapVersions, UseWorktree, Worktree,
-    WorktreesConfig,
+    AgentAnswered, AnswerNoted, ChangePutBack, FitToBranch, Fitted, ListWorktrees, LookAtChange,
+    MakeWorktree, NotFitted, NotMade, NotMerged, PutChangeBack, RestWorktree, SwapVersions,
+    UseWorktree, Worktree, WorktreesConfig,
 };
 
 /// The most characters of an answer that are kept with the task.
@@ -75,6 +75,9 @@ const HELD_FOR: Duration = Duration::from_secs(10);
 
 /// How long a chat may need to take up what its agent did not finish.
 const TAKES_UP_LIMIT: Duration = Duration::from_secs(10);
+
+/// How long a task waits until an answer of its agent is noted.
+const NOTED_WITHIN: Duration = Duration::from_secs(10);
 
 /// How long a worktree's step may take: a merge waits for the ones before.
 pub(super) const GIT_LIMIT: Duration = Duration::from_secs(30 * 60);
@@ -451,6 +454,9 @@ pub(super) struct Setup {
     pub(super) counted: watch::Sender<Option<Counted>>,
     /// What checks its work, as the project says it now.
     pub(super) check_by: tokio::sync::watch::Receiver<Option<CheckBy>>,
+    /// Where the change in its worktree clashed with the branch, when it was
+    /// fitted to it.
+    pub(super) fitted: tokio::sync::watch::Sender<Option<Fitted>>,
 }
 
 /// What a run uses, and how much of that is in the task's file.
@@ -816,6 +822,9 @@ impl TaskWork {
             let stage = stage.filter(|_| step.is_none());
             let now = step.map_or_else(|| pulse.now(), TaskNow::Checking);
             Reply::pending(async move {
+                if let Some(view) = view.as_ref().filter(|_| has_answered) {
+                    setup.has_answer(view).await;
+                }
                 let change = stage.map(|stage| match stage {
                     // The chat can't tell how it came to that, and the task
                     // says it.
@@ -1387,6 +1396,37 @@ impl Setup {
         result.map(drop)
     }
 
+    /// Notes that the agent answered after it heard where its change clashes.
+    /// Before the task says that it is answered, so that whoever looks at the
+    /// change then finds it as it is.
+    async fn has_answer(&self, view: &View) {
+        let fitted = self.fitted.borrow().clone();
+        let fitted = fitted.filter(|fitted| !fitted.has_answer);
+        let Some(fitted) = fitted.filter(|fitted| fitted::knows(&view.rows, fitted)) else {
+            return;
+        };
+        let worktree = self.task().await.ok().and_then(|task| task.worktree);
+        let Some(worktree) = worktree else { return };
+        let side = fitted.side.clone();
+        let answered = AgentAnswered { worktree, side };
+        // It is noted all the same when that takes longer.
+        let noted = self.worktrees.ask_with_timeout(answered, NOTED_WITHIN);
+        match noted.await {
+            Ok(AnswerNoted { result: Ok(()) }) => {
+                let has_answer = true;
+                let fitted = Fitted {
+                    has_answer,
+                    ..fitted
+                };
+                self.fitted.send_replace(Some(fitted));
+            }
+            Ok(AnswerNoted { result: Err(error) }) => {
+                tracing::warn!(%error, "a task's answer about a clash is not noted");
+            }
+            Err(error) => tracing::warn!(%error, "a task's answer about a clash is not noted"),
+        }
+    }
+
     /// Where its change clashed when it was fitted to the branch.
     async fn fitted_before(&self, worktree: &WorktreeId) -> Option<Fitted> {
         let worktree = worktree.clone();
@@ -1422,6 +1462,7 @@ impl Setup {
                     }
                     Err(why) => return Err(TaskError::NotFitted(why)),
                 };
+                self.fitted.send_replace(Some(fitted.clone()));
                 let words = Question::of_their_branch(fitted::told(&fitted));
                 send(session, words).await?;
                 Ok(true)
@@ -1432,7 +1473,8 @@ impl Setup {
                 let swapped = swapped
                     .map_err(|error| super::actor::no_answer(&error))?
                     .result;
-                swapped.map_err(TaskError::NotFitted)?;
+                let fitted = swapped.map_err(TaskError::NotFitted)?;
+                self.fitted.send_replace(fitted);
                 self.keep(Changed::Swapped).await?;
                 Ok(false)
             }
@@ -1706,6 +1748,7 @@ impl Setup {
             let worktree = self.worktree(task).await?;
             lost_files = worktree.lost_files;
             began_with = worktree.began_with;
+            self.fitted.send_replace(worktree.fitted);
             earlier = task.from_task.map(|of| EarlierChange {
                 of,
                 worktree: worktree.id.clone(),
@@ -1808,6 +1851,9 @@ impl Setup {
             .with_rows(rows)
             .with_settings(settings)
             .with_sources(sources);
+        if !self.is_the_coordinator() {
+            session = session.with_versions(self.fitted.subscribe());
+        }
         if self.is_the_coordinator() {
             session = session.with_reports(&self.work);
         } else if self.how.is_attended {

@@ -56,6 +56,10 @@ pub(super) struct Clash {
     not_marked: Vec<PathBuf>,
     /// What the commits say that changed these files on the branch since.
     commits: Vec<String>,
+    /// Whether an agent that knew of it has answered since. Where git marked
+    /// nothing, that is all there is to say that somebody looked.
+    #[serde(default)]
+    has_answer: bool,
 }
 
 /// That the files of a worktree are on their way from one version to another.
@@ -71,7 +75,17 @@ impl Clash {
             clashed: self.files.clone(),
             not_marked: self.not_marked.clone(),
             commits: self.commits.clone(),
+            side: self.sides[0].clone(),
+            has_answer: self.has_answer,
         }
+    }
+
+    /// Notes the answer of an agent that knew of the clash with this `side`.
+    /// Says whether that is this one and was not noted yet.
+    pub(super) fn has_answer(&mut self, side: &str) -> bool {
+        let is_new = self.sides[0] == side && !self.has_answer;
+        self.has_answer |= is_new;
+        is_new
     }
 }
 
@@ -106,10 +120,13 @@ impl Steps {
 
     /// Puts the other version in the worktree, and keeps the one that
     /// `looked` found as the other.
-    pub(super) async fn swap_versions(&self, looked: &Looked) -> Result<(), NotFitted> {
+    /// Returns where the one that is there now clashed.
+    pub(super) async fn swap_versions(&self, looked: &Looked) -> Result<Option<Fitted>, NotFitted> {
         let other = looked.about.other.clone();
         let other = other.ok_or(NotFitted::NoOtherVersion)?;
-        Ok(self.go_to(looked, other).await?)
+        let fitted = other.clash.as_ref().map(Clash::shown);
+        self.go_to(looked, other).await?;
+        Ok(fitted)
     }
 
     /// The files of the branch, whose tree is `branch`, with the change on
@@ -148,6 +165,7 @@ impl Steps {
             files,
             not_marked: Vec::new(),
             commits: Vec::new(),
+            has_answer: false,
         };
         let marked = self.with_marks(&clash, &tree).await?;
         let not_marked = clash.files.iter().filter(|file| !marked.contains(file));
@@ -190,13 +208,21 @@ impl Steps {
         Ok(files.map(path_of).collect())
     }
 
-    /// The files in which the agent left marks.
+    /// The files in which the agent left marks, and those without marks while
+    /// no agent that knew of them has answered: until then they undo what the
+    /// branch has, and nobody chose that.
     pub(super) async fn still_clashes(&self, looked: &Looked) -> Result<Vec<PathBuf>, GitFailed> {
         let Some(clash) = &looked.about.clash else {
             return Ok(Vec::new());
         };
         let tree = self.tree_of(&looked.change).await?;
-        self.with_marks(clash, &tree).await
+        let mut files = self.with_marks(clash, &tree).await?;
+        if !clash.has_answer {
+            files.extend(clash.not_marked.iter().cloned());
+            files.sort();
+            files.dedup();
+        }
+        Ok(files)
     }
 
     async fn go_to(&self, looked: &Looked, to: Version) -> Result<(), WorktreeError> {

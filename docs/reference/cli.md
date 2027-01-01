@@ -765,7 +765,7 @@ It runs in the task's worktree each time an agent has answered and has changed f
 - **Before the agent hears of a first failure**, the command runs once more without the agent's change. When it fails then too, the change is not what is wrong. The agent isn't sent back, and `task show` has what the command printed both times.
 - **Limits.** The command may run for 10 minutes, or as long as `--check-minutes` says, up to 60. One that takes longer is stopped and has failed. The last 8 KB of what it prints are kept, without the keys and tokens in it, and the agent is told those.
 - **What it may do.** It runs the code that an agent wrote, so it runs as the agent's own commands do: in the sandbox, unless you switched that off.
-- **You agree to it first.** A command that you give with `--check`, or write in your editor with `project edit`, is one you agreed to. One that got into the file another way doesn't run until you do. `project check` shows it, asks you, and runs it. Another command, or the same one for another folder, is asked about again. In a script, `--agree` says yes.
+- **You agree to it first.** A command that you give with `--check`, or write in your editor with `project edit`, is one you agreed to. One that got into the file another way doesn't run until you do. `project check` shows it, asks you, and runs it. A command that you agreed to counts for a folder that you add with `project edit` too. Another command is asked about again. In a script, `--agree` says yes.
 - **Nothing is blocked.** `task merge` says how the check ended, or that the files have changed since, and merges. `task check N` checks a task again, as after you changed its files yourself. It ends with exit code 8 when the work fails, and 1 when nobody can tell.
 - **With several folders**, give `--check FOLDER=COMMAND` once for each: `--check "server=cargo test" --check "client=npm test"`. One command alone is for all of them.
 - **What it does not promise.** An agent can change the tests that the command runs. Look at those when you read the change.
@@ -785,7 +785,7 @@ acton-ai task merge 4
 
 - The task's files begin at your branch's last commit then, with what the task had changed on top. Where both changed the same place, the agent finds git's marks and decides. It is told which commits on your branch those are.
 - It costs what an agent costs, so it happens only when you say so. When the task or the project may use no more, nothing is moved.
-- What comes of it is another change. Read it before you merge it. While a file still has git's marks, it can't be merged, and `task fit` tells the agent once more.
+- What comes of it is another change. Read it before you merge it. While a file still has git's marks, it can't be merged, and `task fit` tells the agent once more. The same goes for a file that git can't mark, such as one that the branch deleted, until the agent has answered.
 - `task fit 4 --back` puts the change from before back. What the agent did since stays in git, and the same command brings it again. Both are gone once you merge the task, keep it or throw it away.
 - Edits of yours that are not committed are not in it. Where the change clashes only with those, commit them first.
 - A task that began with the change of another one is fitted once that one is merged.

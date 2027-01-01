@@ -19,6 +19,7 @@ use crate::projects::work::TasksReported;
 use crate::record::{RunRecorder, TurnBegan};
 use crate::skills::{SkillRegistry, Skills};
 use crate::types::{ConversationId, TurnId};
+use crate::worktrees::Fitted;
 use acton_reactive::prelude::*;
 use std::sync::Arc;
 use std::time::Duration;
@@ -59,6 +60,9 @@ pub(super) struct Companions {
     /// The [`ProjectWork`](crate::projects::work::ProjectWork) whose
     /// coordinator the chat is with.
     pub(super) reports: Option<ActorHandle>,
+    /// Where the change in the agent's copy of the files clashed with the
+    /// branch, for a task of a project.
+    pub(super) fitted: Option<watch::Receiver<Option<Fitted>>>,
     /// The files the chat's own system prompt was made from.
     pub(super) sources: Vec<ContextSource>,
     /// The chat's own system prompt, with nothing of theirs in it.
