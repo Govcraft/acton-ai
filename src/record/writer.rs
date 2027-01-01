@@ -557,6 +557,7 @@ mod tests {
             cost: None,
             tools: Vec::new(),
             sampling: None,
+            known_files: None,
             messages: Vec::new(),
             rounds: Vec::new(),
             tool_calls: Vec::new(),

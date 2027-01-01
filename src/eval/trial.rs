@@ -130,7 +130,9 @@ pub(super) fn input_of(case: &Case) -> JobInput {
     }
     // A case made from a turn of a chat goes on from what was said before
     // it. The system prompt is still the job's.
-    input.said_before(case.history.iter().map(Said::to_message))
+    input
+        .said_before(case.history.iter().map(Said::to_message))
+        .knowing(case.known_files.clone())
 }
 
 /// `sampling` as results hold it: with any credentials in the provider's own

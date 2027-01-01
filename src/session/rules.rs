@@ -665,7 +665,8 @@ impl LiveTurn {
     /// said that it starts, and it stays when the turn ends in between.
     fn asked_about(&mut self, asked: &AskedCall) {
         self.consented(&asked.call, |_| Consent::Unanswered);
-        if !self.tools.iter().any(|tool| *tool.call == *asked.call) {
+        let mut known = self.tools.iter().map(Arc::as_ref).chain(&self.not_started);
+        if !known.any(|tool| *tool.call == *asked.call) {
             let (name, arguments) = (asked.tool.as_str(), (*asked.arguments).clone());
             let mut tool = Tool::new(&*asked.call, name, arguments, Consent::Unanswered);
             tool.at = self.text.len();

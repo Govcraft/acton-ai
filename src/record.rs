@@ -70,6 +70,7 @@ use crate::accounting::{CostBreakdown, PricingTable};
 use crate::approval::desk::DecidedBy;
 use crate::error::ActonAIError;
 use crate::facade::ActonAI;
+pub use crate::known_files::{KnownFile, LinesRead};
 use crate::llm::{BrokenToolCall, OpenAiApi, SamplingParams};
 use crate::memory::{ContextWindow, ContextWindowSource, TruncationStrategy};
 use crate::messages::{
@@ -144,6 +145,11 @@ impl ActonAI {
         recording.mutate_on_sync::<ContextNoted>(|actor, ctx| {
             actor.model.context_noted(ctx.message());
         });
+        recording.mutate_on_sync::<FilesKnown>(|actor, ctx| {
+            // It is the first turn that the record says it of.
+            let files = || ctx.message().0.clone();
+            actor.model.known_files.get_or_insert_with(files);
+        });
         recording.mutate_on_sync::<SaidMeanwhile>(|actor, ctx| {
             let SaidMeanwhile { turn_id, said } = ctx.message().clone();
             actor.model.said.entry(turn_id).or_default().extend(said);
@@ -217,6 +223,11 @@ impl RunRecorder {
             tracing::debug!(%error, "the run recorder did not stop cleanly");
         }
         record
+    }
+
+    /// Notes what the model knew of its files when the turn began.
+    pub(crate) async fn knew(&self, files: Vec<KnownFile>) {
+        self.actor.send(FilesKnown(files)).await;
     }
 
     /// Notes a request the loop is about to send, with the `messages` that
@@ -479,6 +490,10 @@ impl Request for GetRunRecord {
     type Response = RunRecord;
 }
 
+/// What the model knew of its files when its turn began.
+#[acton_message]
+struct FilesKnown(Vec<KnownFile>);
+
 /// The record's owner. Everything that changes it arrives as a message.
 #[acton_actor(no_default)]
 struct Recording {
@@ -495,6 +510,7 @@ struct Recording {
     said: HashMap<String, Vec<String>>,
     tools: Vec<ToolDefinition>,
     sampling: Option<SamplingParams>,
+    known_files: Option<Vec<KnownFile>>,
     rounds: Vec<RoundRecord>,
     tool_calls: Vec<ToolCallRecord>,
     /// Who is told of each change, if anyone.
@@ -512,6 +528,7 @@ impl Default for Recording {
             said: HashMap::new(),
             tools: Vec::new(),
             sampling: None,
+            known_files: None,
             rounds: Vec::new(),
             tool_calls: Vec::new(),
             watcher: None,
@@ -764,6 +781,7 @@ impl Recording {
             cost: if is_partial { None } else { cost },
             tools: self.tools.clone(),
             sampling: self.sampling.clone(),
+            known_files: self.known_files.clone(),
             messages,
             rounds: self.rounds.clone(),
             tool_calls: self.tool_calls.clone(),
@@ -835,6 +853,11 @@ pub struct RunRecord {
     /// over them. A later request can differ, for example after failing over
     /// to another provider, so each round carries its own.
     pub sampling: Option<SamplingParams>,
+    /// What the model knew of the files when the turn began, where
+    /// `write_file` has to have read what it replaces. `None` elsewhere, and
+    /// in the records of earlier versions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub known_files: Option<Vec<KnownFile>>,
     /// The conversation as the model last saw it, then its final reply.
     ///
     /// Each round's `messages_carried` and `messages_added` say exactly which

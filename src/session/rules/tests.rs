@@ -1076,6 +1076,8 @@ fn a_call_that_the_person_was_asked_about_stays_when_its_turn_is_stopped() {
     call_asked(&mut rules, &turn, 2, "second");
     decided(&mut rules, &turn, "second", DecidedBy::Declined);
     call_asked(&mut rules, &turn, 3, "third");
+    // The same call, asked about once more.
+    call_asked(&mut rules, &turn, 4, "third");
     end(&mut rules, &turn, Outcome::stopped());
 
     let answer = last_answer(&rules);

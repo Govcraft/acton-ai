@@ -18,6 +18,7 @@ use crate::case::{Observed, Said};
 use crate::config::ApprovalMode;
 use crate::error::ActonAIError;
 use crate::job::once::{self, Ending, Kept, Moment, Once, Standing};
+use crate::known_files::ReadsFirst;
 use crate::messages::Message;
 use crate::prompt::PromptBuilder;
 use crate::record::meta::{ConfigMeta, EvalRef, Input, Platform, ProviderMeta, RunMeta, Settings};
@@ -254,7 +255,7 @@ impl Runs {
             .ai
             .prompt(input.clone())
             .wait_for_room()
-            .read_before_replacing();
+            .reads_first(ReadsFirst::as_before(case.known_files.clone()));
         match (&sent.system, &launch.system) {
             (Some(system), _) => {
                 // It has the date it was sent with. The agents the run hands

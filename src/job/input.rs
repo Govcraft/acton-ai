@@ -2,6 +2,7 @@
 
 use std::path::PathBuf;
 
+use crate::known_files::KnownFile;
 use crate::messages::{Content, Image, Message};
 use crate::record::meta::{EvalRef, Input};
 use crate::types::TurnId;
@@ -21,6 +22,9 @@ pub struct JobInput {
     pub(super) params: Vec<(String, String)>,
     images: Vec<Image>,
     pub(super) said_before: Vec<Message>,
+    /// What was known of the files before. `None` for a run that no other one
+    /// came before.
+    pub(super) known: Option<Option<Vec<KnownFile>>>,
     trial: Option<(String, usize)>,
     pub(super) record: Option<PathBuf>,
     pub(super) trajectory: Option<PathBuf>,
@@ -58,6 +62,14 @@ impl JobInput {
     /// among it. The system prompt is still the job's.
     pub fn said_before(mut self, messages: impl IntoIterator<Item = Message>) -> Self {
         self.said_before.extend(messages);
+        self
+    }
+
+    /// Goes on from what was known of the files before, and `None` where
+    /// nobody noted that. It counts only for a job whose `write_file` has to
+    /// have read what it replaces.
+    pub(crate) fn knowing(mut self, files: Option<Vec<KnownFile>>) -> Self {
+        self.known = Some(files);
         self
     }
 
