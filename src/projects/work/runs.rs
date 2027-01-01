@@ -23,7 +23,7 @@ use crate::accounting::allowances::{
 };
 use crate::accounting::{Allowance, SpendCarried};
 use crate::agents::ChosenAgent;
-use crate::approval::desk::Approvals;
+use crate::approval::desk::{Allowed, Approvals};
 use crate::clock::TimeSource;
 use crate::config::conversation::Finds;
 use crate::config::ActonAIConfig;
@@ -50,7 +50,7 @@ use crate::session::view::{Retry, View};
 use crate::shell::ShellOptions;
 use crate::tell;
 use crate::tools::builtins::BuiltinTools;
-use crate::types::{AllowanceId, ChangeId, WorktreeId};
+use crate::types::{AllowanceId, ChangeId, ProjectVisitId, WorktreeId};
 use crate::worktrees::{
     AgentAnswered, AnswerNoted, ChangePutBack, FitToBranch, Fitted, ListWorktrees, LookAtChange,
     MakeWorktree, NotFitted, NotMade, NotMerged, PutChangeBack, RestWorktree, SwapVersions,
@@ -457,6 +457,11 @@ pub(super) struct Setup {
     /// Where the change in its worktree clashed with the branch, when it was
     /// fitted to it.
     pub(super) fitted: tokio::sync::watch::Sender<Option<Fitted>>,
+    /// Which program this is, for the task's file.
+    pub(super) visit: ProjectVisitId,
+    /// What the person allowed for the whole chat when this program had it
+    /// open last.
+    pub(super) allowed: Option<Allowed>,
 }
 
 /// What a run uses, and how much of that is in the task's file.
@@ -522,6 +527,8 @@ pub(super) struct TaskEnded {
     pub(super) number: u32,
     pub(super) run: usize,
     pub(super) task: Option<Task>,
+    /// What the person allowed for the whole chat.
+    pub(super) allowed: Option<Allowed>,
 }
 
 /// To a task: tell the agent this.
@@ -1169,13 +1176,23 @@ impl TaskWork {
                 if task.is_none() {
                     task = setup.keep(Changed::Nothing).await.ok();
                 }
+                let allowed = match runs.ai.approvals() {
+                    Some(desk) => Some(desk.allowed_in(runs.conversation.id()).await),
+                    None => None,
+                };
                 runs.session.close(CLOSE_LIMIT).await;
                 setup.runs.send_replace(None);
                 runs.until_nobody_holds_it().await;
                 let spent = setup.let_go(Some(runs.ai), task.as_ref()).await;
                 task = spent.or(task);
                 let (number, run) = (setup.number, setup.run);
-                tell::while_running(&setup.work, TaskEnded { number, run, task }).await;
+                let ended = TaskEnded {
+                    number,
+                    run,
+                    task,
+                    allowed,
+                };
+                tell::while_running(&setup.work, ended).await;
             })
         });
     }
@@ -1728,10 +1745,13 @@ impl Setup {
                 return (Err(why), Some(task));
             }
         };
+        // Another program that had it since has its own name in the file.
+        let was_ours = task.opened_in.as_ref() == Some(&self.visit);
+        let allowed = self.allowed.clone().filter(|_| was_ours);
         let is_new = task.conversation.is_none();
         let before = Broke::of(&task);
         let mut ai = None;
-        let result = self.run(&mut task, opened, &mut ai).await;
+        let result = self.run(&mut task, opened, allowed, &mut ai).await;
         if let Err(why) = &result {
             // Without a worktree it begins again in the folder itself.
             let is_final = !matches!(why, TaskError::NotMade(why) if works_in_folder(why));
@@ -1750,6 +1770,13 @@ impl Setup {
                 task = spent;
             }
             release(&self.how.store, &task.chat).await;
+        } else if !was_ours {
+            // Only now, so that what was allowed before the other program
+            // had it can't come back after a start that failed.
+            match self.keep(Changed::OpensIn(self.visit.clone())).await {
+                Ok(now) => task = now,
+                Err(why) => tracing::warn!(%why, "what is allowed for a task will be asked again"),
+            }
         }
         (result, Some(task))
     }
@@ -1798,6 +1825,7 @@ impl Setup {
         &self,
         task: &mut Task,
         mut opened: OpenedChat,
+        allowed: Option<Allowed>,
         started: &mut Option<ActonAI>,
     ) -> Result<TaskRuns, TaskError> {
         // One that looks at another's change has a copy with that.
@@ -1838,6 +1866,10 @@ impl Setup {
         let works_for = self.count(task).await?;
         let ai = self.launch(task, &folder, &others, works_for).await?;
         *started = Some(ai.clone());
+        if let (Some(desk), Some(allowed)) = (ai.approvals(), allowed) {
+            let conversation = &opened.session.conversation_id;
+            desk.allows_again(conversation, allowed).await;
+        }
 
         let providers = ai.providers();
         if task.conversation.is_none() {

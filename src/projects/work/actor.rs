@@ -46,13 +46,14 @@ use crate::accounting::allowances::{
 };
 use crate::accounting::{Allowance, SpendCarried};
 use crate::agents::ChosenAgent;
+use crate::approval::desk::Allowed;
 use crate::config::conversation::OpensOn;
 use crate::projects::folders::Standing;
 use crate::projects::{FolderTrouble, FoundProject, ProjectsChanged};
 use crate::prompt::BackgroundTurn;
 use crate::providers::ProviderLocation;
 use crate::tell;
-use crate::types::{AllowanceId, WorktreeId};
+use crate::types::{AllowanceId, ProjectVisitId, WorktreeId};
 use crate::worktrees::{LookAtChange, NotMade, ReadDiff, Worktrees};
 
 /// How many tasks are at work at once where the project doesn't say.
@@ -189,6 +190,8 @@ pub struct ProjectWork {
     seen: Arc<super::files::Stamps>,
     lead: gate::Lead,
     hears: lead::Hears,
+    /// Names this program in the files of the tasks that it opens.
+    visit: Option<ProjectVisitId>,
     spend: Spend,
     view: watch::Sender<ProjectView>,
 }
@@ -312,6 +315,9 @@ struct Entry {
     /// Whether its actor has still to hear that. What it says until then is
     /// from before.
     hears_of_check: bool,
+    /// What the person allowed for the whole chat when it was open here last.
+    /// They said it for the chat and needn't know that it was closed.
+    allowed: Option<Allowed>,
     /// How it lets go of its chat when it has nothing to do.
     rest: rests::Rest,
 }
@@ -384,6 +390,7 @@ impl Entry {
             check_by: tokio::sync::watch::Sender::default(),
             is_to_check: false,
             hears_of_check: false,
+            allowed: None,
             rest: rests::Rest::default(),
         }
     }
@@ -445,6 +452,7 @@ impl ProjectWork {
         );
         work.model.how = Some(Arc::new(how.clone()));
         work.model.files = Some(files);
+        work.model.visit = Some(ProjectVisitId::new());
         work.model.project = Some(Arc::new(project.clone()));
         if let Some(accountant) = how.ai.accountant() {
             let open = OpenAllowance {
@@ -789,6 +797,8 @@ fn from_the_person(work: &mut ManagedActor<Idle, ProjectWork, Supervising>) {
         let (mut open, mut askers) = (Vec::new(), Vec::new());
         let mut later = Vec::new();
         for entry in actor.model.tasks.all_mut() {
+            // Whoever comes back is asked again.
+            entry.allowed = None;
             if entry.child.is_some() {
                 open.push(entry.task.number);
             } else if entry.is_queued {
@@ -960,7 +970,13 @@ fn from_the_tasks(work: &mut ManagedActor<Idle, ProjectWork, Supervising>) {
         });
     });
     work.mutate_on_sync::<TaskEnded>(|actor, ctx| {
-        let TaskEnded { number, run, task } = ctx.message().clone();
+        let TaskEnded {
+            number,
+            run,
+            task,
+            allowed,
+        } = ctx.message().clone();
+        let is_leaving = !actor.model.leaving.is_empty();
         let Some(entry) = actor.model.tasks.any_mut(&number) else {
             return;
         };
@@ -971,6 +987,7 @@ fn from_the_tasks(work: &mut ManagedActor<Idle, ProjectWork, Supervising>) {
             entry.task = task;
         }
         entry.runs = None;
+        entry.allowed = allowed.filter(|_| !is_leaving);
         entry.hears_of_check = false;
         actor.model.spend.run_is_over(entry);
         entry.now = TaskNow::AtRest;
@@ -1381,10 +1398,11 @@ fn begin(actor: &mut Work, number: u32) {
         }
         return;
     };
-    let (Some(how), Some(files), Some(project)) = (
+    let (Some(how), Some(files), Some(project), Some(visit)) = (
         model.how.clone(),
         model.files.clone(),
         model.project.clone(),
+        model.visit.clone(),
     ) else {
         return;
     };
@@ -1415,6 +1433,8 @@ fn begin(actor: &mut Work, number: u32) {
         counted: runtime::sync::watch::Sender::new(None),
         check_by: entry.check_by.subscribe(),
         fitted: watch::Sender::new(None),
+        visit,
+        allowed: entry.allowed.clone(),
     };
     let config = ActorConfig::for_supervised_child(
         format!("task-{number}-{run}"),
@@ -1480,6 +1500,7 @@ fn stop(actor: &mut Work, number: u32, stage: TaskStage) {
             number,
             run,
             task: None,
+            allowed: None,
         };
         tell::while_running(&me, ended).await;
     });

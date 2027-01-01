@@ -765,6 +765,19 @@ impl Approvals {
             let GoesOnFrom { from, to } = ctx.message();
             actor.model.goes_on_from(from, to);
         });
+        desk.mutate_on::<WhatIsAllowed>(|actor, ctx| {
+            let conversation = &ctx.message().conversation;
+            let allowed = IsAllowed(actor.model.allowed_in(conversation));
+            let reply = ctx.reply_envelope();
+            Reply::pending(async move { reply.send(allowed).await })
+        });
+        desk.mutate_on_sync::<AllowAgain>(|actor, ctx| {
+            let AllowAgain {
+                conversation,
+                allowed,
+            } = ctx.message().clone();
+            actor.model.allows_again(conversation, allowed);
+        });
         desk.mutate_on_sync::<AskEachTime>(|actor, ctx| {
             actor.model.ask_each_time(&ctx.message().tool);
         });
@@ -945,6 +958,32 @@ impl Approvals {
             desk.send(GoesOnFrom {
                 from: from.clone(),
                 to: to.clone(),
+            })
+            .await;
+        }
+    }
+
+    /// What a person allowed for the whole of `conversation`, for the desk of
+    /// another runtime in this program that goes on with it.
+    pub(crate) async fn allowed_in(&self, conversation: &ConversationId) -> Allowed {
+        let Some(desk) = self.desk.get() else {
+            return Allowed::default();
+        };
+        let conversation = conversation.clone();
+        let allowed = desk.ask(WhatIsAllowed { conversation }).await;
+        allowed
+            .map(|IsAllowed(allowed)| allowed)
+            .unwrap_or_default()
+    }
+
+    /// Has `conversation` go on with what was allowed in it before. It counts
+    /// for the next call already.
+    pub(crate) async fn allows_again(&self, conversation: &ConversationId, allowed: Allowed) {
+        if let Some(desk) = self.desk.get() {
+            let conversation = conversation.clone();
+            desk.send(AllowAgain {
+                conversation,
+                allowed,
             })
             .await;
         }
@@ -1140,6 +1179,34 @@ struct GoesOnFrom {
 #[acton_message]
 struct AskEachTime {
     tool: String,
+}
+
+/// What a person allowed for the whole of a conversation, and what it is held
+/// to. It is kept in memory alone: another program asks the person anew.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Allowed {
+    tools: BTreeSet<String>,
+    guard: Guard,
+}
+
+/// Asks the desk what was allowed for the whole of a conversation.
+#[acton_message]
+struct WhatIsAllowed {
+    conversation: ConversationId,
+}
+
+#[acton_message]
+struct IsAllowed(Allowed);
+
+impl Request for WhatIsAllowed {
+    type Response = IsAllowed;
+}
+
+/// This was allowed in the conversation before, at another desk.
+#[acton_message]
+struct AllowAgain {
+    conversation: ConversationId,
+    allowed: Allowed,
 }
 
 /// Asks the desk what a conversation is held to.
@@ -1463,6 +1530,25 @@ impl Desk {
             tools.remove(tool);
         }
         self.each_time.insert(tool.to_owned());
+    }
+
+    fn allowed_in(&self, conversation: &ConversationId) -> Allowed {
+        let tools = self.remembered.get(&Some(conversation.clone()));
+        Allowed {
+            tools: tools.cloned().unwrap_or_default(),
+            guard: self.held_to(Some(conversation)),
+        }
+    }
+
+    fn allows_again(&mut self, conversation: ConversationId, allowed: Allowed) {
+        if allowed.guard != Guard::Nothing {
+            self.guards.insert(conversation.clone(), allowed.guard);
+        }
+        // Refusing everything forgets each "always", also one from before.
+        if self.mode() != ApprovalMode::Deny && !allowed.tools.is_empty() {
+            let tools = self.remembered.entry(Some(conversation)).or_default();
+            tools.extend(allowed.tools);
+        }
     }
 
     /// Has `to` start with the "always" answers `from` has, and with its
@@ -2479,6 +2565,29 @@ mod tests {
             .await;
         assert_eq!(asked(&person).await, 2);
         runtime.shutdown_all().await.expect("a clean shutdown");
+    }
+
+    #[test]
+    fn what_was_allowed_at_another_desk_counts_unless_everything_is_refused() {
+        let chat = ConversationId::new();
+        let mut before = Desk::default();
+        let allowed = Allowed {
+            tools: BTreeSet::from(["bash".to_string()]),
+            guard: Guard::EachChange,
+        };
+        before.set_mode(Some(ApprovalMode::Ask));
+        before.allows_again(chat.clone(), allowed.clone());
+        assert_eq!(before.allowed_in(&chat), allowed);
+        assert_eq!(
+            before.allowed_in(&ConversationId::new()),
+            Allowed::default()
+        );
+
+        let mut refuses = Desk::default();
+        refuses.set_mode(Some(ApprovalMode::Deny));
+        refuses.allows_again(chat.clone(), allowed);
+        let now = refuses.allowed_in(&chat);
+        assert_eq!((now.tools.len(), now.guard), (0, Guard::EachChange));
     }
 
     #[tokio::test]

@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use super::check::TaskCheck;
 use crate::accounting::{Allowance, SpendCarried};
 use crate::session::note::AnsweredBy;
-use crate::types::{ConversationId, ProjectTaskId, WorktreeId};
+use crate::types::{ConversationId, ProjectTaskId, ProjectVisitId, WorktreeId};
 
 /// The most characters of a title that is made of what was asked.
 const MOST_IN_A_TITLE: usize = 80;
@@ -115,6 +115,10 @@ pub struct Task {
     /// nothing of this leaves the task's file as it is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub merge_refused: Option<String>,
+    /// Which program had its chat open last. What the person allowed there
+    /// counts on only for that one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) opened_in: Option<ProjectVisitId>,
     /// How far it is once its worktree is gone. The person's decision is
     /// noted here before it is carried out, because the program can be killed
     /// between that and the note that it was.

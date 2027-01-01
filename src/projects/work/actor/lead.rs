@@ -198,6 +198,7 @@ impl Entry {
                 agent: self.task.agent.clone(),
                 not_merged: self.task.is_unmerged(),
                 can_not_merge: unfit.cloned().flatten(),
+                fits_now: merge_refused.is_some() && unfit == Some(&None),
                 merge_refused,
                 waits_for,
                 limit,
