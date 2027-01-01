@@ -26,7 +26,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use acton_reactive::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -53,11 +53,72 @@ pub(crate) fn hash_of(content: &[u8]) -> String {
     blake3::hash(content).to_hex().to_string()
 }
 
-/// The [hash](hash_of) of the file at `path`, when there is one.
+/// The [hash](hash_of) of the file at `path`, when there is one. It is read in
+/// pieces, since it can be a very long log.
 fn hash_at(path: &Path) -> Option<String> {
     let is_file = std::fs::metadata(path).is_ok_and(|about| about.is_file());
-    let content = is_file.then(|| std::fs::read(path))?;
-    Some(hash_of(&content.ok()?))
+    let file = is_file.then(|| std::fs::File::open(path))?.ok()?;
+    let mut hasher = blake3::Hasher::new();
+    hasher.update_reader(file).ok()?;
+    Some(hasher.finalize().to_hex().to_string())
+}
+
+/// What tells without reading it that a file is as it was.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Stamp {
+    len: u64,
+    written: SystemTime,
+    /// On Unix its number, and when anything about it changed last, which no
+    /// program can set.
+    inode: (u64, i64, i64),
+}
+
+impl Stamp {
+    fn of(path: &Path) -> Option<Self> {
+        let about = std::fs::metadata(path).ok()?;
+        #[cfg(unix)]
+        let inode = {
+            use std::os::unix::fs::MetadataExt as _;
+            (about.ino(), about.ctime(), about.ctime_nsec())
+        };
+        #[cfg(not(unix))]
+        let inode = (0, 0, 0);
+        Some(Self {
+            len: about.len(),
+            written: about.modified().ok()?,
+            inode,
+        })
+    }
+
+    /// Whether another change would show. One in the same moment as the last
+    /// has the same time on some disks.
+    fn is_old_enough(&self) -> bool {
+        self.written
+            .elapsed()
+            .is_ok_and(|since| since >= Duration::from_secs(3))
+    }
+}
+
+/// The hashes of files as they were when they were last hashed.
+type Hashed = HashMap<PathBuf, (Stamp, String)>;
+
+/// The same as [`hash_at`], from `hashed` where the file is as it was then,
+/// and kept there.
+fn hash_kept_in(hashed: &mut Hashed, path: &Path) -> Option<String> {
+    let Some(stamp) = Stamp::of(path) else {
+        hashed.remove(path);
+        return None;
+    };
+    if let Some((_, hash)) = hashed.get(path).filter(|(was, _)| *was == stamp) {
+        return Some(hash.clone());
+    }
+    hashed.remove(path);
+    let hash = hash_at(path)?;
+    let is_settled = stamp.is_old_enough() && Stamp::of(path).as_ref() == Some(&stamp);
+    if is_settled {
+        hashed.insert(path.to_path_buf(), (stamp, hash.clone()));
+    }
+    Some(hash)
 }
 
 /// What a chat knows of one file. It goes to `write_file` beside what the
@@ -286,7 +347,14 @@ struct AskForAll {
 
 /// Reply to [`AskForAll`], with whole paths.
 #[acton_message]
-struct AllKnown(Vec<KnownFile>);
+struct AllKnown {
+    files: Vec<KnownFile>,
+    hashed: Arc<Hashed>,
+}
+
+/// To the actor: these files were hashed since.
+#[acton_message]
+struct HashedSince(Arc<Hashed>);
 
 impl Request for AskForAll {
     type Response = AllKnown;
@@ -306,6 +374,8 @@ impl Request for KnownBefore {
 #[acton_actor]
 struct Keeper {
     files: HashMap<(Reader, PathBuf), Known>,
+    /// So that not every turn reads every file again.
+    hashed: Arc<Hashed>,
 }
 
 impl Keeper {
@@ -442,8 +512,14 @@ impl KnownFiles {
                 let asker = ctx.reply_envelope();
                 Reply::pending(async move { tell::the_asker(&asker, FileNoted).await })
             })
+            .mutate_on_sync::<HashedSince>(|actor, ctx| {
+                actor.model.hashed = Arc::clone(&ctx.message().0);
+            })
             .act_on::<AskForAll>(|actor, ctx| {
-                let all = AllKnown(actor.model.all(&ctx.message().by));
+                let all = AllKnown {
+                    files: actor.model.all(&ctx.message().by),
+                    hashed: Arc::clone(&actor.model.hashed),
+                };
                 let asker = ctx.reply_envelope();
                 Reply::pending(async move { tell::the_asker(&asker, all).await })
             })
@@ -495,19 +571,25 @@ impl KnownFiles {
             .keeper
             .0
             .ask_with_timeout(AskForAll { by }, LONGEST_WAIT);
-        let AllKnown(mut files) = asked.await.ok()?;
+        let AllKnown { mut files, hashed } = asked.await.ok()?;
+        let mut since = Hashed::clone(&hashed);
         let root = root.map(acton_sandbox::resolved);
         let looking = tokio::task::spawn_blocking(move || {
             for file in &mut files {
-                file.changed = hash_at(&file.path).is_some_and(|now| now != file.hash);
+                let now = hash_kept_in(&mut since, &file.path);
+                file.changed = now.is_some_and(|now| now != file.hash);
                 let inside = root.as_ref().map(|root| file.path.strip_prefix(root));
                 if let Some(Ok(inside)) = inside {
                     file.path = inside.to_path_buf();
                 }
             }
-            files
+            (files, since)
         });
-        looking.await.ok()
+        let (files, since) = looking.await.ok()?;
+        if since != *hashed {
+            self.keeper.0.send(HashedSince(Arc::new(since))).await;
+        }
+        Some(files)
     }
 
     /// The same for somebody else, who begins with nothing known: an agent
@@ -585,6 +667,42 @@ impl ReadsFirst {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_file_that_is_as_it_was_is_not_read_again() {
+        let dir = tempfile::tempdir().expect("a folder");
+        let path = dir.path().join("log.txt");
+        std::fs::write(&path, "one").expect("written");
+        let mut hashed = Hashed::new();
+        let one = Some(hash_of(b"one"));
+        assert_eq!(hash_kept_in(&mut hashed, &path), one);
+        // Another change in this moment could have the same time.
+        assert!(hashed.is_empty());
+
+        let long_ago = SystemTime::now() - Duration::from_secs(60);
+        let set = |path: &Path| {
+            let file = std::fs::File::options().write(true).open(path);
+            let file = file.expect("open");
+            file.set_modified(long_ago).expect("set");
+        };
+        set(&path);
+        assert_eq!(hash_kept_in(&mut hashed, &path), one);
+        let kept = hashed.get_mut(&path).expect("it is kept");
+        kept.1 = "as it was".to_string();
+        let same = hash_kept_in(&mut hashed, &path);
+        assert_eq!(same.as_deref(), Some("as it was"));
+
+        // The same length and time, and not the same file.
+        #[cfg(unix)]
+        {
+            std::fs::write(&path, "two").expect("written");
+            set(&path);
+            assert_eq!(hash_kept_in(&mut hashed, &path), Some(hash_of(b"two")));
+        }
+        std::fs::remove_file(&path).expect("removed");
+        assert_eq!(hash_kept_in(&mut hashed, &path), None);
+        assert!(hashed.is_empty());
+    }
 
     fn read(hash: &str, lines: (u64, u64), of: u64, cut: &[u64]) -> Seen {
         let (first, last) = lines;
