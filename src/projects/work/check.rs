@@ -379,6 +379,22 @@ impl CheckBy {
     fn command(&self) -> Option<&str> {
         self.command.as_ref().map(|(command, _)| command.as_str())
     }
+
+    /// Whether `check` says for certain what this would say of the same work.
+    fn decided(&self, check: &TaskCheck) -> bool {
+        let same_command = check.command.as_deref() == self.command();
+        let by_agent = check.by_agent.as_ref().map(|said| said.agent.as_str());
+        same_command
+            && match &check.outcome {
+                CheckOutcome::Passed | CheckOutcome::Failed(CheckFailure::SaidSo) => {
+                    by_agent == self.checker.as_deref()
+                }
+                // More time may be all that it needs.
+                CheckOutcome::Failed(CheckFailure::TimeUp { minutes }) => *minutes == self.minutes,
+                CheckOutcome::Failed(_) => true,
+                CheckOutcome::Undecided(_) | CheckOutcome::NothingToCheck => false,
+            }
+    }
 }
 
 impl fmt::Display for CheckBy {
@@ -398,11 +414,29 @@ pub(super) fn times_sent_back(view: &View) -> u8 {
     u8::try_from(times).unwrap_or(u8::MAX)
 }
 
+/// What came of a check.
+#[derive(Clone, Debug)]
+pub(super) enum CheckCame {
+    /// This, now.
+    Now(Box<TaskCheck>),
+    /// The same as the last time: neither the work nor how it is checked has
+    /// changed.
+    AsBefore,
+}
+
+impl CheckCame {
+    pub(super) fn stopped(by: &CheckBy) -> Self {
+        Self::Now(Box::new(TaskCheck::stopped(by)))
+    }
+}
+
 /// What one check of a task works with.
 pub(super) struct Checks {
     pub(super) setup: Arc<Setup>,
     pub(super) runs: TaskRuns,
     pub(super) by: CheckBy,
+    /// Whether somebody asked for it. It runs then whatever is known.
+    pub(super) is_asked: bool,
     /// How often the agent was sent back before.
     pub(super) sent_back: u8,
     /// Is told what is done now.
@@ -421,13 +455,36 @@ impl Checks {
     /// Runs the command, and says what came of it. When this is told to stop,
     /// it first puts back what it took away. So let it end by itself: a drop
     /// leaves that to the next one who works in the worktree.
-    pub(super) async fn check(mut self) -> TaskCheck {
+    pub(super) async fn check(mut self) -> CheckCame {
+        if self.is_known().await {
+            return CheckCame::AsBefore;
+        }
         let mut check = match self.looked_at().await {
             Ok(check) => check,
             Err(Stopped) => TaskCheck::stopped(&self.by),
         };
         check.sent_back = self.sent_back;
-        check
+        CheckCame::Now(Box::new(check))
+    }
+
+    /// Whether the last check holds still, as when the agent was only asked
+    /// something. One that was sent back may have shown that the check is
+    /// wrong, so it counts as new work.
+    async fn is_known(&self) -> bool {
+        if self.is_asked || self.sent_back > 0 {
+            return false;
+        }
+        let Ok(task) = self.setup.task().await else {
+            return false;
+        };
+        let Some(last) = task.check.as_ref().filter(|last| self.by.decided(last)) else {
+            return false;
+        };
+        let Ok(worktree) = self.worktree_of(&task) else {
+            return false;
+        };
+        let now = self.change(&worktree).await;
+        now.is_ok_and(|now| last.of.as_ref() == Some(&now.id))
     }
 
     async fn looked_at(&mut self) -> Result<TaskCheck, Stopped> {

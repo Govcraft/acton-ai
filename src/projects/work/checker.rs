@@ -64,6 +64,10 @@ const HOW_TO: &str = "\n\n# What you do\n\nAnother agent worked on a task, and y
     At the end call `verdict` once, with `passed` or `failed` and why. Where it failed, say what \
     has to be put right and where, so that the agent can do it.";
 
+/// What it is told when it ended without a verdict, once.
+const REMINDS: &str = "You have not called `verdict` yet, and only that counts. Call it now with \
+    what you found.";
+
 /// What a second agent said of a task's work.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -227,13 +231,26 @@ impl Setup {
         let sessions = Sessions::start(ai).await;
         let session = OpenSession::new(ai, &conversation).with_settings(settings);
         let session = session.ask(&sessions).await.map_err(not_started)?;
-        say(&session, &asks(look)).await?;
         let mut view = session.watch();
-        let ended = view.wait_for(|view| view.last_turn.is_some() && view.turn.is_none());
-        let last = ended.await.map_err(not_started)?.last_turn.clone();
-        let response = last.map(|last| last.result.clone());
-        let response = response.transpose().map_err(not_started)?;
-        Ok(response.and_then(|response| said_in(&response.tool_calls)))
+        let mut before = None;
+        // A model may say what it found and forget the tool. All of its
+        // looking is paid for by then.
+        for words in [asks(look).as_str(), REMINDS] {
+            say(&session, words).await?;
+            let ended = view.wait_for(|view| {
+                let last = view.last_turn.as_ref().map(|last| &last.row);
+                last.is_some() && last != before.as_ref() && view.turn.is_none()
+            });
+            let last = ended.await.map_err(not_started)?.last_turn.clone();
+            let Some(last) = last else { break };
+            let response = last.result.as_ref().map_err(not_started)?;
+            let verdict = said_in(&response.tool_calls);
+            if verdict.is_some() {
+                return Ok(verdict);
+            }
+            before = Some(last.row.clone());
+        }
+        Ok(None)
     }
 }
 
