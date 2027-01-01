@@ -205,6 +205,83 @@ async fn work_is_handed_out_told_more_and_merged() {
     assert_eq!(list["tasks"], json!([]));
 }
 
+/// A repository with one commit, called `name`, beside the shop.
+fn beside(place: &Place, name: &str) -> PathBuf {
+    let at = place.home.path().join(name);
+    std::fs::create_dir(&at).expect("the folder is made");
+    std::fs::write(at.join("page.txt"), "tea: 3\n").expect("written");
+    git(&at, &["init", "--quiet", "--initial-branch=main"]);
+    git(&at, &["config", "user.name", "A Person"]);
+    git(&at, &["config", "user.email", "person@example.invalid"]);
+    git(&at, &["add", "."]);
+    git(&at, &["commit", "--quiet", "-m", "first"]);
+    at
+}
+
+/// A project with two folders: each task works in one, reads the other, and
+/// is merged where it worked.
+#[tokio::test]
+async fn a_task_works_in_the_folder_that_is_said() {
+    let server = MockServer::start(vec![
+        writes("till.txt"),
+        Round::text("There is a till."),
+        writes("price.txt"),
+        Round::text("There is a price."),
+    ])
+    .await;
+    let place = place(&server);
+    let client = beside(&place, "client");
+    let new = "project new Shop --folder . --folder ../client";
+    place.run(&new.split(' ').collect::<Vec<_>>()).await;
+
+    let done = place.run(&["task", "new", "Add a till"]).await;
+    assert!(done.contains("This is task 1, in shop."), "{done}");
+    let args = ["task", "new", "Add a price", "--in", "client"];
+    let done = place.run(&args).await;
+    assert!(done.contains("This is task 2, in client."), "{done}");
+    let told = server.requests()[2].to_string();
+    assert!(
+        told.contains("/shop") && !told.contains("Count in dozens."),
+        "{told}"
+    );
+    let list = place.run(&["task", "list"]).await;
+    assert!(
+        list.contains("1  answered  -  Add a till · in shop")
+            && list.contains("2  answered  -  Add a price · in client"),
+        "{list}"
+    );
+    let shown = place.json(&["task", "show", "2"]).await;
+    let whole = dunce::canonicalize(&client).expect("it is there");
+    assert_eq!(shown["folder"], json!(whole));
+
+    let strange = ["task", "new", "Sweep", "--in", "../elsewhere"];
+    let strange = place.refused(&strange).await;
+    assert!(
+        strange.contains("elsewhere") && strange.contains("project show shop` lists its folders"),
+        "{strange}"
+    );
+
+    place.run(&["task", "merge", "2"]).await;
+    assert!(client.join("price.txt").exists());
+    assert!(!place.shop.join("price.txt").exists());
+    assert_eq!(git(&place.shop, &["log", "-1", "--format=%s"]), "first");
+}
+
+/// The person means the folder that they are in.
+#[tokio::test]
+async fn a_task_works_in_the_folder_that_the_person_is_in() {
+    let server = MockServer::start(vec![Round::text("There is one page.")]).await;
+    let place = place(&server);
+    let client = beside(&place, "client");
+    let new = "project new Shop --folder . --folder ../client";
+    place.run(&new.split(' ').collect::<Vec<_>>()).await;
+    let mut asks = place.command(&["task", "new", "What is there?", "--read-only"]);
+    let done = asks.current_dir(&client).output().await;
+    let done = done.expect("the program runs");
+    let said = String::from_utf8(done.stderr).expect("text");
+    assert!(said.contains("This is task 1, in client."), "{said}");
+}
+
 #[tokio::test]
 async fn a_task_that_is_stopped_goes_on_and_is_kept_as_a_branch() {
     let slow = Round::text_by_word("one two three four five six seven eight nine ten");

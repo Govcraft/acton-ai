@@ -679,7 +679,7 @@ task_budget_usd: 2.50
 One change for each pull request.
 ```
 
-- A project is about the folder you are in, unless you name one with `--folder`.
+- A project is about the folder you are in, unless you name one with `--folder`. Give `--folder` more than once for a [project with several folders](#work-in-several-folders).
 - Its file is called after the name it gets first, and that is what you type for it. `project list` shows it. The name works too, as long as only one project has it.
 - Without `--team` every agent of yours works on it, and without `--providers` every provider you have set up may see it. `--every-agent` and `--every-provider` go back to that.
 - `--at-once` says how many tasks may be at work at the same time, and `--worktrees false` has agents work in your folder itself, one that changes files at a time.
@@ -713,7 +713,7 @@ The project is the one about the folder you are in. `--project KEY`, before the 
 
 | Command | What it does |
 |---|---|
-| `task new "WORDS"` | Hands out work. `--agent NAME` says to whom, `--read-only` gives it no tool that changes files, `--from N` has it [begin with what task N changed](#have-one-task-check-another), and `--budget-usd` or `--budget-tokens` limits it in place of what the project gives each task. The one you don't name stays what the project gives |
+| `task new "WORDS"` | Hands out work. `--agent NAME` says to whom, `--read-only` gives it no tool that changes files, `--in FOLDER` says in which [folder of the project](#work-in-several-folders) it works, `--from N` has it [begin with what task N changed](#have-one-task-check-another), and `--budget-usd` or `--budget-tokens` limits it in place of what the project gives each task. The one you don't name stays what the project gives |
 | `task start N` | Begins one that could not begin, as when the project's limit was used up |
 | `task say N "WORDS"` | Tells the agent more. When its provider is another one by now, that is refused unless you add `--elsewhere` |
 | `task open N` | Shows its chat in this terminal, for you to stay in |
@@ -741,9 +741,30 @@ acton-ai task new "Add the tests that are missing." --from 1
 - Its own change is only what it did itself, and is merged after task 1. Until then `task merge` says which one comes first.
 - When you throw task 1 away or keep it as a branch, the other keeps its files. Its change then has the work of both, and `task merge` and `task show` say so.
 - When you merged task 1 with `--as-edits`, commit that first, or merge the next one with `--as-edits` too.
-- Task 1 must not be at work, and both work in the same folder.
+- Task 1 must not be at work, and both work in the same folder, wherever you are.
 
 A project's coordinator can do the same. Where you are asked before it starts a task, the question says so.
+
+### Work in several folders
+
+A project can be about several folders, such as the repositories of a server and of its client:
+
+```bash
+acton-ai project new "Shop" --folder ~/code/server --folder ~/code/client
+cd ~/code/client
+acton-ai task new "Show the new price on the page."          # works in client
+acton-ai task new "Send the price." --in server              # works in server
+```
+
+- A task works in one folder and reads the others. Work in two folders is two tasks, each with a worktree and a merge of its own.
+- `--in` takes a path, or the folder's name when only one of the project's folders has it. Without `--in` a task works in the folder you are in, or in the project's first one when you are in none of them.
+- An agent sees the other folders as they are on the disk, without what other tasks changed and you did not merge. Which ones it reads is settled when its chat is opened: a folder that was missing then can't be read until the chat is opened again.
+- It changes nothing in the other folders. Where commands don't run in a sandbox, only the question before a command keeps the command from writing there.
+- It is told the `AGENTS.md` files of its own folder, not those of the others.
+- What is closed in a folder is closed in all of them, such as a `.env` file, and `--providers` holds for all of them.
+- Two folders can't be the same, and one can't lie in another. A folder that is missing stops only its own tasks.
+- `project edit KEY --folder A --folder B` puts these in place of all that there were. A folder that you take out keeps the tasks it has: they can go on, be merged or be thrown away.
+- The coordinator looks from the first folder and reads the others. It says in which folder a task works, and the question about a task names the folder when it is not the first.
 
 ### Talk with a project's coordinator
 

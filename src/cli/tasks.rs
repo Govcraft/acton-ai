@@ -53,6 +53,8 @@ pub(crate) struct TaskDesk {
     work: ActorHandle,
     projects: ProjectDesk,
     pub(crate) project: FoundProject,
+    /// The folder that the person is in.
+    pub(crate) here: PathBuf,
 }
 
 impl TaskDesk {
@@ -112,6 +114,7 @@ impl TaskDesk {
                 work,
                 projects,
                 project,
+                here: trust.workspace.clone(),
             }),
             Err(why) => {
                 runtime.shutdown().await?;

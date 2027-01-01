@@ -276,7 +276,7 @@ impl ProjectFolder {
         let project = project.map_err(ProjectChangeError::NotAProject)?;
         // Where there is no home folder, `~` stands for the same in all.
         let home = dirs::home_dir().unwrap_or_default();
-        if let Some(folder) = overlap(project.folders_at(&home)) {
+        if let Some(folder) = overlap(&project, &home) {
             return Err(ProjectChangeError::Overlap(folder));
         }
         match to {

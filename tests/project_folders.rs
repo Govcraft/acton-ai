@@ -205,6 +205,61 @@ async fn a_folder_that_is_taken_out_keeps_its_tasks() {
     app.ends().await;
 }
 
+/// Somebody can write a folder around the one that a task works in before it.
+/// The task doesn't go on then, and what it did is still the person's.
+#[tokio::test]
+async fn a_task_whose_folder_overlaps_later_can_still_be_settled() {
+    let (machine, client) = machine();
+    let around = machine.root().join("all");
+    let page = around.join("page");
+    std::fs::create_dir(&around).expect("made");
+    std::fs::rename(&client, &page).expect("moved");
+    let folders = vec![machine.shop(), page.clone()];
+    let app = machine.app(|project| project.folders = folders).await;
+    for number in 1..=3 {
+        let one = app.hand_out_in(&page, "write new.txt fresh").await;
+        assert_eq!(one.expect("handed out").number, number);
+        app.answered(number).await;
+        app.stop(number).await.expect("stopped");
+    }
+    app.ends().await;
+
+    let file = machine.root().join("projects/shop.md");
+    let folders: Vec<_> = [&machine.shop(), &around, &page]
+        .map(|folder| json!(folder).to_string())
+        .into();
+    let text = format!("---\nname: Shop\nfolders: [{}]\n---\n", folders.join(", "));
+    std::fs::write(&file, text).expect("written");
+    let app = machine.app(|_| {}).await;
+    let within = Some(FolderTrouble::Within(around.clone()));
+    assert_eq!(troubles(&app.look().await), [None, None, within]);
+
+    let opened = app.open(1).await.map(|_| ());
+    let why = opened.expect_err("it doesn't go on").to_string();
+    for folder in [&around, &page] {
+        assert!(why.contains(&*folder.to_string_lossy()), "{why}");
+    }
+    let change = async |number| app.change(number).await.expect("it is read").id.clone();
+    let merge = Settle::Merge {
+        change: change(1).await,
+        onto: "main".to_string(),
+        how: MergeAs::Edits,
+    };
+    app.settle(1, merge).await.expect("merged");
+    assert!(page.join("new.txt").exists());
+    let keep = Settle::KeepAsBranch {
+        change: change(2).await,
+        branch: "fresh".to_string(),
+        message: "Keep it".to_string(),
+    };
+    app.settle(2, keep).await.expect("kept");
+    let throw = Settle::ThrowAway {
+        change: Some(change(3).await),
+    };
+    app.settle(3, throw).await.expect("thrown away");
+    app.ends().await;
+}
+
 impl App {
     async fn coordinator(&self) -> TaskRuns {
         let opened = self.work.ask(OpenCoordinator { agreed: false }).await;

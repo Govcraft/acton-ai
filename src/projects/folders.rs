@@ -3,6 +3,8 @@
 use std::fmt;
 use std::path::{Component, Path, PathBuf};
 
+use super::file::ProjectFile;
+
 /// Why no work begins in a folder that a project names.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -56,6 +58,21 @@ impl fmt::Display for FolderUnusable {
 }
 
 impl std::error::Error for FolderUnusable {}
+
+impl ProjectFile {
+    /// The project's folders in which no work begins, and why. `home` stands
+    /// for `~`.
+    ///
+    /// It looks at the disk, so call it where that may take a moment. While a
+    /// project is open, [`ProjectView::folders`] says it.
+    ///
+    /// [`ProjectView::folders`]: super::work::ProjectView::folders
+    #[must_use]
+    pub fn unusable_folders(&self, home: &Path) -> Vec<FolderUnusable> {
+        let found = look_at(self.folders_at(home)).into_iter();
+        found.filter_map(|one| one.usable().err()).collect()
+    }
+}
 
 /// A folder of a project, as it was found.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -122,12 +139,11 @@ pub(super) fn look_at(folders: Vec<PathBuf>) -> Vec<Standing> {
     found
 }
 
-/// The first of `folders` that overlaps with one before it.
+/// The first folder of `project` that overlaps with one before it.
 ///
 /// It blocks.
-pub(super) fn overlap(folders: Vec<PathBuf>) -> Option<FolderUnusable> {
-    let found = look_at(folders).into_iter();
-    let mut wrong = found.filter_map(|one| one.usable().err());
+pub(super) fn overlap(project: &ProjectFile, home: &Path) -> Option<FolderUnusable> {
+    let mut wrong = project.unusable_folders(home).into_iter();
     wrong.find(|one| one.why != FolderTrouble::Missing)
 }
 
@@ -197,8 +213,11 @@ mod tests {
             [None, Some(FolderTrouble::Missing)]
         );
 
-        assert_eq!(overlap(vec![shop.clone(), gone]), None);
-        let wrong = overlap(vec![client, shop, tills.clone()]).expect("it lies in one");
+        let mut project = ProjectFile::new("Shop");
+        project.folders = vec![shop.clone(), gone];
+        assert_eq!(overlap(&project, &root), None);
+        project.folders = vec![client, "~/shop".into(), tills.clone()];
+        let wrong = overlap(&project, &root).expect("it lies in one");
         assert_eq!(wrong.folder, tills);
         assert!(wrong.to_string().contains("which is a folder of the"));
     }

@@ -10,7 +10,7 @@ mod open;
 mod typed;
 pub(super) mod words;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde_json::{json, Value};
@@ -26,7 +26,7 @@ use crate::approval::make_safe;
 use crate::cli::error::{CliError, SENT_NOTHING};
 use crate::cli::output::{OutputMode, OutputWriter, ResponseMetadata};
 use crate::cli::program_name;
-use crate::cli::projects::parse_dollars;
+use crate::cli::projects::{folder_around, folder_called, folder_in, parse_dollars};
 use crate::cli::runtime::show_failed_requests;
 use crate::cli::stopping::{runs_end, unless, RunsEnded};
 use crate::cli::tasks::{Answers, TaskDesk};
@@ -125,6 +125,11 @@ pub enum TaskCommand {
         /// it checked, or gone on with.
         #[arg(long, value_name = "TASK")]
         from: Option<u32>,
+        /// The folder of the project that it works in, by its path or its
+        /// name. Without this it is the one you are in, or else the
+        /// project's first. It reads the others and changes nothing there.
+        #[arg(long = "in", value_name = "FOLDER")]
+        folder: Option<PathBuf>,
         #[command(flatten)]
         budget: Budget,
     },
@@ -264,14 +269,21 @@ impl Command<'_> {
         agent: Option<&String>,
         writes: bool,
         from_task: Option<u32>,
+        folder: Option<&Path>,
         budget: &Budget,
     ) -> Result<Task, CliError> {
         let now = self.desk.project_now().await?;
+        let folder = match folder {
+            Some(said) => Some(folder_called(&now, said)?),
+            // It works where the other one does.
+            None if from_task.is_some() => None,
+            None => folder_around(&now, &self.desk.here),
+        };
         let hand_out = HandOut {
             agent: agent.cloned(),
             words: words.to_string(),
             writes,
-            folder: None,
+            folder,
             from_task,
             budget: budget.over(now.project.task_budget),
         };
@@ -288,11 +300,15 @@ impl Command<'_> {
                 agent,
                 read_only,
                 from,
+                folder,
                 budget,
             } => {
-                let task = self.hand_out(words, agent.as_ref(), !read_only, *from, budget);
+                let (agent, folder) = (agent.as_ref(), folder.as_deref());
+                let task = self.hand_out(words, agent, !read_only, *from, folder, budget);
                 let task = task.await?;
-                self.aside(&format!("This is task {}.", task.number))?;
+                let place = folder_in(&self.desk.look().await?, &task.folder);
+                let place = place.map_or_else(String::new, |place| format!(", in {place}"));
+                self.aside(&format!("This is task {}{place}.", task.number))?;
                 self.wait_for(task.number, ended).await
             }
             TaskCommand::Start { task: number } => {
@@ -435,7 +451,7 @@ impl Command<'_> {
             }))?;
             return Ok(());
         }
-        for line in listed(&tasks) {
+        for line in listed(&view, &tasks) {
             self.output.write_line(&line)?;
         }
         for one in view.unreadable.iter() {
@@ -824,6 +840,7 @@ pub(super) fn told(view: &TaskView) -> Value {
         "provider": task.provider,
         "read_only": !task.writes,
         "from_task": task.from_task,
+        "folder": task.folder,
         "chat": task.chat,
         "used_usd": dollars(spending.microusd),
         "used_tokens": spending.tokens,
