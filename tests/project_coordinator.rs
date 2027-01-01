@@ -11,7 +11,8 @@ use acton_ai::projects::work::coordinator::{
     AnswerStart, AskedStart, CoordinatorTools, PersonWrote, StartAnswer, StopAll, WhyAsked,
     MOST_STARTS,
 };
-use acton_ai::projects::work::{HandedOutBy, ProjectView, QueuedFor, TaskNow, TaskStage};
+use acton_ai::projects::work::{HandedOutBy, ProjectView, QueuedFor, Settle, TaskNow, TaskStage};
+use acton_ai::worktrees::MergeAs;
 use serde_json::{json, Value};
 use shop::*;
 use std::sync::Arc;
@@ -93,9 +94,21 @@ async fn it_starts_a_task_and_reads_it_and_can_do_nothing_more() {
     let task = app.answered(1).await;
     assert_eq!(task.by, HandedOutBy::TheCoordinator);
     let read = lead.calls("read_task", json!({ "task": 1 })).await;
-    for part in ["milk.txt", "+fresh", "It said:", r#""state":"answered""#] {
+    let not_merged = r#""not_merged":true"#;
+    for part in [
+        "milk.txt",
+        "+fresh",
+        "It said:",
+        r#""state":"answered""#,
+        not_merged,
+        "not in the project's folder",
+    ] {
         assert!(read.contains(part), "{part}: {read}");
     }
+    assert!(!read.contains("You are told"), "{read}");
+    let listed = lead.calls("list_tasks", json!({})).await;
+    assert!(listed.contains(not_merged), "{listed}");
+    assert!(listed.contains("not_merged_means"), "{listed}");
 
     // These are all the tools it has.
     let mut tools = {
@@ -162,6 +175,20 @@ async fn it_starts_a_task_and_reads_it_and_can_do_nothing_more() {
     }
     let task = app.answered(2).await;
     assert_eq!((task.budget, task.by), (None, HandedOutBy::TheCoordinator));
+
+    // Once the person has merged it, it is in the folder.
+    let change = app.change(1).await.expect("it is read");
+    let merge = Settle::Merge {
+        change: change.id.clone(),
+        onto: "main".to_string(),
+        how: MergeAs::Commit("Add milk".to_string()),
+    };
+    let merged = app.settle(1, merge).await;
+    merged.expect("it is merged");
+    let read = lead.calls("read_task", json!({ "task": 1 })).await;
+    for part in ["merged into main", r#""not_merged":false"#] {
+        assert!(read.contains(part), "{part}: {read}");
+    }
     app.ends().await;
 }
 
@@ -320,6 +347,13 @@ async fn everything_stops_at_once_and_nothing_starts_until_the_person_writes() {
     lead.starts("builder", "wait").await;
     app.once(|view| now(view, 1) == Some(TaskNow::Working))
         .await;
+    for (tool, arguments) in [
+        ("read_task", json!({ "task": 1 })),
+        ("list_tasks", json!({})),
+    ] {
+        let said = lead.calls(tool, arguments).await;
+        assert!(said.contains("You are told by yourself"), "{said}");
+    }
     lead.starts("builder", "wait").await;
 
     let stops = async {

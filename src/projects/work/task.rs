@@ -149,6 +149,12 @@ impl Task {
         SystemTime::UNIX_EPOCH + Duration::from_secs(self.made_at)
     }
 
+    /// Whether it has a copy of the files, and the person has not decided yet
+    /// what becomes of what it changed there.
+    pub(super) const fn is_unmerged(&self) -> bool {
+        self.worktree.is_some() && !self.stage.is_over()
+    }
+
     /// What the commit of its change says, unless the person writes something
     /// else: its title in a line of a commit's usual length, and below that
     /// what was asked, where that says more.

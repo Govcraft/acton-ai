@@ -1237,13 +1237,16 @@ impl Setup {
         } else if has_own_folder {
             system.push_str(
                 "\n\nThe folder you work in is a copy of the project that is yours alone. \
-                 Change files there directly. The user looks at what you changed and merges it, \
-                 so don't commit, and don't make branches. Say at the end what you changed and \
+                 Change files there directly. It doesn't have what other tasks changed \
+                 and the user has not merged yet. The user looks at what you changed and merges \
+                 it, so don't commit, and don't make branches. Say at the end what you changed and \
                  how you checked it.",
             );
         } else if !task.writes {
             system.push_str(
-                "\n\nYou were asked to look, not to change files. Say at the end what you found.",
+                "\n\nYou were asked to look, not to change files. You see the project's files as \
+                 they are now, without what other tasks changed and the user has not merged yet: \
+                 if what you were asked about isn't there, say so. Say at the end what you found.",
             );
         }
         if !self.is_the_coordinator() && !others.is_empty() {

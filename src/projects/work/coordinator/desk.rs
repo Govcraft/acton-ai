@@ -27,6 +27,16 @@ use crate::worktrees::{Change, HowChanged};
 /// The most of a change's text that one reading gives, in bytes.
 const MOST_OF_A_CHANGE: usize = 24_000;
 
+/// What the coordinator is told of a task that has not answered. A model that
+/// doesn't know it asks again and again.
+const YOU_HEAR: &str = "You are told by yourself when it has answered. Don't look for it until \
+                        then: do something else, or end your turn.";
+
+/// What it is told where a change is not merged.
+const NOT_IN_THE_FOLDER: &str = "What it changed is in its own copy of the files. The user has \
+                                 not merged it, so it is not in the project's folder: \
+                                 `read_file` doesn't show it there, and no other task sees it.";
+
 /// What the coordinator can have done.
 #[derive(Clone, Debug)]
 pub(super) enum Errand {
@@ -141,7 +151,17 @@ impl Way {
                         says["folder"] = json!(task.task.folder);
                     }
                 }
-                Ok(json!({ "tasks": tasks, "spent": spent(&view.spending) }))
+                let mut says = json!({ "tasks": tasks, "spent": spent(&view.spending) });
+                if view.tasks.iter().any(|one| one.task.is_unmerged()) {
+                    says["not_merged_means"] = json!(
+                        "The task works in a copy of the files. What it changed there is not in \
+                         the project's folder: `read_file` doesn't show it, and `read_task` does."
+                    );
+                }
+                if view.tasks.iter().any(|one| is_under_way(&one.now)) {
+                    says["at_work"] = json!(YOU_HEAR);
+                }
+                Ok(says)
             }
             Errand::ReadTask { number } => self.read(number).await,
             Errand::StartTask {
@@ -263,8 +283,7 @@ impl Way {
                 if !not_merged.is_empty() {
                     says["does_not_see"] = json!({
                         "tasks": not_merged,
-                        "because": "What these change is not merged, so its copy of the files \
-                                    doesn't have it. If it needs that, the user merges first, or \
+                        "because": "What these change is not merged, so it doesn't see that. If it needs that, the user merges first, or \
                                     `tell_task` gives the work to the one that has it.",
                     });
                 }
@@ -289,7 +308,10 @@ impl Way {
             TaskStage::Failed { why } => says["failed"] = json!(why),
             _ => {}
         }
-        if task.task.worktree.is_none() || task.task.stage.is_over() {
+        if is_under_way(&task.now) {
+            says["news"] = json!(YOU_HEAR);
+        }
+        if !task.task.is_unmerged() {
             return Ok(says);
         }
         let looked = self
@@ -303,6 +325,12 @@ impl Way {
                 return Ok(says);
             }
         };
+        if change.files.is_empty() {
+            says["not_merged"] = json!(false);
+            says["change"] = json!("It has changed no files.");
+            return Ok(says);
+        }
+        says["where"] = json!(NOT_IN_THE_FOLDER);
         says["files"] = files_of(&change);
         says["change"] = json!(self.text_of(number, &change).await);
         Ok(says)
@@ -351,7 +379,7 @@ fn not_seen_by(task: &Task, view: &ProjectView) -> Vec<Value> {
     let others = view.tasks.iter().map(|one| one.task.as_ref());
     let others = others.filter(|other| {
         // One that waits has no worktree yet, and nothing changed.
-        other.number != task.number && other.worktree.is_some() && !other.stage.is_over()
+        other.number != task.number && other.is_unmerged()
     });
     let named = others.map(|other| json!({ "task": other.number, "title": other.title }));
     named.collect()
@@ -394,8 +422,17 @@ fn in_a_line(view: &TaskView) -> Value {
             HandedOutBy::TheCoordinator => "you",
         },
         "state": state(view),
+        "not_merged": view.task.is_unmerged(),
         "spent": spent(&view.spending),
     })
+}
+
+/// Whether an answer is still to come without anybody doing something.
+const fn is_under_way(now: &TaskNow) -> bool {
+    matches!(
+        now,
+        TaskNow::Queued(_) | TaskNow::Starting | TaskNow::Working | TaskNow::Asks(_)
+    )
 }
 
 fn state(view: &TaskView) -> String {

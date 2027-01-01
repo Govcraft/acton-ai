@@ -101,6 +101,7 @@ impl Entry {
                 task: self.task.number,
                 title: self.task.title.clone(),
                 agent: self.task.agent.clone(),
+                not_merged: self.task.is_unmerged(),
                 state,
             },
             known_by: blake3::hash(&whole).to_hex()[..16].to_string(),
