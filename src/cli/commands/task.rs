@@ -120,6 +120,10 @@ pub enum TaskCommand {
         task: u32,
     },
     /// Hand out work, wait for the answer, and write it.
+    ///
+    /// A project's check that fails is said and doesn't change how the
+    /// command ends. `task check` ends with 8 then, and with 1 when nobody
+    /// can tell.
     New {
         /// What is to be done.
         #[arg(required = true, num_args = 1..)]
@@ -146,12 +150,17 @@ pub enum TaskCommand {
     /// Begin a task that could not begin, or have one go on.
     ///
     /// One that was stopped, failed, or broke off when its program ended goes
-    /// on where it was: its agent takes up what it was asked last.
+    /// on where it was: its agent takes up what it was asked last. A
+    /// project's check that fails doesn't change how the command ends.
     Start {
         /// Its number, as `list` gives it.
         task: u32,
     },
     /// Tell a task's agent something more, and write what it answers.
+    ///
+    /// A project's check that fails is said and doesn't change how the
+    /// command ends. `task check` ends with 8 then, and with 1 when nobody
+    /// can tell.
     Say {
         /// Its number, as `list` gives it.
         task: u32,

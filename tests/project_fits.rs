@@ -141,6 +141,83 @@ async fn an_agent_that_leaves_marks_is_told_once_more() {
     app.ends().await;
 }
 
+/// Git marks nothing where one side took the file away, so nothing in the
+/// change says that nobody has looked at it.
+#[tokio::test]
+async fn a_clash_without_marks_waits_until_the_agent_has_answered() {
+    let machine = Machine::new();
+    let app = machine.app(|_| {}).await;
+    app.hands_out("solve shop.txt coffee").await;
+    app.answered(1).await;
+    std::fs::remove_file(machine.shop().join("shop.txt")).expect("removed");
+    git(
+        &machine.shop(),
+        &["commit", "--quiet", "--all", "-m", "do: held on"],
+    );
+    let before = app.change(1).await.expect("read");
+    assert!(matches!(before.fits, Err(NotMerged::Clashes(_))));
+
+    app.fits(1, &before).await.expect("it is fitted");
+    app.once(|view| view.task(1).is_some_and(|one| one.now == TaskNow::Working))
+        .await;
+    let stopped = app.work.ask(StopTask { number: 1 }).await;
+    stopped.expect("it answers").result.expect("it is stopped");
+    let now = app.change(1).await.expect("read");
+    let clashes = NotMerged::StillClashes(vec!["shop.txt".into()]);
+    assert_eq!(now.fits, Err(clashes.clone()));
+    let not = app.settle(1, merging(&now, "Sell coffee")).await;
+    assert_eq!(not.err(), Some(TaskError::NotMerged(clashes)));
+
+    machine.model.lets_go_on();
+    app.fits(1, &now).await.expect("it is told again");
+    app.answered(1).await;
+    let now = app.change(1).await.expect("read");
+    assert!(now.fits.is_ok(), "{:?}", now.fits);
+    let merged = app.settle(1, merging(&now, "Sell coffee")).await;
+    merged.expect("it is merged");
+    app.ends().await;
+}
+
+#[tokio::test]
+async fn an_agent_hears_with_the_next_message_that_the_person_went_back() {
+    let machine = Machine::new();
+    let app = machine.app(|_| {}).await;
+    let before = app.clashes("do: solve milk.txt both").await;
+    app.fits(2, &before).await.expect("it is fitted");
+    app.answered(2).await;
+    let asks = async |words: &str| {
+        app.follow_up(2, words).await.expect("told");
+        app.once(|view| {
+            let stage = view.task(2).map(|one| &one.task.stage);
+            matches!(stage, Some(TaskStage::Answered { said }) if said.contains(words))
+        })
+        .await;
+        let heard = machine.model.heard_last(words).expect("heard");
+        let news = heard
+            .lines()
+            .filter(|it| it.starts_with("[Another version"));
+        news.map(str::to_string).collect::<Vec<_>>()
+    };
+    assert_eq!(asks("one").await, [] as [String; 0]);
+
+    let now = app.change(2).await.expect("read");
+    app.swaps(2, &now).await.expect("gone back");
+    let news = asks("two").await;
+    assert!(news[0].contains("went back"), "{news:?}");
+    assert_eq!(asks("three").await, news, "it is told once");
+
+    // Also after the chat was opened anew.
+    let back = app.change(2).await.expect("read");
+    app.swaps(2, &back).await.expect("gone forth");
+    let stopped = app.work.ask(StopTask { number: 2 }).await;
+    stopped.expect("it answers").result.expect("it is stopped");
+    let news = asks("four").await;
+    assert_eq!(news.len(), 2, "{news:?}");
+    assert!(news[1].contains("as it was fitted"), "{news:?}");
+    assert_eq!(asks("five").await, news, "it is told once");
+    app.ends().await;
+}
+
 #[tokio::test]
 async fn nothing_moves_where_it_can_not_be_fitted() {
     let machine = Machine::new();

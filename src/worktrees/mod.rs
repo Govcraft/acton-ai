@@ -124,12 +124,12 @@ mod tests;
 pub(crate) use kept::write_whole;
 
 pub use actor::{
-    BranchKept, ChangeFitted, ChangeLooked, ChangeMerged, ChangePutBack, ChangeTakenOut, DiffRead,
-    FitToBranch, KeepAsBranch, ListWorktrees, LookAtChange, MakeWorktree, MakeWorktreeFrom,
-    MergeChange, MergeSettled, PutChangeBack, ReadDiff, ReadStart, RestWorktree, StartRead,
-    SwapVersions, TakeChangeOut, ThrowAway, ThrownAway, UseWorktree, VersionsSwapped,
-    WorktreeInUse, WorktreeMade, WorktreeRests, Worktrees, WorktreesChanged, WorktreesConfig,
-    WorktreesListed,
+    AgentAnswered, AnswerNoted, BranchKept, ChangeFitted, ChangeLooked, ChangeMerged,
+    ChangePutBack, ChangeTakenOut, DiffRead, FitToBranch, KeepAsBranch, ListWorktrees,
+    LookAtChange, MakeWorktree, MakeWorktreeFrom, MergeChange, MergeSettled, PutChangeBack,
+    ReadDiff, ReadStart, RestWorktree, StartRead, SwapVersions, TakeChangeOut, ThrowAway,
+    ThrownAway, UseWorktree, VersionsSwapped, WorktreeInUse, WorktreeMade, WorktreeRests,
+    Worktrees, WorktreesChanged, WorktreesConfig, WorktreesListed,
 };
 pub use change::{
     BeganWith, Brought, Change, ChangedFile, ComesAfter, FileDiff, Fitted, HowChanged, LeftOut,

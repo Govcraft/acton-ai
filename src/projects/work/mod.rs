@@ -145,7 +145,7 @@ pub use check::{
 pub use earlier::READ_EARLIER_CHANGE_TOOL;
 pub(super) use files::{has_tasks, unless_unfinished};
 pub use files::{UnfinishedTasks, UnreadableTask};
-pub(crate) use fitted::BRANCH_MOVED;
+pub(crate) use fitted::{news as news_of_the_version, BRANCH_MOVED};
 pub use from_task::NotFromTask;
 pub use messages::{
     AnswerCheck, CheckAnswered, CheckCommand, CheckTask, CheckTried, ChecksLooked, EnterProject,

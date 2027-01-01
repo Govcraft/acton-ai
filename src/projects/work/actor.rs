@@ -1387,6 +1387,7 @@ fn begin(actor: &mut Work, number: u32) {
         project_may: model.spend.books.as_ref().map(|(_, id)| id.clone()),
         counted: runtime::sync::watch::Sender::new(None),
         check_by: entry.check_by.subscribe(),
+        fitted: watch::Sender::new(None),
     };
     let config = ActorConfig::for_supervised_child(
         format!("task-{number}-{run}"),

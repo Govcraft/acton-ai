@@ -50,6 +50,9 @@ pub struct Worktree {
     /// The files that differed in the worktree that this one [began
     /// from](super::MakeWorktreeFrom), by their way from the top.
     pub began_with: Vec<PathBuf>,
+    /// Where its change clashed with the branch, when what is there now was
+    /// [fitted to it](super::FitToBranch).
+    pub fitted: Option<Fitted>,
     /// The bytes its files take on disk, with those that git ignores. `None`
     /// when nobody asked.
     pub room: Option<u64>,
@@ -95,6 +98,9 @@ pub struct Change {
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Fitted {
+    /// The commit with what the branch had, as git's marks name that side. No
+    /// other clash has the same one.
+    pub side: String,
     /// The files that clashed. Tell the agent, and the person who looks at
     /// what it made of them.
     pub clashed: Vec<PathBuf>,
@@ -104,6 +110,9 @@ pub struct Fitted {
     /// The first lines of the newest commits that changed them on the branch
     /// since the worktree was made.
     pub commits: Vec<String>,
+    /// Whether an agent that knew of it has [answered](super::AgentAnswered)
+    /// since.
+    pub has_answer: bool,
 }
 
 /// Why a change was not fitted to the branch. It is as it was.
@@ -363,7 +372,9 @@ pub enum NotMerged {
     /// [fitted to the branch](super::FitToBranch).
     Clashes(Vec<PathBuf>),
     /// It was [fitted to the branch](super::FitToBranch), and in these files
-    /// an agent still has to choose between the two sides that git marked.
+    /// an agent still has to choose between the two sides: git's marks are in
+    /// them, or git could mark nothing and no agent has
+    /// [answered](super::AgentAnswered) since.
     StillClashes(Vec<PathBuf>),
     /// It builds on edits in these files that the person has not committed.
     /// It fits once they have, or as [`Edits`](MergeAs::Edits).
@@ -462,7 +473,7 @@ impl std::fmt::Display for NotMerged {
             }
             Self::StillClashes(files) => write!(
                 f,
-                "git's marks for where it clashes with the branch are still in {}",
+                "where it clashes with the branch is not put right yet in {}",
                 names(files)
             ),
             Self::NeedsEditsCommitted(files) => write!(

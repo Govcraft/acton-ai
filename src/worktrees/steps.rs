@@ -579,6 +579,17 @@ impl Steps {
         Ok(())
     }
 
+    /// Notes that an agent which knew of the clash with this `side` has
+    /// answered. Where the worktree has another version by now, nothing is
+    /// noted.
+    pub(super) fn has_answer(&self, id: &WorktreeId, side: &str) -> Result<(), WorktreeError> {
+        let mut about = self.about(id)?;
+        if about.clash.as_mut().is_some_and(|it| it.has_answer(side)) {
+            self.place.save(&about)?;
+        }
+        Ok(())
+    }
+
     /// Takes the files of a worktree that rests away, once git holds what
     /// changed in them. Returns whether they are gone: they stay when some
     /// of them are no part of the change.
@@ -690,6 +701,7 @@ impl Steps {
             too_large: about.too_large.clone(),
             not_copied: about.not_copied.clone(),
             began_with: self.place.began(&about.id).unwrap_or_default().with,
+            fitted: about.clash.as_ref().map(Clash::shown),
             room: None,
         }
     }

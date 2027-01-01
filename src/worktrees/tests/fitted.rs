@@ -17,7 +17,17 @@ impl Running {
         fitted.expect("an answer").result
     }
 
-    async fn swap(&self, tree: &Worktree) -> Result<(), NotFitted> {
+    /// An agent that was told of the clash with this side answers.
+    async fn hears_of(&self, tree: &Worktree, side: &str) {
+        let answered = AgentAnswered {
+            worktree: tree.id.clone(),
+            side: side.to_string(),
+        };
+        let noted = self.worktrees.ask(answered).await;
+        noted.expect("an answer").result.expect("noted");
+    }
+
+    async fn swap(&self, tree: &Worktree) -> Result<Option<Fitted>, NotFitted> {
         let swap = SwapVersions {
             worktree: tree.id.clone(),
             change: self.look(tree).await.expect("looked at").id.clone(),
@@ -151,6 +161,41 @@ async fn a_clash_without_marks_is_named() {
     assert_eq!(fitted.clashed, [Path::new("short.txt")]);
     assert_eq!(fitted.not_marked, fitted.clashed);
     assert_eq!(text(&tree, "short.txt"), "by the agent\n");
+    let clashes = Err(NotMerged::StillClashes(fitted.clashed.clone()));
+    let now = running.look(&tree).await.expect("looked at");
+    assert_eq!(now.fits, clashes, "it undoes what the branch has");
+    running.hears_of(&tree, "0123").await;
+    let now = running.look(&tree).await.expect("looked at");
+    assert_eq!(now.fits, clashes, "that was another clash");
+    running.hears_of(&tree, &fitted.side).await;
+    let now = running.look(&tree).await.expect("looked at");
+    assert!(now.fits.is_ok(), "{:?}", now.fits);
+    // Going back and forth changes nothing about that.
+    assert_eq!(running.swap(&tree).await.expect("gone back"), None);
+    let forth = running.swap(&tree).await.expect("gone forth");
+    assert!(forth.expect("it clashed").has_answer);
+    let now = running.look(&tree).await.expect("looked at");
+    assert!(now.fits.is_ok(), "{:?}", now.fits);
+}
+
+#[tokio::test]
+async fn a_clash_without_marks_is_not_merged_when_the_agent_never_heard_of_it() {
+    let shop = Repository::new();
+    let tree = shop.begin().await;
+    write(&tree.top, "short.txt", "by the agent\n");
+    std::fs::remove_file(shop.top().join("short.txt")).expect("removed");
+    shop.commit("it goes");
+    let mut program = program_at(&shop, &tree, "version coming");
+    // On Unix this is `kill -9`.
+    program.kill().expect("killed");
+    program.wait().expect("gone");
+    let running = Running::over(shop.config()).await;
+    let now = running.look(&tree).await.expect("looked at");
+    let clashes = NotMerged::StillClashes(vec!["short.txt".into()]);
+    assert_eq!(now.fits, Err(clashes));
+    let fitted = now.fitted.as_ref().expect("it was fitted");
+    assert!(!fitted.has_answer);
+    running.hears_of(&tree, &fitted.side).await;
     let now = running.look(&tree).await.expect("looked at");
     assert!(now.fits.is_ok(), "{:?}", now.fits);
 }

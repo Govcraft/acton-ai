@@ -48,6 +48,7 @@ use crate::memory::MemoryTold;
 use crate::prompt::BackgroundTurn;
 use crate::shell::{Shell, ShellOptions};
 use crate::types::ConversationId;
+use crate::worktrees::Fitted;
 use acton_reactive::prelude::*;
 use runtime::sync::watch;
 use std::collections::HashMap;
@@ -530,6 +531,17 @@ impl OpenSession {
     #[must_use]
     pub fn with_memory(mut self, memory: &ActorHandle, told: MemoryTold) -> Self {
         self.companions.memory = Some((memory.clone(), Arc::new(told)));
+        self
+    }
+
+    /// Has the chat's model hear when its copy of the files has another
+    /// version of its change than the one it knows.
+    #[must_use]
+    pub(crate) fn with_versions(
+        mut self,
+        fitted: tokio::sync::watch::Receiver<Option<Fitted>>,
+    ) -> Self {
+        self.companions.fitted = Some(fitted);
         self
     }
 

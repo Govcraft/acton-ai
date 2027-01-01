@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use acton_reactive::prelude::*;
 
+use super::file::ProjectFile;
 use super::folder::{FoundProject, ProjectChangeError, ProjectFolder, ProjectList, SaveProjectTo};
 use super::work::shown_check as shown;
 use crate::agreements::{self, Answer, FileShown};
@@ -85,20 +86,30 @@ impl Request for RemoveProject {
     type Response = ProjectRemoved;
 }
 
-/// Notes that the person agreed to commands that check a project's tasks,
-/// because they typed them: into a form, or on a command line. Send it once
-/// the project is saved, with the commands that are new in it. One that the
-/// file had before may be somebody else's, and the person is asked about it
-/// with [`AnswerCheck`](super::work::AnswerCheck).
+/// Notes that the person agreed to the commands that check a project's tasks,
+/// as far as they typed them: into a form, an editor or on a command line.
+/// Send it each time they saved a project.
+///
+/// - A command that no version had before is theirs, for each folder it is for.
+/// - One that was there before may be somebody else's, also where it is for
+///   more folders now. What they agreed to for one folder holds for a new one
+///   too. About the rest they are asked, with
+///   [`AnswerCheck`](super::work::AnswerCheck).
 ///
 /// No tool a model is given sends this.
 #[acton_message]
 pub struct AgreeToChecks {
     /// The project's file.
     pub file: PathBuf,
-    /// The whole path of each folder, and the command for it, as
-    /// [`ProjectFile::checks_at`](super::ProjectFile::checks_at) has them.
-    pub checks: Vec<(PathBuf, String)>,
+    /// The project as they saved it.
+    pub saved: Box<ProjectFile>,
+    /// What the file said before, in each version that they saw while they
+    /// typed. Empty when all commands in it are theirs: in a project that they
+    /// made, or after they gave them again. Send nothing where they saw a
+    /// version that can't be read: a command may be in it.
+    pub before: Vec<ProjectFile>,
+    /// Their home folder, which `~` in the project stands for.
+    pub home: PathBuf,
     /// Where the answers are kept: the file that the tasks are given with
     /// [`WorkConfig::agreed_in`](super::work::WorkConfig::agreed_in).
     pub kept_in: PathBuf,
@@ -305,14 +316,31 @@ fn do_it(folder: &ProjectFolder, asked: Asked) -> (ProjectList, Said) {
 }
 
 fn agreed(to: &AgreeToChecks) -> Result<(), ProjectChangeError> {
+    let failed = |error: std::io::Error| ProjectChangeError::Failed {
+        path: to.kept_in.clone(),
+        reason: error.to_string(),
+    };
+    let before = to.before.iter().flat_map(|one| one.checks_at(&to.home));
+    let before: Vec<_> = before.collect();
     let now = TimeSource::system().now();
-    for (folder, command) in &to.checks {
-        let is_shown = shown(&to.file, folder, command);
-        let kept = agreements::record_in(&to.kept_in, &is_shown, Answer::Use, now);
-        kept.map_err(|error| ProjectChangeError::Failed {
-            path: to.kept_in.clone(),
-            reason: error.to_string(),
-        })?;
+    for check in to.saved.checks_at(&to.home) {
+        if before.contains(&check) {
+            continue;
+        }
+        let (folder, command) = check;
+        let mut same = before.iter().filter(|(_, had)| *had == command).peekable();
+        let is_typed = same.peek().is_none();
+        let may = is_typed
+            || same.try_fold(false, |may, (had, _)| {
+                let is_shown = shown(&to.file, had, command);
+                let answer = agreements::state_in(&to.kept_in, &is_shown).map_err(failed)?;
+                Ok(may || answer.answer() == Some(Answer::Use))
+            })?;
+        if may {
+            let is_shown = shown(&to.file, &folder, command);
+            let kept = agreements::record_in(&to.kept_in, &is_shown, Answer::Use, now);
+            kept.map_err(failed)?;
+        }
     }
     Ok(())
 }
@@ -338,7 +366,7 @@ mod tests {
     use super::*;
     use crate::actor_host::ActorHost;
     use crate::instructions::LeftOutReason;
-    use crate::projects::{ProjectFile, WhyNoProject};
+    use crate::projects::WhyNoProject;
 
     struct Place {
         _host: ActorHost,
@@ -435,24 +463,49 @@ mod tests {
     struct Heard;
 
     #[tokio::test]
-    async fn what_the_person_typed_is_agreed_to() {
+    async fn only_what_the_person_typed_is_agreed_to() {
         let place = place().await;
-        let (file, folder) = (place.root.join("shop.md"), place.root.join("shop"));
+        let (file, home) = (place.root.join("shop.md"), place.root.clone());
         let kept_in = place.root.join("agreed/files.jsonl");
-        let agree = AgreeToChecks {
-            file: file.clone(),
-            checks: vec![(folder.clone(), "make test".to_string())],
-            kept_in: kept_in.clone(),
+        let project = |check: &str, folders: &[&str]| {
+            let folders = folders.join(", ");
+            let text = format!("---\nfolders: [{folders}]\ncheck: {check}\n---\n");
+            ProjectFile::parse(&text, "shop").expect("a project")
         };
-        let agreed = place.keeper.ask(agree).await.expect("an answer").result;
-        agreed.expect("it is kept");
-        let answer = |command: &str| {
-            let is_shown = shown(&file, &folder, command);
+        let saves = async |saved: ProjectFile, before: &[&ProjectFile]| {
+            let agree = AgreeToChecks {
+                file: file.clone(),
+                saved: Box::new(saved),
+                before: before.iter().copied().cloned().collect(),
+                home: home.clone(),
+                kept_in: kept_in.clone(),
+            };
+            let agreed = place.keeper.ask(agree).await.expect("an answer").result;
+            agreed.expect("it is kept");
+        };
+        let may = |folder: &str, command: &str| {
+            let is_shown = shown(&file, &home.join(folder), command);
             let state = agreements::state_in(&kept_in, &is_shown).expect("read");
-            state.answer()
+            state.answer() == Some(Answer::Use)
         };
-        assert_eq!(answer("make test"), Some(Answer::Use));
-        assert_eq!(answer("make all"), None);
+        // A command of somebody else's stays that when a folder is added.
+        let theirs = project("make theirs", &["~/shop"]);
+        let more = project("make theirs", &["~/shop", "~/web"]);
+        saves(more.clone(), &[&theirs]).await;
+        assert!(!may("shop", "make theirs") && !may("web", "make theirs"));
+        // One for its own folder is typed, and the other is as it was.
+        let mixed = project("{web: make mine, shop: make theirs}", &["~/shop", "~/web"]);
+        saves(mixed, &[&more]).await;
+        assert!(may("web", "make mine") && !may("shop", "make theirs"));
+
+        // What they agreed to goes along to another folder.
+        let mine = project("make mine", &["~/web"]);
+        let wide = project("make mine", &["~/web", "~/api"]);
+        saves(wide.clone(), &[&mine]).await;
+        assert!(may("api", "make mine") && !may("shop", "make mine"));
+        // Nothing was there before, or they gave it again.
+        saves(theirs, &[]).await;
+        assert!(may("shop", "make theirs") && !may("web", "make theirs"));
     }
 
     #[tokio::test]

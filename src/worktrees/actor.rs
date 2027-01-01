@@ -444,12 +444,39 @@ pub struct SwapVersions {
 /// Reply to [`SwapVersions`].
 #[acton_message]
 pub struct VersionsSwapped {
-    /// Why the change is as it was, if it is.
-    pub result: Result<(), NotFitted>,
+    /// Where the change that is there now clashed with the branch, if it was
+    /// fitted to it. Otherwise why the change is as it was.
+    pub result: Result<Option<Fitted>, NotFitted>,
 }
 
 impl Request for SwapVersions {
     type Response = VersionsSwapped;
+}
+
+/// Says that an agent which was told where its change clashed has answered.
+///
+/// Files that git could not mark keep a change from being
+/// [merged](NotMerged::StillClashes) until then: nothing in them says that
+/// they undo what the branch has. Send it after each
+/// [fit](FitToBranch), once the agent is done, and not for an answer that
+/// it was working on before it knew.
+#[acton_message]
+pub struct AgentAnswered {
+    /// Which one.
+    pub worktree: WorktreeId,
+    /// Which clash it was told of: [`Fitted::side`].
+    pub side: String,
+}
+
+/// Reply to [`AgentAnswered`].
+#[acton_message]
+pub struct AnswerNoted {
+    /// Why it is not noted, if it isn't.
+    pub result: Result<(), WorktreeError>,
+}
+
+impl Request for AgentAnswered {
+    type Response = AnswerNoted;
 }
 
 /// Asks which worktrees there are.
@@ -532,6 +559,7 @@ enum Asked {
     PutBack(PutChangeBack, Option<Arc<Out>>),
     Fit(FitToBranch),
     Swap(SwapVersions),
+    Answered(AgentAnswered),
     List(ListWorktrees),
     Tidy,
 }
@@ -552,6 +580,7 @@ enum Said {
     PutBack(ChangePutBack),
     Fitted(ChangeFitted),
     Swapped(VersionsSwapped),
+    Noted(AnswerNoted),
     Listed(WorktreesListed),
     Tidied,
 }
@@ -651,6 +680,10 @@ impl Worktrees {
                 let asked = Asked::Swap(ctx.message().clone());
                 take(actor, asked, Some(ctx.reply_envelope()));
             })
+            .mutate_on_sync::<AgentAnswered>(|actor, ctx| {
+                let asked = Asked::Answered(ctx.message().clone());
+                take(actor, asked, Some(ctx.reply_envelope()));
+            })
             .mutate_on_sync::<ListWorktrees>(|actor, ctx| {
                 let asked = Asked::List(ctx.message().clone());
                 take(actor, asked, Some(ctx.reply_envelope()));
@@ -708,6 +741,7 @@ async fn tell_asker(asker: &OutboundEnvelope, said: Said) {
         Said::PutBack(back) => tell::the_asker(asker, back).await,
         Said::Fitted(fitted) => tell::the_asker(asker, fitted).await,
         Said::Swapped(swapped) => tell::the_asker(asker, swapped).await,
+        Said::Noted(noted) => tell::the_asker(asker, noted).await,
         Said::Listed(listed) => tell::the_asker(asker, listed).await,
         Said::Tidied => {}
     }
@@ -808,6 +842,9 @@ impl Asked {
             }),
             Self::Swap(_) => Said::Swapped(VersionsSwapped {
                 result: Err(NotFitted::Failed(why.into())),
+            }),
+            Self::Answered(_) => Said::Noted(AnswerNoted {
+                result: Err(why.into()),
             }),
             Self::List(_) => Said::Listed(WorktreesListed {
                 result: match why {
@@ -924,6 +961,9 @@ impl WorktreesConfig {
                     Ok(looked) => steps.swap_versions(&looked).await,
                     Err(error) => Err(error.into()),
                 },
+            }),
+            Asked::Answered(AgentAnswered { worktree, side }) => Said::Noted(AnswerNoted {
+                result: steps.has_answer(&worktree, &side),
             }),
             Asked::List(ListWorktrees { with_room }) => Said::Listed(WorktreesListed {
                 result: steps.list(with_room).await,
