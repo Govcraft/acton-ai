@@ -8,6 +8,8 @@
 //! from an MCP server that answers like `bash` or returns a `diff` reads
 //! the same as the built-in one.
 
+use std::path::Path;
+
 use serde_json::Value;
 
 use super::{make_safe, on_one_line};
@@ -19,7 +21,7 @@ use crate::tools::plan::{plan_from_tool_call, UPDATE_PLAN_TOOL};
 /// first. `words` is what an agent is told that is handed a task. `content`
 /// comes last: a file write names its path, and a fact being saved has
 /// nothing else to show.
-const TELLING: [&str; 9] = [
+const TELLING: [&str; 10] = [
     "command",
     "path",
     "file_path",
@@ -27,6 +29,7 @@ const TELLING: [&str; 9] = [
     "expression",
     "url",
     "repository",
+    "title",
     "words",
     "content",
 ];
@@ -101,6 +104,15 @@ pub fn headline(arguments: &Value) -> Headline {
             within: None,
         };
     }
+    // One that is refused, as with a single step, is not for the reader to
+    // decode either.
+    if let Some(title) = first_step(fields) {
+        return Headline {
+            argument: Some("steps".to_string()),
+            text: on_one_line(title),
+            within: None,
+        };
+    }
     TELLING
         .iter()
         // A repository says what a call does only when it stands alone.
@@ -111,6 +123,13 @@ pub fn headline(arguments: &Value) -> Headline {
             text: on_one_line(text),
             within: None,
         })
+}
+
+/// The first step of what looks like a plan and can't be read as one.
+fn first_step(fields: &serde_json::Map<String, Value>) -> Option<&str> {
+    let known = |name: &String| matches!(name.as_str(), "steps" | "note");
+    let steps = fields.get("steps").filter(|_| fields.keys().all(known))?;
+    steps.as_array()?.first()?.get("title")?.as_str()
 }
 
 /// What came of a call that has ended. See [`outcome`].
@@ -222,6 +241,17 @@ pub enum Outcome {
         agent: Option<String>,
         /// How it stood when it was read. `None` when it was handed out.
         state: Option<String>,
+        /// The name of the folder that it works in, when it was handed out in
+        /// a project with several.
+        folder: Option<String>,
+    },
+    /// The model wrote down its steps, or how far it is with them.
+    #[non_exhaustive]
+    Planned {
+        /// How many steps are done.
+        done: usize,
+        /// How many there are.
+        steps: usize,
     },
     /// A project's tasks were listed.
     #[non_exhaustive]
@@ -374,6 +404,13 @@ fn of_fields(arguments: &Value, fields: &serde_json::Map<String, Value>) -> Opti
             content: make_safe(content),
         });
     }
+    let plan = fields.get("plan");
+    if let Some(plan) = plan.and_then(|plan| plan_from_tool_call(UPDATE_PLAN_TOOL, plan)) {
+        return Some(Outcome::Planned {
+            done: plan.completed_count(),
+            steps: plan.step_count(),
+        });
+    }
     let by = text("provider").or_else(|| text("handed_out_by"));
     if let (Some(number), Some(agent), Some(_)) = (number("task"), fields.get("agent"), by) {
         let is_read = fields.contains_key("asked");
@@ -381,6 +418,13 @@ fn of_fields(arguments: &Value, fields: &serde_json::Map<String, Value>) -> Opti
             number,
             agent: agent.as_str().map(on_one_line),
             state: text("state").filter(|_| is_read).map(on_one_line),
+            folder: text("folder").filter(|_| !is_read).map(|folder| {
+                let name = Path::new(folder).file_name();
+                name.map_or_else(
+                    || on_one_line(folder),
+                    |name| on_one_line(&name.to_string_lossy()),
+                )
+            }),
         });
     }
     if let (Some(tasks), Some(_)) = (list("tasks"), text("spent")) {
@@ -485,7 +529,10 @@ mod tests {
 
     #[test]
     fn what_came_of_a_call_about_a_projects_tasks() {
-        let started = json!({ "task": 3, "agent": "tester", "provider": "local", "state": "x" });
+        let started = json!({
+            "task": 3, "agent": "tester", "provider": "local", "state": "x",
+            "folder": "/work/client",
+        });
         let read = json!({
             "task": 3, "agent": null, "handed_out_by": "you", "state": "at work", "asked": "x"
         });
@@ -495,6 +542,7 @@ mod tests {
                 number: 3,
                 agent: Some("tester".to_string()),
                 state: None,
+                folder: Some("client".to_string()),
             }
         );
         assert_eq!(
@@ -503,7 +551,16 @@ mod tests {
                 number: 3,
                 agent: None,
                 state: Some("at work".to_string()),
+                folder: None,
             }
+        );
+        let steps = json!([
+            { "title": "Look", "status": "completed" },
+            { "title": "Write", "status": "in_progress" },
+        ]);
+        assert_eq!(
+            ended(json!({ "plan": { "steps": steps }, "unchanged": false })),
+            Outcome::Planned { done: 1, steps: 2 }
         );
         let tasks = json!({ "tasks": [{ "task": 3 }], "spent": "$1" });
         assert_eq!(ended(tasks), Outcome::Tasks { tasks: 1 });
@@ -556,6 +613,9 @@ mod tests {
         };
         assert_eq!(of(plan("in_progress")), named("steps", "Look"));
         assert_eq!(of(plan("completed")), named("steps", "Write"));
+        // Also when there is only one, which the tool refuses.
+        let one = json!({ "steps": [{ "title": "Look" }] });
+        assert_eq!(of(one), named("steps", "Look"));
         // Nothing stands out, or what would is empty: all of them.
         for arguments in [
             json!({ "foo": 1 }),

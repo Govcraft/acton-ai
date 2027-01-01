@@ -105,7 +105,7 @@ impl Place {
 }
 
 fn starts(words: &str) -> Round {
-    let arguments = json!({ "words": words, "changes_files": true });
+    let arguments = json!({ "words": words, "changes_files": true, "from_task": 0 });
     Round::tool_call("starts", "start_task", arguments)
 }
 

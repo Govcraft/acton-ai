@@ -286,6 +286,7 @@ impl Command<'_> {
         let hand_out = HandOut {
             agent: agent.cloned(),
             words: words.to_string(),
+            title: None,
             writes,
             folder,
             from_task,

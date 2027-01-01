@@ -125,6 +125,7 @@ struct SpentElsewhere(Arc<TaskList>);
 ///     .ask(HandOut {
 ///         agent: Some("builder".to_string()),
 ///         words: "Add streaming percentiles.".to_string(),
+///         title: None,
 ///         writes: true,
 ///         folder: None,
 ///         budget: None,

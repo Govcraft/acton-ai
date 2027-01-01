@@ -44,7 +44,9 @@ impl Lead {
     }
 
     async fn starts(&self, agent: &str, words: &str) -> String {
-        let task = json!({ "agent": agent, "words": words, "changes_files": true });
+        let task = json!({
+            "agent": agent, "words": words, "changes_files": true, "from_task": 0,
+        });
         self.calls("start_task", task).await
     }
 
@@ -165,8 +167,22 @@ async fn it_starts_a_task_and_reads_it_and_can_do_nothing_more() {
     assert!(!machine.shop().join("milk.txt").exists());
     assert_eq!(git(&machine.shop(), &["rev-list", "--count", "HEAD"]), "1");
 
+    // It has to say whether the task needs what the first one changed.
+    let blind = json!({ "words": "Describe the milk.", "changes_files": true });
+    let said = lead.calls("start_task", blind).await;
+    for part in [
+        "Nothing was started",
+        "- task 1: write milk.txt fresh",
+        "0 in `from_task`",
+    ] {
+        assert!(said.contains(part), "{part}: {said}");
+    }
+    assert!(!said.contains("not finished"), "{said}");
+    assert_eq!(app.look().await.tasks.len(), 1);
+
     let odd = json!({
         "agent": "builder", "words": "write tea.txt green", "changes_files": true,
+        "from_task": 0, "title": "Add green tea.\nAnd more",
         "budget": { "tokens": 9_000_000 }, "agreed": true, "by": "the_person",
     });
     let said = lead.calls("start_task", odd).await;
@@ -175,6 +191,11 @@ async fn it_starts_a_task_and_reads_it_and_can_do_nothing_more() {
     }
     let task = app.answered(2).await;
     assert_eq!((task.budget, task.by), (None, HandedOutBy::TheCoordinator));
+    assert_eq!(task.title, "Add green tea.");
+    assert_eq!(
+        task.commit_message(),
+        "Add green tea.\n\nwrite tea.txt green"
+    );
 
     // Once the person has merged it, it is in the folder.
     let change = app.change(1).await.expect("it is read");
@@ -510,5 +531,41 @@ async fn it_has_one_agent_check_what_another_did() {
         .calls("start_task", from("builder", reads, false))
         .await;
     assert!(said.contains("decided about it already"), "{said}");
+    app.ends().await;
+}
+
+#[tokio::test]
+async fn work_that_broke_off_is_named_before_another_task_is_started() {
+    let machine = Machine::new();
+    let app = machine
+        .app(|project| {
+            project.budget = tokens(1_000_000);
+            project.task_budget = tokens(1_000);
+        })
+        .await;
+    let lead = Lead::of(&app).await;
+    lead.starts("builder", "spend 1200").await;
+    app.answered(1).await;
+    // It changed nothing, so there is nothing that another one would miss.
+    let more = json!({ "agent": "builder", "words": "spend 1100", "changes_files": true });
+    let said = lead.calls("start_task", more.clone()).await;
+    assert!(said.contains(r#""task":2"#), "{said}");
+    assert!(!said.contains("does_not_see"), "{said}");
+    app.answered(2).await;
+
+    app.follow_up(1, "spend 10").await.expect("it is told");
+    app.failed(1).await;
+    let said = lead.calls("start_task", more).await;
+    for part in [
+        "Nothing was started",
+        "- task 1: spend 1200 (failed",
+        "`tell_task`",
+    ] {
+        assert!(said.contains(part), "{part}: {said}");
+    }
+    assert!(!said.contains("task 2"), "{said}");
+    let said = lead.starts("builder", "one").await;
+    assert!(said.contains(r#""task":3"#), "{said}");
+    app.answered(3).await;
     app.ends().await;
 }

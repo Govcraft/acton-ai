@@ -83,6 +83,7 @@ pub(super) async fn who_coordinates(
     let asked = HandOut {
         agent: project.coordinator.clone(),
         words: String::new(),
+        title: None,
         writes: false,
         folder: None,
         from_task: None,
@@ -195,11 +196,16 @@ pub(super) async fn hand_out(
     let secrets = how.ai.secrets().await;
     let words = secrets.taken_out_of(&asked.words);
     let words = words.unwrap_or(asked.words);
+    let title = asked.title.map(|title| {
+        let clean = secrets.taken_out_of(&title);
+        title_of(&clean.unwrap_or(title))
+    });
+    let title = title.filter(|title| !title.is_empty());
     let made_at = how.time.now().as_utc().timestamp();
     let task = Task {
         id: ProjectTaskId::new(),
         number: 0,
-        title: title_of(&words),
+        title: title.unwrap_or_else(|| title_of(&words)),
         words,
         agent: asked.agent,
         by,

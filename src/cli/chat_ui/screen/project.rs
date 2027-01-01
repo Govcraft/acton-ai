@@ -11,7 +11,7 @@ use crate::accounting::Allowance;
 use crate::approval::make_safe;
 use crate::cli::chat_ui::project::{safety, CallOfTask, ForProject, ProjectNow};
 use crate::cli::chat_ui::slash::{self, Place, SlashAction};
-use crate::cli::chat_ui::{question, usd};
+use crate::cli::chat_ui::{grouped, question, usd};
 use crate::cli::projects::{folder_in, parse_limit, used_up_in_the_chat};
 use crate::projects::work::coordinator::{AskedStart, StartAnswer, WhyAsked};
 use crate::projects::work::{ProjectView, TaskNow, TaskStage, TaskView};
@@ -442,11 +442,27 @@ impl Screen {
             SlashAction::Tasks(words) => ForProject::Task(words.to_string()),
             SlashAction::Limit("") => {
                 let now = self.project.now.as_ref();
-                let used = now.and_then(|now| spent(&now.view));
-                let used = used.unwrap_or_else(|| "nothing, no limit".to_string());
+                let spending = now.map(|now| now.view.spending);
+                let spending = spending.unwrap_or_default();
+                let used = match now.and_then(|now| spent(&now.view)) {
+                    Some(used) => used,
+                    None if spending.tokens > 0 => {
+                        format!("{} tokens, no limit", super::count(spending.tokens))
+                    }
+                    None => "nothing, no limit".to_string(),
+                };
+                // Dollars limit nothing where the models have no price.
+                let has_price = spending.microusd > 0 || spending.tokens == 0;
+                let example = if has_price {
+                    "/limit 10 lets them cost $10".to_string()
+                } else {
+                    let most = (spending.tokens * 2).div_ceil(100_000) * 100_000;
+                    let most = grouped(most);
+                    format!("/limit {most} tokens lets them use as many")
+                };
                 self.show_message(text);
                 self.say(vec![Line::dim(format!(
-                    "  All tasks together used {used}. /limit 10 lets them cost $10."
+                    "  All tasks together used {used}. {example}."
                 ))]);
                 return true;
             }
@@ -769,6 +785,8 @@ mod tests {
             wants.is_empty() && said.contains("used 1.1k of 1.0k tokens"),
             "{said}"
         );
+        // Its model has no price, so a limit in dollars would hold nothing.
+        assert!(said.contains("/limit 100,000 tokens lets"), "{said}");
         type_text(&mut chat.screen, "/limit much", chat.now);
         chat.now += Duration::from_secs(1);
         chat.screen.key(press(KeyCode::Enter), chat.now);
