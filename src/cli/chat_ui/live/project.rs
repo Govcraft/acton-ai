@@ -19,7 +19,9 @@ use super::telling::Sources;
 use super::{refused, Say};
 use crate::cli::projects::limit;
 use crate::projects::work::coordinator::{AnswerStart, StopAll};
-use crate::projects::work::{ProjectView, StopTask, TaskNow, TaskRuns, WatchTasks};
+use crate::projects::work::{
+    ProjectView, PutOffTasks, StartTask, StopTask, TaskNow, TaskRuns, WatchTasks,
+};
 use crate::session::view::View;
 
 /// How the project stands now.
@@ -152,6 +154,25 @@ pub(super) async fn does(side: &ProjectSide, screen: &ActorHandle, wanted: ForPr
             }
             // It goes to the task's own chat.
             ForProject::AnswerCall { .. } => Vec::new(),
+            ForProject::GoOn { tasks, go: false } => {
+                match side.desk.ask(PutOffTasks { tasks }).await {
+                    Ok(_) => Vec::new(),
+                    Err(why) => vec![refused(why.to_string())],
+                }
+            }
+            ForProject::GoOn { tasks, go: true } => {
+                let mut lines = Vec::new();
+                for number in tasks {
+                    let started = side.desk.ask(StartTask { number }).await;
+                    let started = started.map_err(|why| why.to_string());
+                    let started =
+                        started.and_then(|started| started.result.map_err(|why| why.to_string()));
+                    if let Err(why) = started {
+                        lines.push(refused(format!("Task {number}: {why}")));
+                    }
+                }
+                lines
+            }
             ForProject::Limit(most) => match side.desk.limit(most).await {
                 Ok(found) => {
                     let most = limit(found.project.budget).unwrap_or_default();

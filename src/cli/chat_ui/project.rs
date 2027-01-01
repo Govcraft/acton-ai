@@ -86,6 +86,8 @@ pub(crate) enum ForProject {
         /// What they wrote with a no.
         words: Option<String>,
     },
+    /// These tasks go on that broke off, or stay as they are.
+    GoOn { tasks: Vec<u32>, go: bool },
     /// All tasks together may use so much from now on. What isn't named stays
     /// as it is.
     Limit(Allowance),

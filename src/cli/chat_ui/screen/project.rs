@@ -1,7 +1,11 @@
 //! The project beside its coordinator's chat: how its tasks stand, and the
 //! questions about them.
 
+mod going_on;
+
 use std::time::Instant;
+
+use going_on::GoingOn;
 
 use super::{
     push_say_why, saying_row, truncate, About, Answer, Asking, Block, Choice, Composer, Effect,
@@ -38,13 +42,19 @@ pub(super) struct Project {
     used_up: Option<Allowance>,
     /// When the person was told that agents stop when they leave.
     warned: Option<Instant>,
+    going_on: GoingOn,
 }
 
 /// What a question is, for those who wait for its answer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Asks {
     Start(StartQuestionId),
-    Call { task: u32, ticket: u64 },
+    Call {
+        task: u32,
+        ticket: u64,
+    },
+    /// Whether these go on, which broke off.
+    GoOn(Vec<u32>),
 }
 
 impl Asks {
@@ -55,6 +65,7 @@ impl Asks {
                 let mut calls = now.calls.iter();
                 calls.any(|open| open.task == *task && open.call.ticket == *ticket)
             }
+            Self::GoOn(tasks) => going_on::waiting(&now.view).any(|one| tasks.contains(&one)),
         }
     }
 }
@@ -190,6 +201,13 @@ impl Screen {
             };
             if let Some(ticket) = self.is_new(asks) {
                 self.asked_by_a_task(ticket, of, at);
+                new.push(ticket);
+            }
+        }
+        let broke_off = self.looks_at_what_broke_off(&now.view);
+        if !broke_off.is_empty() {
+            if let Some(ticket) = self.is_new(Asks::GoOn(broke_off.clone())) {
+                self.asked_to_go_on(ticket, &broke_off, &now.view, at);
                 new.push(ticket);
             }
         }
@@ -410,7 +428,7 @@ impl Screen {
                 answer,
                 words,
             },
-            None => return,
+            Some(Asks::GoOn(_)) | None => return,
         };
         self.effects.push(Effect::Heard(asking.ticket));
         self.effects.push(Effect::Project(wanted));
@@ -539,6 +557,14 @@ pub(super) fn row(asking: &Asking, room: usize) -> Line {
             keys.push(("n", " no"));
             (" Allow ", keys)
         }
+        About::GoOn { .. } => {
+            let keys = vec![
+                ("y", " yes   "),
+                ("n", " leave as is   "),
+                ("esc", " ask me next time"),
+            ];
+            (" Go on with ", keys)
+        }
         _ => (" Allow ", Vec::new()),
     };
     let named = match asking.about {
@@ -558,7 +584,8 @@ pub(super) fn row(asking: &Asking, room: usize) -> Line {
             let said = match choice {
                 Choice::Answer(Answer::Yes) => "yes",
                 Choice::Answer(Answer::Always) => "always in this task",
-                Choice::Answer(Answer::No) | Choice::Later => "no",
+                Choice::Later => "next time",
+                Choice::Answer(Answer::No) => "no",
             };
             row.push(Tone::Accent, said);
         }
@@ -567,7 +594,9 @@ pub(super) fn row(asking: &Asking, room: usize) -> Line {
                 row.push(Tone::Accent, key);
                 row.push(Tone::Plain, does);
             }
-            push_say_why(&mut row, room);
+            if !matches!(asking.about, About::GoOn { .. }) {
+                push_say_why(&mut row, room);
+            }
         }
     }
     row
@@ -580,7 +609,7 @@ mod tests {
 
     use super::super::tests::{asked_call, press, printed, screen, shown, type_text};
     use super::*;
-    use crate::projects::work::ProjectView;
+    use crate::projects::work::{ProjectView, WhyNot};
     use crate::types::TurnId;
 
     /// The chat with the coordinator, and a clock that the person's keys go
@@ -844,19 +873,12 @@ mod tests {
         assert!(printed.contains("/task merge 1"), "{printed}");
     }
 
-    #[test]
-    fn whoever_leaves_hears_that_agents_stop() {
-        let mut chat = Chat::new();
-        let left = |chat: &mut Chat| {
-            let leaves = KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL);
-            chat.screen.key(leaves, chat.now);
-            let effects = chat.screen.take_effects();
-            effects.iter().any(|effect| matches!(effect, Effect::Quit))
-        };
-        let task = serde_json::json!({
+    /// A task as its file says, with what else there is in it.
+    fn task(number: u32, more: &serde_json::Value) -> TaskView {
+        let mut task = serde_json::json!({
             "id": crate::types::ProjectTaskId::new(),
-            "number": 1,
-            "title": "Add tea",
+            "number": number,
+            "title": format!("Add tea {number}"),
             "words": "Add tea.",
             "agent": null,
             "provider": "hosted",
@@ -869,17 +891,139 @@ mod tests {
             "stage": "working",
             "revision": 0,
         });
+        for (key, value) in more.as_object().into_iter().flatten() {
+            task[key] = value.clone();
+        }
         let task: crate::projects::work::Task = serde_json::from_value(task).expect("a task");
+        TaskView {
+            task: std::sync::Arc::new(task),
+            now: TaskNow::Working,
+            runs: None,
+            why_not: None,
+            chat_is_gone: false,
+            spending: crate::projects::work::Spending::default(),
+        }
+    }
+
+    /// One that broke off and waits for the person.
+    fn broke_off(number: u32, why: WhyNot) -> TaskView {
+        let more = serde_json::json!({ "stage": "broken_off", "ended_by": "died" });
+        TaskView {
+            now: TaskNow::AtRest,
+            why_not: Some(why),
+            ..task(number, &more)
+        }
+    }
+
+    fn stands(chat: &mut Chat, tasks: &[TaskView]) -> usize {
         let view = ProjectView {
-            tasks: [TaskView {
-                task: std::sync::Arc::new(task),
-                now: TaskNow::Working,
-                runs: None,
-                why_not: None,
-                chat_is_gone: false,
-                spending: crate::projects::work::Spending::default(),
-            }]
-            .into(),
+            tasks: tasks.into(),
+            ..ProjectView::default()
+        };
+        let calls = Vec::new();
+        let new = chat.screen.project_is(ProjectNow { view, calls }, chat.now);
+        chat.wait();
+        new.len()
+    }
+
+    #[test]
+    fn one_question_asks_about_all_that_broke_off() {
+        let tasks = [
+            broke_off(1, WhyNot::TheyLeft),
+            broke_off(2, WhyNot::NoBudget),
+            broke_off(3, WhyNot::UsedUp),
+        ];
+        let mut chat = Chat::new();
+        assert_eq!(stands(&mut chat, &tasks), 1);
+        assert_eq!(stands(&mut chat, &tasks), 0);
+        let (_, printed) = chat.wants();
+        for said in [
+            "2 tasks broke off",
+            "Task 1  Add tea 1  stopped when you left",
+            "Task 2  Add tea 2  the program ended, and the project has no limit",
+            "Task 3 broke off and waits for a higher limit of its own. /task limit 3 sets one",
+        ] {
+            assert_eq!(printed.matches(said).count(), 1, "{said}: {printed}");
+        }
+        assert!(
+            chat.shows().contains("Go on with 2 tasks?"),
+            "{}",
+            chat.shows()
+        );
+        // A no takes no words: nobody would read them.
+        chat.key(KeyCode::Tab);
+        // One of them began meanwhile.
+        let more = serde_json::json!({});
+        assert_eq!(stands(&mut chat, &[task(1, &more), tasks[1].clone()]), 0);
+        chat.key(KeyCode::Char('y'));
+        let yes = ForProject::GoOn {
+            tasks: vec![2],
+            go: true,
+        };
+        assert_eq!(chat.wants().0, [yes]);
+        // One that could not says why, and nobody is asked in a circle.
+        assert_eq!(stands(&mut chat, &[task(2, &more)]), 0);
+        let why = crate::projects::work::TaskError::NoSuchTask;
+        let trouble = broke_off(2, WhyNot::Trouble(Box::new(why)));
+        assert_eq!(stands(&mut chat, std::slice::from_ref(&trouble)), 0);
+        assert!(chat.wants().1.contains("Task 2 can't go on: "));
+        assert_eq!(stands(&mut chat, &[trouble]), 0);
+        assert!(!chat.wants().1.contains("can't go on"));
+    }
+
+    #[test]
+    fn tasks_that_broke_off_are_left_or_asked_about_another_time() {
+        let tasks = [broke_off(1, WhyNot::TheyLeft)];
+        let mut chat = Chat::new();
+        stands(&mut chat, &tasks);
+        chat.key(KeyCode::Char('n'));
+        let (wants, printed) = chat.wants();
+        let no = ForProject::GoOn {
+            tasks: vec![1],
+            go: false,
+        };
+        assert_eq!(wants, [no]);
+        assert!(printed.contains("/task start has it go on"), "{printed}");
+
+        let mut chat = Chat::new();
+        stands(&mut chat, &tasks);
+        chat.key(KeyCode::Esc);
+        let (wants, printed) = chat.wants();
+        assert!(wants.is_empty(), "{wants:?}");
+        assert!(printed.contains("asked again next time"), "{printed}");
+        assert!(!chat.shows().contains("Go on with"), "{}", chat.shows());
+        assert_eq!(stands(&mut chat, &tasks), 0);
+    }
+
+    #[test]
+    fn tasks_that_go_on_together_are_said_in_one_line() {
+        let more = serde_json::json!({ "went_on": true });
+        let starting = TaskView {
+            now: TaskNow::Starting,
+            ..broke_off(2, WhyNot::TheyLeft)
+        };
+        let mut chat = Chat::new();
+        stands(&mut chat, &[task(1, &more), starting]);
+        assert!(!chat.wants().1.contains("when the program ended"));
+        for _ in 0..2 {
+            stands(&mut chat, &[task(1, &more), task(2, &more)]);
+        }
+        let (_, printed) = chat.wants();
+        let said = "Tasks 1 and 2 go on where they were when the program ended.";
+        assert_eq!(printed.matches(said).count(), 1, "{printed}");
+    }
+
+    #[test]
+    fn whoever_leaves_hears_that_agents_stop() {
+        let mut chat = Chat::new();
+        let left = |chat: &mut Chat| {
+            let leaves = KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL);
+            chat.screen.key(leaves, chat.now);
+            let effects = chat.screen.take_effects();
+            effects.iter().any(|effect| matches!(effect, Effect::Quit))
+        };
+        let view = ProjectView {
+            tasks: [task(1, &serde_json::json!({}))].into(),
             ..ProjectView::default()
         };
         let calls = Vec::new();
