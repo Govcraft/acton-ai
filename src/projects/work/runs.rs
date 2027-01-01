@@ -11,6 +11,7 @@ use runtime::sync::watch;
 
 use super::coordinator::{self, CoordinatorTools};
 use super::files::{ChangeTask, Changed, TaskKept};
+use super::from_task::{self, Source};
 use super::steps::Doer;
 use super::task::{Task, TaskStage, COORDINATOR};
 use super::{TaskError, TaskNow};
@@ -977,7 +978,8 @@ impl Setup {
         mut opened: OpenedChat,
         started: &mut Option<ActonAI>,
     ) -> Result<TaskRuns, TaskError> {
-        let has_own_folder = task.writes && !self.in_folder;
+        // One that looks at another's change has a copy with that.
+        let has_own_folder = task.writes && !self.in_folder || task.from_task.is_some();
         let found = self.how.folders_of(&self.project).await;
         // A task goes on in a folder that the project doesn't name any more.
         let gone = found.iter().find(|one| one.path == task.folder);
@@ -988,9 +990,11 @@ impl Setup {
         let others = others.filter(|one| !one.is_at(&task.folder));
         let others: Vec<PathBuf> = others.map(|one| one.path.clone()).collect();
         let mut lost_files = false;
+        let mut began_with = Vec::new();
         let folder = if has_own_folder {
             let worktree = self.worktree(task).await?;
             lost_files = worktree.lost_files;
+            began_with = worktree.began_with;
             if task.worktree.as_ref() != Some(&worktree.id) {
                 *task = self.keep(Changed::Worktree(worktree.id)).await?;
             }
@@ -1038,6 +1042,9 @@ impl Setup {
         let mut runtime = ai.runtime().clone();
         let conversation = opened.conversation(&ai);
         let mut system = self.system(task, has_own_folder, &others);
+        if let Some(from) = task.from_task {
+            system.push_str(&from_task::told(from, &began_with, task.writes));
+        }
         let mut sources = Vec::new();
         if matches!(self.how.instructions, Instructs::Unasked) {
             // Those of the person's own folder, as where they are asked.
@@ -1148,6 +1155,10 @@ impl Setup {
             let used = self.worktrees.ask_with_timeout(take, GIT_LIMIT).await;
             return used.map_err(gone)?.result.map_err(TaskError::Worktree);
         }
+        if let Some(from) = task.from_task {
+            let source = Source::found(&self.files, &self.worktrees, from).await?;
+            return source.worktree_for(task).await;
+        }
         let make = MakeWorktree { made_for };
         let made = self.worktrees.ask_with_timeout(make, GIT_LIMIT).await;
         made.map_err(gone)?.result.map_err(TaskError::NotMade)
@@ -1234,7 +1245,7 @@ impl Setup {
             if !others.is_empty() {
                 system.push_str(&coordinator::of_folders(&task.folder, others));
             }
-        } else if has_own_folder {
+        } else if has_own_folder && task.writes {
             system.push_str(
                 "\n\nThe folder you work in is a copy of the project that is yours alone. \
                  Change files there directly. It doesn't have what other tasks changed \

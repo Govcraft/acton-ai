@@ -17,7 +17,8 @@ use serde_json::{json, Value};
 
 pub(super) use self::typed::does;
 use self::words::{
-    after, amount, changed, diff_line, left, listed, not_done, not_fitting, row, settled, shown,
+    after, amount, began, changed, diff_line, kept_by, left, listed, not_done, not_fitting, row,
+    settled, shown,
 };
 use super::chat::{answer_in, until_answered, Arriving};
 use crate::accounting::{dollars_to_microusd, Allowance};
@@ -120,6 +121,10 @@ pub enum TaskCommand {
         /// Have it look only: it gets no tool that changes files.
         #[arg(long)]
         read_only: bool,
+        /// Begin with what this task changed, before you merge that: to have
+        /// it checked, or gone on with.
+        #[arg(long, value_name = "TASK")]
+        from: Option<u32>,
         #[command(flatten)]
         budget: Budget,
     },
@@ -258,6 +263,7 @@ impl Command<'_> {
         words: &str,
         agent: Option<&String>,
         writes: bool,
+        from_task: Option<u32>,
         budget: &Budget,
     ) -> Result<Task, CliError> {
         let now = self.desk.project_now().await?;
@@ -266,6 +272,7 @@ impl Command<'_> {
             words: words.to_string(),
             writes,
             folder: None,
+            from_task,
             budget: budget.over(now.project.task_budget),
         };
         let handed = self.desk.ask(hand_out).await?.result;
@@ -280,9 +287,10 @@ impl Command<'_> {
                 words,
                 agent,
                 read_only,
+                from,
                 budget,
             } => {
-                let task = self.hand_out(words, agent.as_ref(), !read_only, budget);
+                let task = self.hand_out(words, agent.as_ref(), !read_only, *from, budget);
                 let task = task.await?;
                 self.aside(&format!("This is task {}.", task.number))?;
                 self.wait_for(task.number, ended).await
@@ -583,6 +591,9 @@ impl Command<'_> {
         let Some(onto) = change.goes_to(&how).map(str::to_string) else {
             return Err(CliError::request(not_fitting(number, &change)));
         };
+        for line in began(&change) {
+            self.output.status(&line)?;
+        }
         self.about_what_is_left(&change)?;
         if !as_edits && change.wants_signing {
             self.output.status(
@@ -604,6 +615,10 @@ impl Command<'_> {
                 Err(TaskError::NoWorktree) => "It has no worktree of its own.".to_string(),
                 Err(why) => format!("What it changed can't be looked at: {why}"),
             };
+            let goes = match self.left_to_others(number).await? {
+                Some(others) => format!("{goes}\n{others}"),
+                None => goes,
+            };
             return Err(CliError::request(format!(
                 "refusing to throw away task {number} ({}) without --force. {goes}",
                 make_safe(&view.task.title)
@@ -611,6 +626,15 @@ impl Command<'_> {
         }
         let change = looked.ok().map(|change| change.id.clone());
         self.settle(number, Settle::ThrowAway { change }).await
+    }
+
+    /// What becomes of the tasks that began with the change of this one when
+    /// it is thrown away.
+    async fn left_to_others(&self, number: u32) -> Result<Option<String>, CliError> {
+        let view = self.desk.ask(WatchTasks).await?.view;
+        let view = view.borrow();
+        let others = view.come_after(number).map(|one| one.task.number);
+        Ok(kept_by(&others.collect::<Vec<_>>()))
     }
 
     /// Does what the person decided, and says what became of the task.
@@ -726,7 +750,7 @@ impl Command<'_> {
 
     /// What the task changed so far, and what can be done with it.
     fn about_the_change(&self, number: u32, change: &Change) -> Result<(), CliError> {
-        for line in changed(&change.files) {
+        for line in changed(&change.files).into_iter().chain(began(change)) {
             self.aside(&line)?;
         }
         if let Some(next) = after(number, change) {
@@ -799,6 +823,7 @@ pub(super) fn told(view: &TaskView) -> Value {
         "agent": task.agent,
         "provider": task.provider,
         "read_only": !task.writes,
+        "from_task": task.from_task,
         "chat": task.chat,
         "used_usd": dollars(spending.microusd),
         "used_tokens": spending.tokens,
@@ -831,5 +856,7 @@ fn told_change(change: &Change) -> Value {
         "merges_into": fits.ok().map(|into| &into.branch),
         "why_not": fits.err().map(ToString::to_string),
         "left_out": left(change).collect::<Vec<_>>(),
+        "comes_after": change.after.as_ref().map(|after| &after.made_for),
+        "brings": change.brings.iter().map(|one| &one.made_for).collect::<Vec<_>>(),
     })
 }

@@ -439,6 +439,7 @@ pub(super) mod tests {
             provider: "local".to_string(),
             writes: true,
             folder: PathBuf::from("/work/shop"),
+            from_task: None,
             worktree: None,
             chat: "shop".to_string(),
             conversation: None,

@@ -13,6 +13,7 @@ use acton_reactive::prelude::*;
 use super::actor::{no_answer, Found, HasWorktrees};
 use super::coordinator::OWN;
 use super::files::{AddTask, ChangeTask, Changed, KeepCoordinator, ReadTasks, TaskKept};
+use super::from_task::Source;
 use super::runs::{release, GIT_LIMIT};
 use super::task::{title_of, Task, TaskStage, COORDINATOR};
 use super::{HandOut, HandedOutBy, Settle, TaskError, WorkConfig};
@@ -76,6 +77,7 @@ pub(super) async fn who_coordinates(
         words: String::new(),
         writes: false,
         folder: None,
+        from_task: None,
         budget: Some(Allowance::default()),
     };
     let mut doer = who_answers(how, project, &asked, |_| true).await?;
@@ -146,6 +148,7 @@ pub(super) async fn coordinator(
         provider: doer.provider.clone(),
         writes: false,
         folder,
+        from_task: None,
         worktree: None,
         conversation: None,
         budget: None,
@@ -163,15 +166,18 @@ pub(super) async fn coordinator(
     Ok(Coordinates { task, doer })
 }
 
-/// Keeps a task that `doer` does.
+/// Keeps a task that `doer` does. What it begins with from another task is
+/// taken now, and not when there is a place for it.
 pub(super) async fn hand_out(
     how: &WorkConfig,
     files: &ActorHandle,
     project: &FoundProject,
     (asked, by): (HandOut, HandedOutBy),
     doer: Doer,
+    from: Option<&Source>,
 ) -> Result<(Task, Option<ChosenAgent>), TaskError> {
-    let folder = how.folder_for(&project.project, asked.folder).await?;
+    let folder = how.folder_from(&project.project, asked.folder, from);
+    let folder = folder.await?;
     let Doer { agent, provider } = doer;
     let secrets = how.ai.secrets().await;
     let words = secrets.taken_out_of(&asked.words);
@@ -187,6 +193,7 @@ pub(super) async fn hand_out(
         provider,
         writes: asked.writes,
         folder,
+        from_task: asked.from_task,
         worktree: None,
         chat: project.key.clone(),
         conversation: None,
@@ -202,7 +209,20 @@ pub(super) async fn hand_out(
     let kept = kept.map_err(|error| TaskError::NotKept {
         why: error.to_string(),
     })?;
-    Ok((kept.result?, agent))
+    let task = kept.result?;
+    let Some(from) = from else {
+        return Ok((task, agent));
+    };
+    let worktree = match from.worktree_for(&task).await {
+        Ok(worktree) => worktree,
+        Err(why) => {
+            // It is tried once more when the task begins, and says so then.
+            tracing::warn!(%why, number = task.number, "a task has no files yet");
+            return Ok((task, agent));
+        }
+    };
+    let task = change(files, task.number, Changed::Worktree(worktree.id)).await?;
+    Ok((task, agent))
 }
 
 impl WorkConfig {

@@ -13,6 +13,7 @@
 //! | The person or the application wants to | Send |
 //! | --- | --- |
 //! | have a worktree for an agent | [`MakeWorktree`] |
+//! | have one that begins with what is in another one | [`MakeWorktreeFrom`] |
 //! | say that nobody works in it, or somebody again | [`RestWorktree`], [`UseWorktree`] |
 //! | see what changed, and whether it could be merged | [`LookAtChange`], [`ReadDiff`] |
 //! | bring the change to their folder | [`MergeChange`] |
@@ -72,6 +73,7 @@
 
 mod actor;
 mod change;
+mod from;
 mod git;
 mod kept;
 mod merge;
@@ -83,11 +85,11 @@ pub(crate) use kept::write_whole;
 
 pub use actor::{
     BranchKept, ChangeLooked, ChangeMerged, DiffRead, KeepAsBranch, ListWorktrees, LookAtChange,
-    MakeWorktree, MergeChange, MergeSettled, ReadDiff, RestWorktree, ThrowAway, ThrownAway,
-    UseWorktree, WorktreeInUse, WorktreeMade, WorktreeRests, Worktrees, WorktreesChanged,
-    WorktreesConfig, WorktreesListed,
+    MakeWorktree, MakeWorktreeFrom, MergeChange, MergeSettled, ReadDiff, RestWorktree, ThrowAway,
+    ThrownAway, UseWorktree, WorktreeInUse, WorktreeMade, WorktreeRests, Worktrees,
+    WorktreesChanged, WorktreesConfig, WorktreesListed,
 };
 pub use change::{
-    Change, ChangedFile, FileDiff, HowChanged, LeftOut, MergeAs, Merged, MergesInto, NotKept,
-    NotMade, NotMerged, Worktree, WorktreeError,
+    Brought, Change, ChangedFile, ComesAfter, FileDiff, HowChanged, LeftOut, MergeAs, Merged,
+    MergesInto, NotKept, NotMade, NotMerged, Worktree, WorktreeError,
 };

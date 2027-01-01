@@ -4,11 +4,11 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use super::change::{
-    moment, Change, ChangedFile, FileDiff, HowChanged, LeftOut, NotMade, NotMerged, Worktree,
-    WorktreeError,
+    moment, Change, ChangedFile, ComesAfter, FileDiff, HowChanged, LeftOut, NotMade, NotMerged,
+    Worktree, WorktreeError,
 };
 use super::git::{as_git_reads, is_too_old, parts, path_of, Checkout, GitFailed};
-use super::kept::{write_whole, About, Place};
+use super::kept::{write_whole, About, Began, Place};
 use crate::types::{ChangeId, WorktreeId};
 
 /// The file that names what git ignores and a worktree gets all the same.
@@ -60,6 +60,8 @@ pub(super) struct Looked {
     pub(super) change: String,
     pub(super) id: ChangeId,
     pub(super) left_out: Vec<LeftOut>,
+    /// What it has of others.
+    pub(super) began: Began,
 }
 
 impl Steps {
@@ -119,13 +121,43 @@ impl Steps {
         }
         self.no_filter_is_missed().await?;
 
-        let mut about = About {
+        let branch = self.branch().await?;
+        let mut about = self.new_one(made_for, branch, head.clone(), now);
+        self.place.save(&about)?;
+        let filled = self.fill(&mut about, &head).await;
+        self.is_made(about, filled).await
+    }
+
+    /// Hands a new worktree out, or takes away what there is of it.
+    pub(super) async fn is_made(
+        &self,
+        mut about: About,
+        filled: Result<(), NotMade>,
+    ) -> Result<Worktree, NotMade> {
+        let Err(why) = filled else {
+            return Ok(self.shown(&about));
+        };
+        if let Err(error) = self.away(&mut about).await {
+            tracing::warn!(id = %about.id, %error, "part of a worktree was left behind");
+        }
+        Err(why)
+    }
+
+    /// What is known of a worktree that is about to be made.
+    pub(super) fn new_one(
+        &self,
+        made_for: String,
+        branch: Option<String>,
+        head: String,
+        now: u64,
+    ) -> About {
+        About {
             id: WorktreeId::new(),
             made_for,
             top: self.theirs.top.clone(),
             inside: self.inside.clone(),
-            branch: self.branch().await?,
-            head: head.clone(),
+            branch,
+            head,
             made_at: now,
             start: None,
             change: None,
@@ -138,16 +170,6 @@ impl Steps {
             lost_files: false,
             rests_since: None,
             goes: false,
-        };
-        self.place.save(&about)?;
-        match self.fill(&mut about, &head).await {
-            Ok(()) => Ok(self.shown(&about)),
-            Err(why) => {
-                if let Err(error) = self.away(&mut about).await {
-                    tracing::warn!(id = %about.id, %error, "part of a worktree was left behind");
-                }
-                Err(why)
-            }
         }
     }
 
@@ -165,7 +187,23 @@ impl Steps {
             let message = "Uncommitted files, as an agent found them";
             commit(&self.theirs, &tree, head, message).await?
         };
+        self.fill_with(about, start, left_out).await
+    }
+
+    /// Puts the files of `start` in a new worktree. `left_out` was beside
+    /// them and isn't among them.
+    pub(super) async fn fill_with(
+        &self,
+        about: &mut About,
+        start: String,
+        left_out: Vec<LeftOut>,
+    ) -> Result<(), NotMade> {
         let mut empty = self.repositories_in(&start).await?;
+        for path in std::mem::take(&mut about.empty) {
+            if !empty.contains(&path) {
+                empty.push(path);
+            }
+        }
         self.check_out(about, &start).await?;
         about.not_copied = self.copy_included(&self.place.files(&about.id)).await?;
         for left in left_out {
@@ -279,7 +317,7 @@ impl Steps {
     }
 
     /// Whether the worktree has its files, all of them.
-    fn has_files(&self, about: &About) -> bool {
+    pub(super) fn has_files(&self, about: &About) -> bool {
         !about.is_partial && self.place.files(&about.id).is_dir()
     }
 
@@ -306,7 +344,7 @@ impl Steps {
 
     /// Finds what is in the worktree now, and has git hold on to it.
     pub(super) async fn look(&self, id: &WorktreeId) -> Result<Looked, WorktreeError> {
-        let mut about = self.about(id)?;
+        let (mut about, began) = self.in_order(id).await?;
         let Some(start) = about.start.clone() else {
             return Err(WorktreeError::NoSuchWorktree);
         };
@@ -348,12 +386,13 @@ impl Steps {
             start,
             change,
             left_out,
+            began,
         })
     }
 
     /// The files in the worktree as a tree of git's, and what is new there
     /// and not in it.
-    async fn agents_files(
+    pub(super) async fn agents_files(
         &self,
         about: &About,
         start: &str,
@@ -477,6 +516,14 @@ impl Steps {
             Ok(into) => Some(into.branch.clone()),
             Err(_) => self.branch().await?,
         };
+        let after = match &looked.began.after {
+            Some(after) => Some(ComesAfter {
+                worktree: after.id.clone(),
+                made_for: after.made_for.clone(),
+                has_changed: self.has_changed(after).await,
+            }),
+            None => None,
+        };
         Ok(Change {
             id: looked.id.clone(),
             worktree: looked.about.id.clone(),
@@ -485,6 +532,8 @@ impl Steps {
             fits,
             branch,
             wants_signing: self.wants_signing().await,
+            after,
+            brings: looked.began.brings.clone(),
         })
     }
 
@@ -605,6 +654,7 @@ impl Steps {
             empty: about.empty.clone(),
             too_large: about.too_large.clone(),
             not_copied: about.not_copied.clone(),
+            began_with: self.place.began(&about.id).unwrap_or_default().with,
             room: None,
         }
     }
@@ -642,7 +692,7 @@ impl Steps {
     }
 
     /// Whether `tree` has something at `path`.
-    async fn has(&self, tree: &str, path: &Path) -> Result<bool, GitFailed> {
+    pub(super) async fn has(&self, tree: &str, path: &Path) -> Result<bool, GitFailed> {
         let git = self
             .theirs
             .git(["ls-tree", "-z", "--full-tree", tree, "--"]);
@@ -651,7 +701,7 @@ impl Steps {
 
     /// Says so when a file of the person's goes through a filter that isn't
     /// run.
-    async fn no_filter_is_missed(&self) -> Result<(), NotMade> {
+    pub(super) async fn no_filter_is_missed(&self) -> Result<(), NotMade> {
         if self.theirs.not_run.is_empty() {
             return Ok(());
         }

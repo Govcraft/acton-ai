@@ -18,6 +18,7 @@ use tokio::sync::watch;
 
 use super::coordinator::CoordinatorOpened;
 use super::files::{Changed, ReadTasks, TaskFiles, TaskList, TasksRead, UnreadableTask};
+use super::from_task::{NotFromTask, Numbers, Source};
 use super::runs::{
     may_use, works_in_folder, End, SaidToTask, Say, Setup, TaskBegan, TaskEnded, TaskIs, TaskSpent,
     TaskUses, TaskWork, GIT_LIMIT,
@@ -526,6 +527,29 @@ impl ProjectWork {
         self.view.send_replace(self.view());
     }
 
+    /// What a task would begin with that is to start from the one with this
+    /// number.
+    pub(super) fn source(&self, number: Option<u32>) -> Result<Option<Source>, TaskError> {
+        let Some(number) = number else {
+            return Ok(None);
+        };
+        let not = |why| TaskError::NotFromTask { task: number, why };
+        let entry = self.tasks.get(&number);
+        let entry = entry.ok_or_else(|| not(NotFromTask::NoSuchTask))?;
+        let worktrees = self.worktrees.get(&entry.task.folder);
+        let worktrees = worktrees.ok_or_else(|| not(NotFromTask::NoChange))?;
+        let source = Source::of(Some(&entry.task), worktrees).map_err(not)?;
+        match entry.now {
+            TaskNow::AtRest | TaskNow::Open => Ok(Some(source)),
+            _ => Err(not(NotFromTask::AtWork)),
+        }
+    }
+
+    /// What the tasks are called, for what is told of their worktrees.
+    pub(super) fn numbers(&self) -> Numbers {
+        Numbers::of(self.tasks.values().map(|entry| &entry.task))
+    }
+
     /// Whether tasks that write do so in the project's folder itself.
     fn writes_in(&self, folder: &Path) -> bool {
         let project = self.project.as_ref();
@@ -552,10 +576,10 @@ impl ProjectWork {
             return Some(QueuedFor::Place);
         }
         let task = &entry.task;
-        if task.writes && task.worktree.is_none() && self.writes_in(&task.folder) {
+        if task.writes && task.may_work_in_the_folder() && self.writes_in(&task.folder) {
             let mut writers = at_work().filter(|other| {
                 let other = &other.task;
-                other.writes && other.worktree.is_none() && other.folder == task.folder
+                other.writes && other.may_work_in_the_folder() && other.folder == task.folder
             });
             if let Some(other) = writers.next() {
                 return Some(QueuedFor::Files(other.task.number));
@@ -644,10 +668,14 @@ fn from_the_person(work: &mut ManagedActor<Idle, ProjectWork, Supervising>) {
         match own_worktree(actor, number) {
             Err(why) => answer(actor, asker, TaskChangeLooked { result: Err(why) }),
             Ok((worktrees, worktree)) => {
+                let numbers = actor.model.numbers();
                 actor.handle().tracker().spawn(async move {
                     let look = LookAtChange { worktree };
                     let result = match worktrees.ask_with_timeout(look, GIT_LIMIT).await {
-                        Ok(looked) => looked.result.map_err(TaskError::Worktree),
+                        Ok(looked) => match looked.result {
+                            Ok(change) => Ok(numbers.in_change(change)),
+                            Err(why) => Err(TaskError::Worktree(why)),
+                        },
                         Err(error) => Err(no_answer(&error)),
                     };
                     tell::the_asker(&asker, TaskChangeLooked { result }).await;
@@ -978,6 +1006,10 @@ fn keep(
         return;
     };
     let (how, files, project) = (Arc::clone(how), files.clone(), Arc::clone(project));
+    let from = match model.source(asked.from_task) {
+        Ok(from) => from,
+        Err(why) => return answer(actor, asker, HandedOut { result: Err(why) }),
+    };
     let me = actor.handle().clone();
     let stops = model.stops;
     actor.model.adding += 1;
@@ -988,7 +1020,7 @@ fn keep(
                 Some(doer) => doer,
                 None => who_does(&how, &project.project, &asked).await?,
             };
-            hand_out(&how, &files, &project, (asked, by), doer).await
+            hand_out(&how, &files, &project, (asked, by), doer, from.as_ref()).await
         };
         let added = Added {
             result: result.await,
@@ -1201,7 +1233,7 @@ fn begin(actor: &mut Work, number: u32) {
         return;
     };
     let folder = entry.task.folder.clone();
-    let in_folder = entry.task.worktree.is_none() && model.writes_in(&folder);
+    let in_folder = entry.task.may_work_in_the_folder() && model.writes_in(&folder);
     let Some(worktrees) = model.worktrees.get(&folder).cloned() else {
         // It goes on when they are there.
         let how = model.how.clone();
@@ -1395,9 +1427,11 @@ fn settle(actor: &mut Work, number: u32, how: Settle, asker: OutboundEnvelope) {
     entry.now = TaskNow::Stopping;
     let task = entry.task.clone();
     let worktrees = model.worktrees.get(&task.folder).cloned();
+    let numbers = model.numbers();
     let me = actor.handle().clone();
     actor.handle().tracker().spawn(async move {
         let result = config.settle(&files, worktrees, &task, how).await;
+        let result = result.map_err(|why| numbers.in_error(why));
         let settled = Settled {
             number,
             result,

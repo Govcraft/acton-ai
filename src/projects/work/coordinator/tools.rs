@@ -122,8 +122,9 @@ impl Kind {
             Self::StartTask => {
                 "Gives an agent a task of its own, beside the others. It knows the project's \
                  instructions and nothing of this conversation, so say all that it needs. Nor does \
-                 it see what other tasks changed before the user has merged that: to finish or \
-                 put right the work of a task, use `tell_task` with that one. It returns at once, \
+                 it see what other tasks changed before the user has merged that: to have such a \
+                 change checked or continued, name its task in `from_task`. To finish or put \
+                 right the work of a task, use `tell_task` with that one. It returns at once, \
                  and you hear when the agent has answered. The user merges what it changed: you \
                  can't."
             }
@@ -167,6 +168,13 @@ impl Kind {
                         "description": "The folder of the project that it works in, by its whole \
                                         path. Leave it out for the first, or where there is only \
                                         one."
+                    },
+                    "from_task": {
+                        "type": "integer",
+                        "description": "The number of a task whose change the user has not \
+                                        merged. This one then begins with the files as that task \
+                                        has them, to check or to go on with. Leave it out for the \
+                                        project's files."
                     }
                 },
                 "required": ["words", "changes_files"],
@@ -225,7 +233,17 @@ impl Kind {
                     Some(Value::String(path)) => Some(PathBuf::from(path.trim())),
                     Some(_) => return Err(wrong("`folder` must be the path of a folder")),
                 };
+                let from_task = match args.get("from_task") {
+                    None | Some(Value::Null) => None,
+                    Some(from) => {
+                        let from = from.as_u64().and_then(|from| u32::try_from(from).ok());
+                        // Some models write 0 for one that there isn't.
+                        let from = from.ok_or_else(|| wrong("`from_task` must be a number"))?;
+                        (from > 0).then_some(from)
+                    }
+                };
                 Errand::StartTask {
+                    from_task,
                     agent,
                     words: words()?,
                     writes: writes.ok_or_else(|| wrong("`changes_files` must be true or false"))?,
@@ -295,6 +313,7 @@ mod tests {
             words,
             writes,
             folder: None,
+            from_task: None,
         } = errand
         else {
             panic!("another errand: {errand:?}");

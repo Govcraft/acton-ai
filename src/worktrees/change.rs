@@ -4,6 +4,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
+use serde::{Deserialize, Serialize};
+
 use crate::types::{ChangeId, WorktreeId};
 
 /// A worktree an agent can work in.
@@ -45,6 +47,9 @@ pub struct Worktree {
     /// Files that `.worktreeinclude` names and that aren't here, by their
     /// way from the top: something else is in their place.
     pub not_copied: Vec<PathBuf>,
+    /// The files that differed in the worktree that this one [began
+    /// from](super::MakeWorktreeFrom), by their way from the top.
+    pub began_with: Vec<PathBuf>,
     /// The bytes its files take on disk, with those that git ignores. `None`
     /// when nobody asked.
     pub room: Option<u64>,
@@ -71,6 +76,36 @@ pub struct Change {
     /// Whether the person's settings ask for signed commits. The commits
     /// made here aren't, so say it before they decide.
     pub wants_signing: bool,
+    /// The worktree that this one [began from](super::MakeWorktreeFrom),
+    /// while the person has not decided about that. Its change is merged
+    /// first.
+    pub after: Option<ComesAfter>,
+    /// Whose work this change brings along: this one began with it, and the
+    /// person did not merge it. Say so before they decide.
+    pub brings: Vec<Brought>,
+}
+
+/// A worktree whose change another one began with.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ComesAfter {
+    /// Which one.
+    pub worktree: WorktreeId,
+    /// Whose it is.
+    pub made_for: String,
+    /// Whether something else is in it now than what this one began with.
+    pub has_changed: bool,
+}
+
+/// Work that a change brings along from another worktree that is gone.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct Brought {
+    /// Whose it was.
+    pub made_for: String,
+    /// The branch that the person made out of it. `None` when they threw it
+    /// away.
+    pub kept_as: Option<String>,
 }
 
 impl Change {
@@ -250,6 +285,12 @@ pub enum NotKept {
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum NotMerged {
+    /// It began with a change that the person has not decided about. That one
+    /// is merged first, because this one doesn't have it.
+    ComesAfter {
+        /// Whose change that is.
+        made_for: String,
+    },
     /// Nothing differs from what is there.
     Nothing,
     /// The person is on another branch than the one that was named.
@@ -336,6 +377,10 @@ impl std::error::Error for NotMade {}
 impl std::fmt::Display for NotMerged {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::ComesAfter { made_for } => write!(
+                f,
+                "it builds on a change that isn't merged, which comes first: {made_for}"
+            ),
             Self::Nothing => f.write_str("nothing differs from what is there"),
             Self::OtherBranch { now: Some(now) } => write!(f, "the folder is on {now} now"),
             Self::OtherBranch { now: None } => f.write_str("the folder is on no branch"),

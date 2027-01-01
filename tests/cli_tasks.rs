@@ -477,3 +477,45 @@ async fn an_agents_command_changes_no_task_and_no_limit() {
     place.run(&limit).await;
     place.run(&["task", "merge", "1"]).await;
 }
+
+#[tokio::test]
+async fn a_task_begins_with_what_another_one_changed() {
+    let server = MockServer::start(vec![
+        writes("milk.txt"),
+        Round::text("There is milk now."),
+        Round::text("The milk is good."),
+        writes("tea.txt"),
+        Round::text("There is tea."),
+    ])
+    .await;
+    let place = place(&server);
+    place.run(&["project", "new", "Shop"]).await;
+    place.run(&["task", "new", "Add milk"]).await;
+    let checks = ["task", "new", "Check it", "--read-only", "--from", "1"];
+    let checked = place.run(&checks).await;
+    assert!(checked.contains("The milk is good."), "{checked}");
+    let asked = server.requests()[2].to_string();
+    assert!(asked.contains("as task 1 left them"), "{asked}");
+    place.run(&["task", "close", "2"]).await;
+
+    place.run(&["task", "new", "Add tea", "--from", "1"]).await;
+    let shown = place.run(&["task", "show", "3"]).await;
+    for said in ["with what task 1 had changed", "Merge that one"] {
+        assert!(shown.contains(said), "{said}: {shown}");
+    }
+    let told = place.json(&["task", "show", "3"]).await;
+    assert_eq!(told["from_task"], 1);
+    assert_eq!(told["change"]["comes_after"], "task 1");
+    let waits = place.refused(&["task", "merge", "3"]).await;
+    assert!(waits.contains("comes first: task 1"), "{waits}");
+
+    let keeps = place.refused(&["task", "throw-away", "1"]).await;
+    assert!(keeps.contains("Task 3 began with this"), "{keeps}");
+    place.run(&["task", "throw-away", "1", "--force"]).await;
+    let merged = place.run(&["task", "merge", "3"]).await;
+    let brings = "It brings the work of task 1, which you threw away.";
+    assert!(merged.contains(brings), "{merged}");
+    for file in ["milk.txt", "tea.txt"] {
+        assert!(place.shop.join(file).exists(), "{file}");
+    }
+}

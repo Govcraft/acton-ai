@@ -17,6 +17,7 @@ use acton_reactive::prelude::*;
 use super::change::{
     Change, FileDiff, MergeAs, Merged, NotKept, NotMade, NotMerged, Worktree, WorktreeError,
 };
+use super::from::Gone;
 use super::kept::{bytes_in, About};
 use super::merge::Settled;
 use super::steps::{Looked, Steps};
@@ -123,6 +124,30 @@ pub struct WorktreeMade {
 }
 
 impl Request for MakeWorktree {
+    type Response = WorktreeMade;
+}
+
+/// Makes a worktree that begins with what is in another one now, also where
+/// nobody merged that. So one can check or go on with what another did.
+///
+/// The [`Change`] in it is then what differs from that, and is merged after
+/// it. When the other is thrown away or kept as a branch, this one keeps all
+/// of its files, and its change is from then on what differs from where the
+/// other began: it [`brings`](Change::brings) the work of both.
+///
+/// Send it while nobody works in the other.
+#[acton_message]
+pub struct MakeWorktreeFrom {
+    /// Whose it will be, as in [`MakeWorktree`].
+    pub made_for: String,
+    /// The one it begins from.
+    pub from: WorktreeId,
+    /// Whether nobody will write in it. Then it has no change, whatever
+    /// becomes of the other.
+    pub only_reads: bool,
+}
+
+impl Request for MakeWorktreeFrom {
     type Response = WorktreeMade;
 }
 
@@ -360,6 +385,7 @@ struct StepDone {
 #[derive(Clone, Debug)]
 enum Asked {
     Make(MakeWorktree),
+    MakeFrom(MakeWorktreeFrom),
     Use(UseWorktree),
     Rest(RestWorktree),
     Look(LookAtChange),
@@ -424,6 +450,10 @@ impl Worktrees {
         worktrees
             .mutate_on_sync::<MakeWorktree>(|actor, ctx| {
                 let asked = Asked::Make(ctx.message().clone());
+                take(actor, asked, Some(ctx.reply_envelope()));
+            })
+            .mutate_on_sync::<MakeWorktreeFrom>(|actor, ctx| {
+                let asked = Asked::MakeFrom(ctx.message().clone());
                 take(actor, asked, Some(ctx.reply_envelope()));
             })
             .mutate_on_sync::<UseWorktree>(|actor, ctx| {
@@ -550,14 +580,14 @@ impl Asked {
     const fn needs_order(&self) -> bool {
         matches!(
             self,
-            Self::Make(_) | Self::Merge(_) | Self::Keep(_) | Self::Throw(_)
+            Self::Make(_) | Self::MakeFrom(_) | Self::Merge(_) | Self::Keep(_) | Self::Throw(_)
         )
     }
 
     /// What is said when it can't begin.
     fn refused(&self, why: NotMade) -> Said {
         match self {
-            Self::Make(_) => Said::Made(WorktreeMade { result: Err(why) }),
+            Self::Make(_) | Self::MakeFrom(_) => Said::Made(WorktreeMade { result: Err(why) }),
             Self::Use(_) => Said::Used(WorktreeInUse {
                 result: Err(why.into()),
             }),
@@ -624,7 +654,16 @@ impl WorktreesConfig {
     ) -> Said {
         match asked {
             Asked::Make(MakeWorktree { made_for }) => Said::Made(WorktreeMade {
-                result: self.make(steps, made_for).await,
+                result: match self.has_room(steps).await {
+                    Ok(()) => steps.begin(made_for, self.now()).await,
+                    Err(why) => Err(why),
+                },
+            }),
+            Asked::MakeFrom(make) => Said::Made(WorktreeMade {
+                result: match self.has_room(steps).await {
+                    Ok(()) => steps.begin_from(make, self.now()).await,
+                    Err(why) => Err(why),
+                },
             }),
             Asked::Use(UseWorktree { worktree }) => Said::Used(WorktreeInUse {
                 result: steps.take_up(&worktree).await,
@@ -668,13 +707,14 @@ impl WorktreesConfig {
         }
     }
 
-    async fn make(&self, steps: &Steps, made_for: String) -> Result<Worktree, NotMade> {
+    /// Makes room for one more.
+    async fn has_room(&self, steps: &Steps) -> Result<(), NotMade> {
         let takes = self.tidy(steps).await;
         if takes >= self.room {
             let may = self.room;
             return Err(NotMade::NoRoom { takes, may });
         }
-        steps.begin(made_for, self.now()).await
+        Ok(())
     }
 
     /// Takes the files away from worktrees that rested long enough, and from
@@ -751,6 +791,7 @@ async fn throw_away(steps: &Steps, throw: &ThrowAway) -> Result<(), WorktreeErro
         (Err(_), None) => steps.about(&throw.worktree)?,
         (Err(why), Some(_)) => return Err(why),
     };
+    steps.hand_on(&about, Gone::Away { kept_as: None }).await?;
     steps.away(&mut about).await
 }
 

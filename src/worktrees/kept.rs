@@ -7,11 +7,16 @@ use std::path::{Path, PathBuf};
 use mti::prelude::*;
 use serde::{Deserialize, Serialize};
 
+use super::change::Brought;
 use crate::owner_only;
 use crate::types::WorktreeId;
 
 /// The file with what is known of a worktree.
 const ABOUT: &str = "about.json";
+
+/// Whose change it began with. It has a file of its own, because a program
+/// that knows nothing of this writes the other one anew.
+const BEGAN: &str = "began.json";
 
 /// Its files, as the agent sees them.
 const FILES: &str = "files";
@@ -76,6 +81,37 @@ pub(super) struct About {
     pub(super) goes: bool,
 }
 
+/// What a worktree has of others, because it began with a change that was not
+/// merged yet.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct Began {
+    /// The worktree it began from, until the person decided about that.
+    pub(super) after: Option<After>,
+    /// Whether nobody writes in it. Then there is nothing to merge, whatever
+    /// becomes of the other.
+    pub(super) only_reads: bool,
+    /// The files that differed in the other then.
+    pub(super) with: Vec<PathBuf>,
+    /// Whose work comes with its change.
+    #[serde(default)]
+    pub(super) brings: Vec<Brought>,
+    /// Files that the change it began with brought as edits. No commit has
+    /// them before the person makes one.
+    #[serde(default)]
+    pub(super) edits: Vec<PathBuf>,
+}
+
+/// The worktree that another one began from.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct After {
+    pub(super) id: WorktreeId,
+    pub(super) made_for: String,
+    /// What that one began with, as a commit.
+    pub(super) start: String,
+    /// What was in it then, as a commit.
+    pub(super) had: String,
+}
+
 impl Place {
     /// The folder in `all` for the checkout whose git folder is `own`. A
     /// repository can have several, and a merge goes to the one that the
@@ -137,6 +173,22 @@ impl Place {
     pub(super) fn read(&self, id: &WorktreeId) -> io::Result<About> {
         let text = std::fs::read(self.of_one(id).join(ABOUT))?;
         Ok(serde_json::from_slice(&text)?)
+    }
+
+    pub(super) fn save_began(&self, id: &WorktreeId, began: &Began) -> io::Result<()> {
+        write_whole(
+            &self.of_one(id).join(BEGAN),
+            &serde_json::to_vec_pretty(began)?,
+        )
+    }
+
+    /// What `id` has of others, which for most is nothing.
+    pub(super) fn began(&self, id: &WorktreeId) -> io::Result<Began> {
+        match std::fs::read(self.of_one(id).join(BEGAN)) {
+            Ok(text) => Ok(serde_json::from_slice(&text)?),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Began::default()),
+            Err(error) => Err(error),
+        }
     }
 
     /// Every worktree there is, the oldest first. Also the ids of those that

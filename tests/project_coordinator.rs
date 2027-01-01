@@ -448,3 +448,67 @@ async fn what_was_on_its_way_when_everything_stopped_does_not_start() {
     app.answered(1).await;
     app.ends().await;
 }
+
+#[tokio::test]
+async fn it_has_one_agent_check_what_another_did() {
+    let machine = Machine::new();
+    let app = machine.app(|_| {}).await;
+    let lead = Lead::of(&app).await;
+    lead.starts("builder", "write milk.txt fresh").await;
+    app.answered(1).await;
+    lead.tells(1, "held once").await;
+    app.once(|view| now(view, 1) == Some(TaskNow::Working))
+        .await;
+    let from = |agent: &str, words: &str, writes: bool| json!({ "agent": agent, "words": words, "changes_files": writes, "from_task": 1 });
+    let reads = r#"call read_file {"path":"milk.txt"}"#;
+    let said = lead
+        .calls("start_task", from("builder", reads, false))
+        .await;
+    for part in ["still at work", "You are told by yourself"] {
+        assert!(said.contains(part), "{part}: {said}");
+    }
+    machine.model.gate.add_permits(1);
+    app.answered(1).await;
+
+    let said = lead
+        .calls("start_task", from("builder", reads, false))
+        .await;
+    assert!(said.contains("what task 1 changed"), "{said}");
+    assert!(!said.contains("does_not_see"), "{said}");
+    app.answered(2).await;
+    let read = lead.calls("read_task", json!({ "task": 2 })).await;
+    for part in ["fresh", r#""from_task":1"#, r#""not_merged":false"#] {
+        assert!(read.contains(part), "{part}: {read}");
+    }
+
+    // The person is told where it begins when they are asked.
+    let yes = async {
+        let asked = app.is_asked().await;
+        assert_eq!((asked.from_task, asked.task), (Some(1), None));
+        assert!(app.says(&asked, StartAnswer::Yes).await);
+    };
+    let writes = from("", "write tea.txt green", true);
+    let (said, ()) = tokio::join!(lead.calls("start_task", writes), yes);
+    assert!(said.contains(r#""task":3"#), "{said}");
+    app.answered(3).await;
+    let read = lead.calls("read_task", json!({ "task": 3 })).await;
+    let first = "has to decide about task 1 before this one";
+    assert!(read.contains(first), "{read}");
+
+    let change = app.change(1).await.expect("it is read").id.clone();
+    let change = Some(change);
+    let thrown = app.settle(1, Settle::ThrowAway { change }).await;
+    thrown.expect("it is gone");
+    let read = lead.calls("read_task", json!({ "task": 3 })).await;
+    for part in [
+        "the work of task 1 in it, which the user threw away",
+        "milk.txt",
+    ] {
+        assert!(read.contains(part), "{part}: {read}");
+    }
+    let said = lead
+        .calls("start_task", from("builder", reads, false))
+        .await;
+    assert!(said.contains("decided about it already"), "{said}");
+    app.ends().await;
+}
