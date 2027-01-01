@@ -250,7 +250,11 @@ impl Runs {
         let Ready { case, launch, .. } = &*self.ready;
         let sent = &launch.side(set).sent;
         let input = case.input.clone().unwrap_or_default();
-        let mut prompt = launched.ai.prompt(input.clone()).wait_for_room();
+        let mut prompt = launched
+            .ai
+            .prompt(input.clone())
+            .wait_for_room()
+            .read_before_replacing();
         match (&sent.system, &launch.system) {
             (Some(system), _) => {
                 // It has the date it was sent with. The agents the run hands

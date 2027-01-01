@@ -669,6 +669,7 @@ fn hand_over(
         },
         recorder: step.recorder.clone(),
         files: step.files.clone(),
+        known: step.known.as_ref().map(|known| known.0.for_another()),
     };
     // Addressed from this call, so the agent's reply comes to its mailbox.
     let outbound = call.create_envelope(Some(delegate.agent().reply_address()));
@@ -967,6 +968,9 @@ pub(super) struct ToolStep {
     pub(super) recorder: Option<crate::record::RunRecorder>,
     /// What keeps the files the turn's tools change, when anything does.
     pub(super) files: Option<crate::kept_files::TurnFiles>,
+    /// What the model knows of the files that `write_file` may replace, when
+    /// it has to have read them.
+    pub(super) known: Option<super::KnownToTools>,
     /// The agent running the turn and the call that delegated it, if any.
     pub(super) origin: Origin,
     /// How often the turn has made this very call before, when the tool is
@@ -1041,11 +1045,19 @@ impl ToolStep {
     }
 
     /// What the tool says of a call whose arguments alone show that it
-    /// cannot work.
+    /// cannot work. One that the turn does not have never does.
     fn cannot_work(&self) -> Option<ToolError> {
-        let tool = self.tool.as_ref()?;
+        let Some(tool) = &self.tool else {
+            return Some(ToolError::not_found(&self.call.name));
+        };
         let arguments = &self.call.arguments;
         tool.executor.cannot_work(arguments, self.sent_before)
+    }
+
+    /// What the tool says of a file that the model has not read.
+    async fn unread(&self) -> Option<ToolError> {
+        let (tool, known) = (self.tool.as_ref()?, self.known.as_ref()?);
+        tool.executor.unread(&self.call.arguments, known).await
     }
 
     /// What the tool says that the call may change.
@@ -1226,6 +1238,10 @@ impl ToolStep {
         // the rules let through unasked runs, and the tool says it itself.
         if self.needs_approval() {
             let error = std::panic::catch_unwind(AssertUnwindSafe(|| self.cannot_work()))?;
+            let error = match error {
+                None => self.unread().await,
+                error => error,
+            };
             if let Some(error) = error {
                 let why = error.to_string();
                 return Ok(GateOutcome::Deny {
@@ -1343,9 +1359,10 @@ impl ToolStep {
             }
             None => None,
         };
-        let result = match self.sent_before {
-            Some(before) => tool.executor.call_again(arguments, before).await,
-            None => tool.executor.call(arguments).await,
+        let result = match (&self.known, self.sent_before) {
+            (Some(known), before) => tool.executor.call_knowing(arguments, before, known).await,
+            (None, Some(before)) => tool.executor.call_again(arguments, before).await,
+            (None, None) => tool.executor.call(arguments).await,
         };
         // Also after a failure: the tool may have come some of the way.
         if let Some(kept) = kept {
@@ -1743,6 +1760,7 @@ mod tests {
             started: Instant::now(),
             recorder: None,
             files: None,
+            known: None,
             origin: Origin::default(),
             sent_before: None,
             refused_before: None,

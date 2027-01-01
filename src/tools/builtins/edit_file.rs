@@ -5,6 +5,7 @@
 //! to act on; those answers are written in [`edit_feedback`](super::edit_feedback).
 
 use super::edit_feedback;
+use crate::known_files::{hash_of, How, Knows, Seen};
 use crate::messages::Message;
 use crate::tools::security::{PathValidator, Spot};
 use crate::tools::{MayChange, ToolConfig, ToolError, ToolExecutionFuture, ToolExecutorTrait};
@@ -52,6 +53,10 @@ struct EditFileArgs {
     /// call has been made before in the turn.
     #[serde(rename = "_sent_before", default)]
     sent_before: Option<u32>,
+    /// Set by the prompt loop, never by the model: there when the chat
+    /// keeps what it knows of its files.
+    #[serde(rename = "_known", default)]
+    known: Option<Knows>,
 }
 
 impl EditFileArgs {
@@ -340,6 +345,14 @@ impl ToolExecutorTrait for EditFileTool {
             // Generate diff
             let diff = Self::generate_diff(&content, &new_content, &args.path);
 
+            let seen = args.known.is_some().then(|| Seen {
+                path: canonical_path.clone(),
+                hash: hash_of(new_content.as_bytes()),
+                how: How::Edited {
+                    was: hash_of(content.as_bytes()),
+                },
+            });
+
             // Write the file
             let written = new_content.clone().into_bytes();
             super::at_spot(&validator, &canonical_path, move |spot| {
@@ -359,6 +372,9 @@ impl ToolExecutorTrait for EditFileTool {
                 "replacements": match_count,
                 "diff": diff
             });
+            if let Some(seen) = seen {
+                seen.put_into(&mut result);
+            }
             // Replacing every match can reach into words that were not meant.
             if args.replace_all && match_count > 1 {
                 if let Some(warning) = edit_feedback::inside_longer_words(

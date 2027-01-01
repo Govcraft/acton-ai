@@ -2,6 +2,7 @@
 //!
 //! Reads file contents and returns them with line numbers.
 
+use crate::known_files::{hash_of, How, Knows, Seen, LONGEST_LINE};
 use crate::tools::security::{PathValidator, Spot};
 use crate::tools::{ToolConfig, ToolError, ToolExecutionFuture, ToolExecutorTrait};
 use serde::{Deserialize, Serialize};
@@ -38,6 +39,10 @@ struct ReadFileArgs {
     /// Maximum number of lines to read
     #[serde(default)]
     limit: Option<usize>,
+    /// Set by the prompt loop, never by the model: there when the chat
+    /// keeps what it knows of its files.
+    #[serde(rename = "_known", default)]
+    known: Option<Knows>,
 }
 
 /// Result of reading a file.
@@ -54,6 +59,9 @@ struct ReadFileResult {
     /// Whether the file was truncated
     truncated: bool,
 }
+
+/// The tool's name, as the model calls it.
+pub(crate) const READ_FILE_TOOL: &str = "read_file";
 
 impl ReadFileTool {
     /// Creates a new read file tool.
@@ -142,7 +150,6 @@ impl ReadFileTool {
         // Default values
         let start_line = offset.unwrap_or(1).max(1);
         let max_lines = limit.unwrap_or(2000);
-        const MAX_LINE_LENGTH: usize = 2000;
 
         let all_lines: Vec<&str> = content.lines().collect();
         let total_lines = all_lines.len();
@@ -162,8 +169,8 @@ impl ReadFileTool {
             .take(end_idx - start_idx)
         {
             let line_num = idx + 1;
-            let truncated_line = if line.len() > MAX_LINE_LENGTH {
-                format!("{}...", &line[..line.floor_char_boundary(MAX_LINE_LENGTH)])
+            let truncated_line = if line.len() > LONGEST_LINE {
+                format!("{}...", &line[..line.floor_char_boundary(LONGEST_LINE)])
             } else {
                 line.to_string()
             };
@@ -189,6 +196,20 @@ impl ReadFileTool {
             end_line: actual_end,
             truncated,
         }
+    }
+}
+
+/// Which lines of `content` somebody has seen who was shown `result`.
+fn shown(content: &str, result: &ReadFileResult) -> How {
+    let count = |number: usize| u64::try_from(number).unwrap_or(u64::MAX);
+    let (first, last) = (result.start_line, result.end_line.min(result.total_lines));
+    let lines = content.lines().enumerate().take(last).skip(first - 1);
+    let cut = lines.filter(|(_, line)| line.len() > LONGEST_LINE);
+    How::Read {
+        cut: cut.map(|(at, _)| count(at + 1)).collect(),
+        first: count(first),
+        last: count(last),
+        of: count(result.total_lines),
     }
 }
 
@@ -236,14 +257,23 @@ impl ToolExecutorTrait for ReadFileTool {
                 .map_err(|_| not_read(&"stream did not contain valid UTF-8"))?;
 
             let result = Self::with_line_numbers(&content, args.offset, args.limit);
+            let seen = args.known.is_some().then(|| Seen {
+                path: canonical_path,
+                hash: hash_of(content.as_bytes()),
+                how: shown(&content, &result),
+            });
 
-            Ok(json!({
+            let mut result = json!({
                 "content": result.content,
                 "total_lines": result.total_lines,
                 "start_line": result.start_line,
                 "end_line": result.end_line,
                 "truncated": result.truncated
-            }))
+            });
+            if let Some(seen) = seen {
+                seen.put_into(&mut result);
+            }
+            Ok(result)
         })
     }
 

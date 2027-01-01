@@ -1100,7 +1100,10 @@ impl Setup {
             system = found.after(&system);
             sources = found.context_sources();
         }
-        let mut conversation = conversation.system(system).wait_for_room();
+        let mut conversation = conversation
+            .system(system)
+            .wait_for_room()
+            .read_before_replacing();
         if self.is_the_coordinator() {
             let tools = CoordinatorTools::start_in(&mut runtime, &self.how, &self.work).await;
             conversation = tools.install(conversation).map_err(not_started)?;

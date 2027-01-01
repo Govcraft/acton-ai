@@ -72,6 +72,8 @@ pub(super) struct TurnDriver {
     pub(super) recorder: Option<crate::record::RunRecorder>,
     /// Where the files its tools change are kept, when a front end keeps them.
     pub(super) files: Option<crate::kept_files::TurnFiles>,
+    /// What the model knows of the files that `write_file` may replace.
+    pub(super) known: Option<super::KnownToTools>,
     /// The limits the turn started with, for its record: what it holds each
     /// provider it can go to.
     pub(super) limits: HashMap<String, crate::record::RoundLimits>,
@@ -624,6 +626,7 @@ impl TurnDriver {
             started: Instant::now(),
             recorder: self.recorder.clone(),
             files: self.files.clone(),
+            known: self.known.clone(),
             origin: self.origin.clone(),
             sent_before: None,
             refused_before: None,

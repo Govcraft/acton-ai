@@ -17,6 +17,7 @@ use super::{exit_tool_definition, AddedMessage, TurnEnded};
 use crate::agents::AgentFile;
 use crate::error::ActonAIError;
 use crate::facade::ActonAI;
+use crate::known_files::KnownFiles;
 use crate::llm::SamplingParams;
 use crate::memory::facts::fit_rule_to_agent;
 use crate::memory::{CompactionRecord, ContextWindow};
@@ -207,6 +208,9 @@ pub(super) struct Dialogue {
     pub(super) keep_tool_rounds: bool,
     /// Whether the turns' requests wait for room under a spending cap.
     pub(super) waits_for_room: bool,
+    /// What the model knows of its files, when it has to have read those that
+    /// it replaces.
+    pub(super) known: Option<KnownFiles>,
     /// The cap on what tool calls returned, when one was set.
     pub(super) tool_history_tokens: Option<usize>,
     /// What the person added to the last message sent while the model worked
@@ -355,6 +359,7 @@ impl Dialogue {
                 Some(Operation::Clear) => {
                     self.added.send_replace(Vec::new());
                     self.change_history(Vec::clear);
+                    self.known = self.known.as_ref().map(KnownFiles::for_another);
                 }
                 Some(Operation::SetSystemPrompt(prompt)) => {
                     self.system_prompt.send_replace(prompt);
@@ -659,6 +664,9 @@ impl Dialogue {
 
         if self.waits_for_room {
             prompt = prompt.wait_for_room();
+        }
+        if let Some(known) = &self.known {
+            prompt = prompt.knowing_files(known);
         }
         if self.window_is_own {
             prompt = prompt.history_window(HistoryWindow::of(self.context_window.as_ref()));

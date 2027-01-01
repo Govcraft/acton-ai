@@ -842,6 +842,7 @@ impl Making<'_> {
             .system(system)
             .sampling(settings.sampling())
             .wait_for_room()
+            .read_before_replacing()
             .with_exit_tool();
         // Always there, so that asking for a plan changes nothing at the
         // start of what the model is sent.

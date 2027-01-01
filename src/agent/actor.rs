@@ -582,6 +582,7 @@ fn configure_collaboration(builder: &mut ManagedActor<Idle, Agent>) {
             Followed {
                 recorder: order.recorder,
                 files: order.files,
+                known: order.known,
             },
             Asker::Call(ctx.reply_envelope()),
             None,
@@ -699,6 +700,8 @@ struct Followed {
     recorder: Option<crate::record::RunRecorder>,
     /// What keeps the files its tools change.
     files: Option<crate::kept_files::TurnFiles>,
+    /// What it knows of the files that it may replace.
+    known: Option<crate::known_files::KnownFiles>,
 }
 
 /// Starts a turn for `task`, from a clean context.
@@ -724,6 +727,9 @@ fn start_task(
     }
     if let Some(files) = &followed.files {
         turn = turn.keep_files(files);
+    }
+    if let Some(known) = &followed.known {
+        turn = turn.knowing_files(known);
     }
     let reported_as = task_id.clone();
     let turn = BackgroundTurn::start(actor.handle(), async move {
@@ -869,6 +875,7 @@ mod tests {
             },
             recorder: None,
             files: None,
+            known: None,
         };
         caller
             .create_envelope(Some(agent.reply_address()))
