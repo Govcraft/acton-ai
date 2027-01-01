@@ -1,5 +1,6 @@
 //! What a front end is told about worktrees and what changed in them.
 
+use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -101,18 +102,136 @@ pub struct Fitted {
     /// The commit with what the branch had, as git's marks name that side. No
     /// other clash has the same one.
     pub side: String,
+    /// The commit with what the agent had.
+    pub agents_side: String,
     /// The files that clashed. Tell the agent, and the person who looks at
     /// what it made of them.
     pub clashed: Vec<PathBuf>,
-    /// Those of them without git's marks, as when one side deleted the file
-    /// or it is a picture. Nothing in the file says that it clashed.
-    pub not_marked: Vec<PathBuf>,
+    /// Those of them without git's marks. Nothing in the file says that it
+    /// clashed, and it is there as one side has it. So tell the agent what
+    /// each side did to it, and the person too, with what the change
+    /// [makes of it](Change::made_of).
+    pub not_marked: Vec<NotMarked>,
     /// The first lines of the newest commits that changed them on the branch
     /// since the worktree was made.
     pub commits: Vec<String>,
     /// Whether an agent that knew of it has [answered](super::AgentAnswered)
     /// since.
     pub has_answer: bool,
+}
+
+/// A file that clashed, and in which git could not show it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct NotMarked {
+    /// The file, by its way from the top of the repository.
+    pub path: PathBuf,
+    /// What was done to it on the branch.
+    pub on_branch: SideDid,
+    /// What the agent did to it.
+    pub in_change: SideDid,
+}
+
+/// What one side of a clash did to a file since both had the same.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum SideDid {
+    /// Nothing.
+    Nothing,
+    /// It changed what is in it.
+    Changed,
+    /// It is new there.
+    Added,
+    /// It is gone there.
+    Deleted,
+    /// It has this name there now.
+    RenamedTo(PathBuf),
+    /// It had this name.
+    RenamedFrom(PathBuf),
+}
+
+impl SideDid {
+    /// Whether that side still has the file by this name.
+    #[must_use]
+    pub const fn has_it(&self) -> bool {
+        !matches!(self, Self::Deleted | Self::RenamedTo(_))
+    }
+}
+
+/// As in "the branch deleted it".
+impl fmt::Display for SideDid {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Nothing => f.write_str("left it as it was"),
+            Self::Changed => f.write_str("changed it"),
+            Self::Added => f.write_str("added it"),
+            Self::Deleted => f.write_str("deleted it"),
+            Self::RenamedTo(now) => write!(f, "renamed it to {}", now.display()),
+            Self::RenamedFrom(was) => write!(f, "renamed {} to it", was.display()),
+        }
+    }
+}
+
+/// What a fitted change makes of a file that clashed. A model decided that,
+/// and nothing in the file says so. So tell the person.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum MadeOf {
+    /// The branch has no such file, and the change brings none.
+    StaysAway,
+    /// The branch has no such file, and the change brings it back.
+    ComesBack,
+    /// It is as the branch has it. What the agent did to it is not in it.
+    AsOnBranch,
+    /// The change has another version of it.
+    Another,
+    /// The branch has it, and the change deletes it.
+    Deleted,
+}
+
+/// As in "With this change it comes back".
+impl fmt::Display for MadeOf {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::StaysAway => "it stays away",
+            Self::ComesBack => "it comes back",
+            Self::AsOnBranch => "it stays as the branch has it",
+            Self::Another => "it is another version than the branch has",
+            Self::Deleted => "it is deleted",
+        })
+    }
+}
+
+impl Change {
+    /// What this change makes of a file that clashed when it was
+    /// [fitted](Self::fitted).
+    #[must_use]
+    pub fn made_of(&self, file: &NotMarked) -> MadeOf {
+        let path = &file.path;
+        let is_gone = |one: &ChangedFile| match &one.how {
+            HowChanged::Deleted => one.path == *path,
+            HowChanged::Renamed(was) => was == path,
+            _ => false,
+        };
+        let is_there = |one: &ChangedFile| one.path == *path && one.how != HowChanged::Deleted;
+        let was_there = file.on_branch.has_it();
+        if self.files.iter().any(is_there) {
+            return if was_there {
+                MadeOf::Another
+            } else {
+                MadeOf::ComesBack
+            };
+        }
+        if self.files.iter().any(is_gone) {
+            return MadeOf::Deleted;
+        }
+        if was_there {
+            MadeOf::AsOnBranch
+        } else {
+            MadeOf::StaysAway
+        }
+    }
 }
 
 /// Why a change was not fitted to the branch. It is as it was.

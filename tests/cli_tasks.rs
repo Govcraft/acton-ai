@@ -261,6 +261,39 @@ async fn a_change_that_clashes_is_fitted_and_merged() {
     assert_eq!(milk.expect("read"), "fresh and sour\n");
 }
 
+/// Git marks nothing in a file that one side deleted. Both the agent and the
+/// person hear of it.
+#[tokio::test]
+async fn a_file_that_one_side_deleted_is_named() {
+    let server = MockServer::start(vec![
+        Round::tool_call("one", "read_file", json!({ "path": "shop.txt" })),
+        writes("shop.txt"),
+        Round::text("It is fresh now."),
+        Round::text("I kept shop.txt."),
+    ])
+    .await;
+    let place = place(&server);
+    place.run(&["project", "new", "Shop"]).await;
+    place.run(&["task", "new", "Freshen the shop"]).await;
+    git(&place.shop, &["rm", "--quiet", "shop.txt"]);
+    git(&place.shop, &["commit", "--quiet", "-m", "Close the shop"]);
+
+    let done = place.run(&["task", "fit", "1"]).await;
+    let says = "shop.txt: your branch deleted it, and the agent changed it. This change brings it \
+                back.";
+    assert!(done.contains(says), "{done}");
+    let told = server.requests()[3].to_string();
+    assert!(
+        told.contains("and you changed it. Yours is there now."),
+        "{told}"
+    );
+    let change = place.json(&["task", "show", "1"]).await.to_string();
+    assert!(change.contains(r#""now":"it comes back""#), "{change}");
+    assert!(change.contains(r#""clash_answered":true"#), "{change}");
+    let merged = place.run(&["task", "merge", "1"]).await;
+    assert!(merged.contains(says), "{merged}");
+}
+
 /// The project's command looks at what an agent changed, and sends it back to
 /// work.
 #[tokio::test]

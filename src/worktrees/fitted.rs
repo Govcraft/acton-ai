@@ -14,13 +14,13 @@
 //! worktree's record says where the files go. The next step with a worktree
 //! whose files are on their way writes them anew.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
 use super::aside::{head_of, known_by_name, Head, Out};
-use super::change::{Fitted, LeftOut, NotFitted, NotMerged, WorktreeError};
+use super::change::{Fitted, LeftOut, NotFitted, NotMarked, NotMerged, SideDid, WorktreeError};
 use super::git::{parts, path_of, Checkout, GitFailed};
 use super::kept::About;
 use super::merge::is_taken;
@@ -54,6 +54,9 @@ pub(super) struct Clash {
     files: Vec<PathBuf>,
     /// Those of them in which git could mark nothing.
     not_marked: Vec<PathBuf>,
+    /// What each side did to those. An older program noted none of it.
+    #[serde(default)]
+    by_side: Vec<NotMarked>,
     /// What the commits say that changed these files on the branch since.
     commits: Vec<String>,
     /// Whether an agent that knew of it has answered since. Where git marked
@@ -73,9 +76,10 @@ impl Clash {
     pub(super) fn shown(&self) -> Fitted {
         Fitted {
             clashed: self.files.clone(),
-            not_marked: self.not_marked.clone(),
+            not_marked: self.by_side.clone(),
             commits: self.commits.clone(),
             side: self.sides[0].clone(),
+            agents_side: self.sides[1].clone(),
             has_answer: self.has_answer,
         }
     }
@@ -164,13 +168,60 @@ impl Steps {
             sides: [ours, looked.change.clone()],
             files,
             not_marked: Vec::new(),
+            by_side: Vec::new(),
             commits: Vec::new(),
             has_answer: false,
         };
         let marked = self.with_marks(&clash, &tree).await?;
         let not_marked = clash.files.iter().filter(|file| !marked.contains(file));
         clash.not_marked = not_marked.cloned().collect();
+        clash.by_side = self.by_side(looked, branch, &clash.not_marked).await?;
         Ok((tree, clash))
+    }
+
+    /// What each side did to each of `files`, where the branch has the tree
+    /// `branch`.
+    async fn by_side(
+        &self,
+        looked: &Looked,
+        branch: &str,
+        files: &[PathBuf],
+    ) -> Result<Vec<NotMarked>, GitFailed> {
+        if files.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut on_branch = self.did(&looked.start, branch).await?;
+        let mut in_change = self.did(&looked.start, &looked.change).await?;
+        let files = files.iter().map(|file| NotMarked {
+            path: file.clone(),
+            on_branch: on_branch.remove(file).unwrap_or(SideDid::Nothing),
+            in_change: in_change.remove(file).unwrap_or(SideDid::Nothing),
+        });
+        Ok(files.collect())
+    }
+
+    /// What was done to each file from `before` to `now`.
+    async fn did(&self, before: &str, now: &str) -> Result<HashMap<PathBuf, SideDid>, GitFailed> {
+        let asked = ["diff-tree", "-r", "-z", "-M", "--name-status", before, now];
+        let listed = self.theirs.git(asked).read().await?;
+        let mut listed = parts(&listed);
+        let mut did = HashMap::new();
+        while let (Some(how), Some(file)) = (listed.next(), listed.next()) {
+            let file = path_of(file);
+            match how.first() {
+                Some(b'R') => {
+                    let Some(to) = listed.next().map(path_of) else {
+                        break;
+                    };
+                    did.insert(file.clone(), SideDid::RenamedTo(to.clone()));
+                    did.insert(to, SideDid::RenamedFrom(file));
+                }
+                Some(b'A') => drop(did.insert(file, SideDid::Added)),
+                Some(b'D') => drop(did.insert(file, SideDid::Deleted)),
+                _ => drop(did.insert(file, SideDid::Changed)),
+            }
+        }
+        Ok(did)
     }
 
     /// The first lines of the newest commits up to `head` that changed one of

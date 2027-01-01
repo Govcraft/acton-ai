@@ -596,6 +596,7 @@ impl Way {
             true => ("files_so_far", "change_so_far"),
             false => {
                 say_if_it_merges(&change, &mut says);
+                say_what_clashed(&change, &mut says);
                 ("files", "change")
             }
         };
@@ -644,6 +645,24 @@ impl Way {
             }
         }
         text
+    }
+}
+
+/// What became of the files that clashed where git could not show it.
+fn say_what_clashed(change: &Change, says: &mut Value) {
+    let Some(fitted) = change.fitted.as_ref().filter(|fitted| fitted.has_answer) else {
+        return;
+    };
+    let became = fitted.not_marked.iter().map(|file| {
+        let (theirs, agents) = (&file.on_branch, &file.in_change);
+        let at = file.path.display();
+        let now = change.made_of(file);
+        format!("{at}: the user's branch {theirs}, and the agent {agents}. Now {now}.")
+    });
+    let became: Vec<String> = became.take(MOST_SHARED).collect();
+    if !became.is_empty() {
+        says["clashed_out_of_sight"] = json!(became);
+        says["tell_the_user"] = json!("What became of each of those, before they merge.");
     }
 }
 

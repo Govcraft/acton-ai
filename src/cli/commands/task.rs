@@ -1152,6 +1152,19 @@ fn told_change(change: &Change) -> Value {
         "left_out": left(change).collect::<Vec<_>>(),
         "comes_after": change.after.as_ref().map(|after| &after.made_for),
         "clashed": change.fitted.as_ref().map(|fitted| &fitted.clashed),
+        "clash_answered": change.fitted.as_ref().map(|fitted| fitted.has_answer),
+        "not_marked": change.fitted.as_ref().map(|fitted| {
+            let files = fitted.not_marked.iter();
+            let files = files.map(|file| {
+                json!({
+                    "path": file.path,
+                    "your_branch": file.on_branch.to_string(),
+                    "the_agent": file.in_change.to_string(),
+                    "now": change.made_of(file).to_string(),
+                })
+            });
+            files.collect::<Vec<_>>()
+        }),
         "brings": change.brings.iter().map(|one| &one.made_for).collect::<Vec<_>>(),
     })
 }

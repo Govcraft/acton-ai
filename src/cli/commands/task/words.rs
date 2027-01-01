@@ -14,7 +14,9 @@ use crate::projects::work::{
     TaskView,
 };
 use crate::projects::FoundProject;
-use crate::worktrees::{Change, ChangedFile, HowChanged, LeftOut, MergeAs, NotKept, NotMerged};
+use crate::worktrees::{
+    Change, ChangedFile, HowChanged, LeftOut, MadeOf, MergeAs, NotKept, NotMarked, NotMerged,
+};
 
 /// `text` in one line that a terminal can show.
 pub(super) fn line_of(text: &str) -> String {
@@ -243,14 +245,38 @@ pub(super) fn began(change: &Change) -> impl Iterator<Item = String> + '_ {
             ),
         }
     });
-    let fitted = change.fitted.iter().map(|fitted| {
+    let fitted = change.fitted.iter().flat_map(|fitted| {
         let files: Vec<_> = fitted.clashed.iter().map(|file| name(file)).collect();
-        format!(
-            "Its agent fitted it to your branch. Both had changed {}.",
-            files.join(", ")
-        )
+        let does = match fitted.has_answer {
+            true => "Its agent fitted it to your branch.",
+            false => "Its agent has to fit it to your branch, or is at it.",
+        };
+        let both = format!("{does} Both had changed {}.", files.join(", "));
+        let unseen = fitted.not_marked.iter();
+        let unseen = unseen.map(|file| one_sided(file, fitted.has_answer, change));
+        std::iter::once(both).chain(unseen)
     });
     since.chain(brings).chain(fitted)
+}
+
+/// What became of a file that clashed where git could not show it. Nothing in
+/// the files says so, and what one side did may be lost.
+fn one_sided(file: &NotMarked, has_answer: bool, change: &Change) -> String {
+    let (at, theirs, agents) = (name(&file.path), &file.on_branch, &file.in_change);
+    let theirs = line_of(&theirs.to_string());
+    let did = format!("{at}: your branch {theirs}, and the agent {agents}.");
+    let did = line_of(&did);
+    if !has_answer {
+        return did;
+    }
+    let now = match change.made_of(file) {
+        MadeOf::StaysAway => "It stays away.",
+        MadeOf::ComesBack => "This change brings it back.",
+        MadeOf::AsOnBranch => "It stays as your branch has it.",
+        MadeOf::Deleted => "This change deletes it.",
+        _ => "This change has another version of it.",
+    };
+    format!("{did} {now}")
 }
 
 /// Which change a task has, now that the person went back or forth.

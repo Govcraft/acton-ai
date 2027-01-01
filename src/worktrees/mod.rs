@@ -133,5 +133,6 @@ pub use actor::{
 };
 pub use change::{
     BeganWith, Brought, Change, ChangedFile, ComesAfter, FileDiff, Fitted, HowChanged, LeftOut,
-    MergeAs, Merged, MergesInto, NotFitted, NotKept, NotMade, NotMerged, Worktree, WorktreeError,
+    MadeOf, MergeAs, Merged, MergesInto, NotFitted, NotKept, NotMade, NotMarked, NotMerged,
+    SideDid, Worktree, WorktreeError,
 };
