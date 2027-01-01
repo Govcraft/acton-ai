@@ -34,6 +34,12 @@ const OF_MERGES: &str = " Where a task has `can_not_merge`, the user can't merge
                          `fit_task` helps where the branch changed in \
                          the same places.";
 
+/// What follows that where a check has not passed.
+const OF_CHECKS: &str = " Where a `check` is not `passed`, say so to the user in plain words when \
+                         you speak of that task, with the reason, and before you call it ready: \
+                         they decide by it. `fails_without_too` means that their check fails \
+                         without the change as well, so it says nothing about the work.";
+
 /// What follows the tasks when the person raised the project's limit.
 #[derive(Serialize, Deserialize)]
 struct OfTheProject {
@@ -188,6 +194,9 @@ impl TasksReported {
         if reports.iter().any(TaskReport::is_not_ready) {
             room += OF_MERGES.len();
         }
+        if reports.iter().any(TaskReport::is_not_found_right) {
+            room += OF_CHECKS.len();
+        }
         let reported = Self::of(reports, holds.min(MOST).saturating_sub(room));
         Self {
             limit_raised,
@@ -243,8 +252,12 @@ impl TasksReported {
             true => OF_MERGES,
             false => "",
         };
+        let of_checks = match self.reports.iter().any(TaskReport::is_not_found_right) {
+            true => OF_CHECKS,
+            false => "",
+        };
         format!(
-            "{OPENING}{SAYS}{of_limits}{of_merges}\n{}",
+            "{OPENING}{SAYS}{of_limits}{of_merges}{of_checks}\n{}",
             lines.join("\n")
         )
     }
@@ -271,6 +284,14 @@ impl TaskReport {
     /// Whether its change can't be merged, or could not.
     const fn is_not_ready(&self) -> bool {
         self.can_not_merge.is_some() || self.merge_refused.is_some()
+    }
+
+    /// Whether a check looked at its work and did not find it right.
+    const fn is_not_found_right(&self) -> bool {
+        matches!(
+            self.check,
+            Some(CheckOutcome::Failed(_) | CheckOutcome::Undecided(_))
+        )
     }
 
     fn line(&self) -> String {
@@ -332,6 +353,7 @@ mod tests {
     use super::*;
     use crate::memory::note::{cap_for, read, wrap, Noted};
     use crate::messages::Message;
+    use crate::projects::work::{CheckFailure, Undecided};
 
     fn answered(task: u32, said: &str) -> TaskReport {
         TaskReport {
@@ -366,6 +388,26 @@ mod tests {
         let said = read(&Message::user(note)).expect("a user message");
         assert!(!said.asks);
         assert_eq!(said.notes, [Noted::TasksReported(told)]);
+    }
+
+    #[test]
+    fn a_check_that_did_not_pass_is_for_the_person() {
+        let right = TasksReported::of(vec![answered(1, "Done.")], MOST);
+        assert!(!right.note().contains(OF_CHECKS));
+        let failed = CheckFailure::Exited(1);
+        for outcome in [
+            CheckOutcome::Failed(failed),
+            CheckOutcome::Undecided(Undecided::FailsWithoutToo(failed)),
+        ] {
+            let task = TaskReport {
+                check: Some(outcome),
+                ..answered(1, &"word ".repeat(2_000))
+            };
+            let news = TasksReported::with_limit(vec![task; 9], false, MOST);
+            let note = news.note();
+            assert!(note.contains(OF_CHECKS) && note.len() <= MOST, "{note}");
+            assert_eq!(TasksReported::read(&note), Some(news));
+        }
     }
 
     #[test]

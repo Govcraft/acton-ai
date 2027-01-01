@@ -11,7 +11,7 @@ use crate::cli::projects::{folder_in, limit};
 use crate::cli::settings::tilde;
 use crate::projects::work::{
     CheckOutcome, CheckStep, EndedBy, ProjectView, Spending, Task, TaskError, TaskNow, TaskStage,
-    TaskView,
+    TaskView, Undecided,
 };
 use crate::projects::FoundProject;
 use crate::worktrees::{
@@ -50,7 +50,7 @@ pub(super) fn row(view: &TaskView) -> (&'static str, Option<String>) {
     match &view.task.stage {
         TaskStage::Waiting => ("not begun", None),
         TaskStage::Working if view.now == TaskNow::Open => ("at work", None),
-        TaskStage::Working | TaskStage::BrokenOff => ("broken off", None),
+        TaskStage::Working | TaskStage::BrokenOff => ("broken off", cut_off(&view.task)),
         TaskStage::Stopped => ("stopped", None),
         TaskStage::Failed { why } => ("failed", Some(line_of(why))),
         TaskStage::Answered { .. } => match view.task.check.as_ref().map(|it| &it.outcome) {
@@ -73,6 +73,21 @@ pub(super) fn row(view: &TaskView) -> (&'static str, Option<String>) {
         TaskStage::Closed => ("closed", None),
         TaskStage::WorktreeGone => ("worktree gone", None),
     }
+}
+
+/// What is known of the work of a task whose program ended.
+fn cut_off(task: &Task) -> Option<String> {
+    let says = match &task.check.as_ref()?.outcome {
+        CheckOutcome::Undecided(Undecided::NotFinished { failed: None }) => {
+            "its check has not finished"
+        }
+        CheckOutcome::Undecided(Undecided::NotFinished { .. }) => {
+            "its check has failed, and has not finished"
+        }
+        CheckOutcome::Failed(_) => "its last check failed",
+        _ => return None,
+    };
+    Some(says.to_string())
 }
 
 /// What was used and what may be, as in `used $0.21 of $2.50, 14,000 tokens`.
@@ -179,13 +194,22 @@ fn goes_on(view: &TaskView) -> Option<String> {
         return None;
     }
     let (program, number) = (program_name(), task.number);
+    let check = task.check.as_ref().map(|check| &check.outcome);
+    let is_cut_off = matches!(
+        check,
+        Some(CheckOutcome::Undecided(Undecided::NotFinished { .. }))
+    );
     let when = match task.ended_by {
+        Some(EndedBy::ThePersonLeft) if is_cut_off => "You left before its work was checked.",
         Some(EndedBy::ThePersonLeft) => "You left while its agent worked.",
+        _ if is_cut_off => "The program ended before the check of its work did.",
         _ => "The program ended while its agent worked.",
     };
-    Some(format!(
-        "{when} `{program} task start {number}` has it go on where it was."
-    ))
+    let on = match is_cut_off {
+        true => "checks it again",
+        false => "has it go on where it was",
+    };
+    Some(format!("{when} `{program} task start {number}` {on}."))
 }
 
 /// The files that differ, after a line that counts them.

@@ -368,6 +368,60 @@ async fn work_is_checked_with_the_projects_command() {
     );
 }
 
+/// The program is killed while the work is checked. Whoever looks at the task
+/// or merges it hears that nobody found it right, and how far the check was.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_check_that_was_cut_off_is_said_before_a_merge() {
+    let in_the_first = ("sleep 300", "it has not finished");
+    // Without the change there is no milk.
+    let in_the_second = ("test -e milk.txt && exit 1; sleep 300", "exit code 1");
+    for (command, is_noted) in [in_the_first, in_the_second] {
+        let server = MockServer::start(vec![writes("milk.txt"), Round::text("Milk.")]).await;
+        let place = place(&server);
+        let new = ["project", "new", "Shop", "--check", command];
+        place.run(&new).await;
+        let mut works = place.command(&["task", "new", "Add milk"]);
+        let works = works.kill_on_drop(true).stdout(Stdio::null());
+        let mut works = works.stderr(Stdio::null()).spawn().expect("it starts");
+        let noted = async {
+            loop {
+                let list = place.json(&["task", "list"]).await;
+                let says = list["tasks"][0]["check"]["says"].as_str();
+                if says.is_some_and(|says| says.contains(is_noted)) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        };
+        let in_time = tokio::time::timeout(Duration::from_secs(60), noted).await;
+        in_time.expect("the check has begun");
+        works.kill().await.expect("`kill -9`");
+
+        let has_failed = is_noted == "exit code 1";
+        let list = place.run(&["task", "list"]).await;
+        let (row, says) = match has_failed {
+            true => (
+                "its check has failed, and has not finished",
+                format!("Its check has failed: `{command}` ended with exit code 1."),
+            ),
+            false => (
+                "its check has not finished",
+                "Its check has not finished, so nobody can tell".to_string(),
+            ),
+        };
+        assert!(list.contains(row), "{list}");
+        let shown = place.run(&["task", "show", "1"]).await;
+        assert!(shown.contains(&says), "{shown}");
+        let again = "The program ended before the check of its work did.";
+        assert!(shown.contains(again), "{shown}");
+        let merged = place.run(&["task", "merge", "1"]).await;
+        assert!(merged.contains(&says), "{merged}");
+        let milk = std::fs::read_to_string(place.shop.join("milk.txt"));
+        assert_eq!(milk.expect("read"), "fresh\n");
+    }
+}
+
 /// Another agent looks at what one changed, and says what is wrong with it.
 #[tokio::test]
 async fn a_second_agent_looks_at_the_work() {

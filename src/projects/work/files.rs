@@ -207,6 +207,11 @@ pub(super) enum Changed {
         check: Option<Box<TaskCheck>>,
         said: Option<String>,
     },
+    /// A check of its work is so far, and goes on.
+    CheckedSoFar(Box<TaskCheck>),
+    /// Its chat was opened, and ends with this answer. Nobody worked on it
+    /// since, so what is known of the work stays known.
+    FoundAnswered(TaskStage),
     /// Its change was fitted to the branch, and nobody has checked that.
     Fitted,
     /// The other version of its change is in its worktree now.
@@ -520,6 +525,12 @@ fn make_change(folder: &Path, number: u32, change: Changed) -> Result<Task, Task
         Changed::Stage(stage @ TaskStage::Answered { .. }) if task.stage == stage => {
             task.ends_as = None;
         }
+        Changed::FoundAnswered(stage) => {
+            task.went_on = false;
+            is_at(&mut task, stage);
+            task.ends_as = None;
+        }
+        Changed::CheckedSoFar(check) => task.check = Some(*check),
         Changed::Stage(stage) => {
             let still_works = task.stage == stage && stage == TaskStage::Working;
             task.went_on &= still_works;
