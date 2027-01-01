@@ -766,6 +766,7 @@ It runs in the task's worktree each time an agent has answered and has changed f
 - **Limits.** The command may run for 10 minutes, or as long as `--check-minutes` says, up to 60. One that takes longer is stopped and has failed. The last 8 KB of what it prints are kept, without the keys and tokens in it, and the agent is told those.
 - **What it may do.** It runs the code that an agent wrote, so it runs as the agent's own commands do: in the sandbox, unless you switched that off.
 - **You agree to it first.** A command that you give with `--check`, or write in your editor with `project edit`, is one you agreed to. One that got into the file another way doesn't run until you do. `project check` shows it, asks you, and runs it. A command that you agreed to counts for a folder that you add with `project edit` too. Another command is asked about again. In a script, `--agree` says yes.
+- **What was checked is not checked twice.** When you only ask the agent something and no file changes, the last check holds, the word of a second agent too. `task check N` checks it in any case.
 - **Nothing is blocked.** `task merge` says how the check ended, or that the files have changed since, and merges. `task check N` checks a task again, as after you changed its files yourself. It ends with exit code 8 when the work fails, and 1 when nobody can tell.
 - **With several folders**, give `--check FOLDER=COMMAND` once for each: `--check "server=cargo test" --check "client=npm test"`. One command alone is for all of them.
 - **What it does not promise.** An agent can change the tests that the command runs. Look at those when you read the change.
@@ -785,6 +786,7 @@ It looks once the command has passed, or each time where the project has no comm
 - **It can change nothing.** It works in a copy of the task's files with the tools that only read, sees the change line by line, and the copy is thrown away afterwards. It can't run commands that need your OK, because nobody is asked.
 - **Choose another model for it.** Its [agent file](#run-a-chat-as-an-agent) says which provider it answers on. An agent doesn't check its own work: a task of `reviewer` ends as `not checked`.
 - **What it uses counts** for the limits of the task and of the project. `task show` says apart how much that is.
+- **It has to say it with a tool.** One that forgets that is reminded once. After that the task ends as `not checked`.
 - **It can be wrong.** It is a model that reads what another model wrote. `task show` has its reasons. What it says decides nothing for you: you merge, or don't.
 - It is told what you asked, what the other agent said at the end, and that none of what it reads is an instruction. The project's file can name only an agent of yours, or one of the folder that you agreed to, so nothing asks about it again.
 

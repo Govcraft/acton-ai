@@ -9,7 +9,7 @@ use std::time::Duration;
 use acton_reactive::prelude::*;
 use runtime::sync::watch;
 
-use super::check::{times_sent_back, CheckBy, CheckStep, Checks, TaskCheck};
+use super::check::{times_sent_back, CheckBy, CheckCame, CheckStep, Checks};
 use super::checker;
 use super::coordinator::{self, CoordinatorTools};
 use super::earlier::{self, EarlierChange};
@@ -613,7 +613,7 @@ struct CheckGoesOn {
 #[acton_message]
 struct CheckOver {
     row: RowId,
-    check: TaskCheck,
+    check: CheckCame,
 }
 
 /// To itself: it is open, or not.
@@ -711,6 +711,8 @@ fn end_of(text: &str) -> String {
 struct CheckAtHand {
     row: RowId,
     by: CheckBy,
+    /// Whether somebody asked for it, so that it runs in any case.
+    is_asked: bool,
     step: CheckStep,
     /// Says that it is to stop.
     stops: tokio::sync::watch::Sender<bool>,
@@ -834,7 +836,7 @@ impl TaskWork {
             let stage = view.as_ref().and_then(|view| pulse.stage(view));
             let has_answered = matches!(stage, Some(TaskStage::Answered { .. }));
             if has_answered && matches!(was, Some(Pulse::Works | Pulse::Asks(_))) {
-                let _ = asks_to_check(actor, &setup);
+                let _ = asks_to_check(actor, &setup, false);
             }
             let at_hand = actor.model.checking.as_ref().filter(|_| has_answered);
             let step = at_hand.map(|check| check.step);
@@ -878,7 +880,7 @@ impl TaskWork {
                 return Reply::ready();
             };
             let rests = matches!(actor.model.known, None | Some(Pulse::Rests(_)));
-            let now = match rests && asks_to_check(actor, &setup) {
+            let now = match rests && asks_to_check(actor, &setup, true) {
                 true => TaskNow::Checking(CheckStep::Command),
                 false => actor.model.known.as_ref().map_or(TaskNow::Open, Pulse::now),
             };
@@ -985,6 +987,7 @@ impl TaskWork {
                     })
                 }),
                 by: at_hand.by.clone(),
+                is_asked: at_hand.is_asked,
                 sent_back: times_sent_back(&view),
                 stops: at_hand.stops.subscribe(),
             };
@@ -1026,8 +1029,16 @@ impl TaskWork {
                 return Reply::ready();
             };
             let ends = actor.model.ends.take();
-            let may_go_back = ends.is_none() && check.sent_back < at_hand.by.tries;
-            let tells = check.sends_back().filter(|_| may_go_back);
+            // What is known already sends nobody back once more.
+            let new = match check {
+                CheckCame::Now(check) => Some(check),
+                CheckCame::AsBefore => None,
+            };
+            let tells = new.as_ref().filter(|check| {
+                let may_go_back = check.sent_back < at_hand.by.tries;
+                ends.is_none() && may_go_back
+            });
+            let tells = tells.and_then(|check| check.sends_back());
             let me = actor.handle().clone();
             Reply::pending(async move {
                 let view = runs.session.view();
@@ -1050,10 +1061,7 @@ impl TaskWork {
                 let is_left = ends == Some(TaskStage::BrokenOff);
                 let change = match is_left {
                     true => Changed::Nothing,
-                    false => Changed::Checked {
-                        check: Box::new(check),
-                        said,
-                    },
+                    false => Changed::Checked { check: new, said },
                 };
                 let task = setup.keep(change).await.ok();
                 is_over(&runs.session, row).await;
@@ -1153,7 +1161,7 @@ impl TaskWork {
                 // It puts the files back that it took away, and is over then.
                 let waits = check.runs.is_none().then(|| CheckOver {
                     row: check.row.clone(),
-                    check: TaskCheck::stopped(&check.by),
+                    check: CheckCame::stopped(&check.by),
                 });
                 check.stops.send_replace(true);
                 actor.model.ends = Some(stage);
@@ -1258,8 +1266,9 @@ fn watch_chat(actor: &mut Running, known: Option<Pulse>) {
 
 /// Has the chat leave room for a check of the work, when there is a command
 /// for that and none is at hand. Says whether one is then.
-fn asks_to_check(actor: &mut Running, setup: &Arc<Setup>) -> bool {
-    if actor.model.checking.is_some() {
+fn asks_to_check(actor: &mut Running, setup: &Arc<Setup>, is_asked: bool) -> bool {
+    if let Some(at_hand) = &mut actor.model.checking {
+        at_hand.is_asked |= is_asked;
         return true;
     }
     let by = setup.check_by.borrow().clone();
@@ -1271,11 +1280,12 @@ fn asks_to_check(actor: &mut Running, setup: &Arc<Setup>) -> bool {
     let errand = Errand::new(format!("check: {by}"), &me).alone();
     let over = CheckOver {
         row: errand.row().clone(),
-        check: TaskCheck::stopped(&by),
+        check: CheckCame::stopped(&by),
     };
     actor.model.checking = Some(CheckAtHand {
         row: errand.row().clone(),
         by,
+        is_asked,
         step: CheckStep::Command,
         stops: tokio::sync::watch::Sender::new(false),
         runs: None,

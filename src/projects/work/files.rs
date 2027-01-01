@@ -201,9 +201,10 @@ pub(super) enum Changed {
     PutOff,
     Worktree(WorktreeId),
     /// This came of checking its work. `said` is the end of its answer, and
-    /// `None` when the agent goes back to work for it.
+    /// `None` when the agent goes back to work for it. Without a `check`,
+    /// what is known from the last one holds.
     Checked {
-        check: Box<TaskCheck>,
+        check: Option<Box<TaskCheck>>,
         said: Option<String>,
     },
     /// Its change was fitted to the branch, and nobody has checked that.
@@ -547,10 +548,12 @@ fn make_change(folder: &Path, number: u32, change: Changed) -> Result<Task, Task
             }
         }
         Changed::Checked { check, said } => {
-            if let Some(by_agent) = &check.by_agent {
-                task.spent_on_checks.add(&by_agent.spent);
+            if let Some(check) = check {
+                if let Some(by_agent) = &check.by_agent {
+                    task.spent_on_checks.add(&by_agent.spent);
+                }
+                task.check = Some(*check);
             }
-            task.check = Some(*check);
             if let Some(said) = said {
                 task.went_on = false;
                 is_at(&mut task, TaskStage::Answered { said });

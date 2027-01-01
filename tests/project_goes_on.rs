@@ -280,8 +280,10 @@ async fn another_model_takes_over_only_on_the_persons_word() {
     let view = app.once(went_on).await;
     let task = &view.task(one).expect("it is there").task;
     if let TaskStage::Answered { said } = &task.stage {
-        let may_have_run = said.contains("most likely did not run") || said.contains("partly run");
-        assert!(may_have_run, "{said}");
+        // It may also have noted that nobody was left to ask, as the program
+        // ended around it.
+        let is_told = said.contains("did not run") || said.contains("partly run");
+        assert!(is_told, "{said}");
     }
     app.ends().await;
 }

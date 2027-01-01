@@ -499,6 +499,75 @@ async fn a_second_agent_looks_at_what_the_command_has_passed() {
     app.ends().await;
 }
 
+#[tokio::test]
+async fn work_that_did_not_change_is_not_looked_at_again_unasked() {
+    let machine = Machine::new();
+    let app = machine.app(|_| {}).await;
+    app.is_looked_at_by("reviewer").await;
+    let looks = || {
+        let asked = machine.model.asked.lock().expect("a lock");
+        let by_it = asked.iter().filter(|(_, tools)| {
+            let mut tools = tools.iter();
+            tools.any(|tool| tool == "verdict")
+        });
+        by_it.count()
+    };
+    let one = app.hands_out("write note.txt good").await;
+    let first = app.check_of(one).await;
+    assert_eq!(first.outcome, CheckOutcome::Passed);
+    let (once, spent) = (looks(), app.answered(one).await.spent_on_checks);
+
+    // They only ask it something.
+    let has_answered = |times: usize| {
+        move |view: &ProjectView| {
+            view.task(one).is_some_and(|one| {
+                let is_over = matches!(one.now, TaskNow::Open | TaskNow::AtRest);
+                is_over && one.task.later.len() == times
+            })
+        }
+    };
+    app.follow_up(one, "why?").await.expect("it is told");
+    app.once(has_answered(1)).await;
+    let task = app.answered(one).await;
+    assert_eq!(task.check.as_ref(), Some(&first));
+    assert_eq!((looks(), &task.spent_on_checks), (once, &spent));
+
+    // It looks where they ask for that, and at other work.
+    app.checks(one).await.expect("it is checked");
+    app.is_checked(one).await;
+    assert_eq!(app.check_of(one).await.outcome, CheckOutcome::Passed);
+    let twice = looks();
+    assert!(twice > once, "{twice} after {once}");
+    app.follow_up(one, "write note.txt better")
+        .await
+        .expect("it is told");
+    app.once(has_answered(2)).await;
+    let check = app.check_of(one).await;
+    assert_ne!(check.of, first.of);
+    assert!(looks() > twice);
+    app.ends().await;
+}
+
+#[tokio::test]
+async fn a_second_agent_is_reminded_of_its_verdict_once() {
+    let machine = Machine::new();
+    let app = machine.app(|_| {}).await;
+    app.is_looked_at_by("reviewer").await;
+    let one = app.hands_out("write note.txt mumble").await;
+    let check = app.check_of(one).await;
+    assert_eq!(check.outcome, CheckOutcome::Passed);
+    let said = check.by_agent.expect("it was asked");
+    assert_eq!(said.why, "It is fine, as I said.");
+
+    let two = app.hands_out("write note.txt shrug").await;
+    let check = app.check_of(two).await;
+    assert_eq!(check.outcome, CheckOutcome::Undecided(Undecided::NoVerdict));
+    let last = machine.model.heard.lock().expect("a lock").last().cloned();
+    let last = last.expect("it was asked");
+    assert_eq!(last.matches("You have not called `verdict` yet").count(), 1);
+    app.ends().await;
+}
+
 /// The person sees what a command says of their own files. It needs no word of
 /// theirs and no place in the project's file.
 #[tokio::test]
