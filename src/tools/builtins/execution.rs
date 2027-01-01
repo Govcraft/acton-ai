@@ -14,7 +14,8 @@ use std::sync::Arc;
 
 use serde_json::Value;
 
-use super::{with_sent_before, EDIT_FILE_TOOL, WRITE_FILE_TOOL};
+use super::{with_sent_before, WriteFileTool, EDIT_FILE_TOOL, READ_FILE_TOOL, WRITE_FILE_TOOL};
+use crate::known_files::{KnownFiles, Knows, Seen};
 use crate::tools::definition::BoxedToolExecutor;
 use crate::tools::sandbox::SandboxedExecution;
 use crate::tools::tool_trait::ToolFuture;
@@ -121,6 +122,62 @@ impl BuiltinExecutor {
             self.call(with_sent_before(args, Some(sent_before)))
         } else {
             self.call(args)
+        }
+    }
+
+    /// Runs a call for a chat that keeps in `known` what it read.
+    /// `sent_before` is as for [`call_again`](Self::call_again), `None`
+    /// where nobody counts.
+    ///
+    /// The file tools are told what is known beside the call's arguments,
+    /// and say beside their results what they saw, wherever they run.
+    pub(crate) fn call_knowing(
+        &self,
+        args: Value,
+        sent_before: Option<usize>,
+        known: &KnownFiles,
+    ) -> ToolFuture {
+        let (this, known) = (self.clone(), known.clone());
+        let is_file_tool = matches!(
+            self.tool_name.as_str(),
+            READ_FILE_TOOL | EDIT_FILE_TOOL | WRITE_FILE_TOOL
+        );
+        if !is_file_tool {
+            return match sent_before {
+                Some(before) => self.call_again(args, before),
+                None => self.call(args),
+            };
+        }
+        Box::pin(async move {
+            let knows = this.knows(&args, &known).await;
+            let args = knows.beside(with_sent_before(args, sent_before));
+            let mut result = this.call(args).await?;
+            if let Some(seen) = Seen::take_from(&mut result) {
+                known.sees(seen).await;
+            }
+            Ok(result)
+        })
+    }
+
+    /// Why `write_file` would not replace its file, as it is now. It is
+    /// asked before a person is.
+    pub(crate) async fn unread(&self, args: Value, known: &KnownFiles) -> Option<ToolError> {
+        if self.tool_name != WRITE_FILE_TOOL {
+            return None;
+        }
+        let MayChange::File(file) = self.may_change(&args) else {
+            return None;
+        };
+        let args = known.of(&file).await.beside(args);
+        let look = tokio::task::spawn_blocking(move || WriteFileTool::unread(args, &file));
+        look.await.ok().flatten()
+    }
+
+    /// What is known of the file that the call replaces.
+    async fn knows(&self, args: &Value, known: &KnownFiles) -> Knows {
+        match self.may_change(args) {
+            MayChange::File(file) if self.tool_name == WRITE_FILE_TOOL => known.of(&file).await,
+            _ => Knows::Nothing,
         }
     }
 

@@ -126,3 +126,29 @@ async fn a_database_in_the_project_is_closed_to_the_tools_and_the_project_is_not
     assert!(dir.path().join("typed/index.ts").exists(), "{results:?}");
     assert!(results[3].contains("one"), "{results:?}");
 }
+
+/// With the sandbox on, the tool runs in a process of its own, and has to
+/// hear what the chat knows all the same.
+#[tokio::test]
+async fn a_chat_does_not_replace_a_file_that_it_has_not_read() {
+    let write = |path: &str| tool("write_file", json!({"path": path, "content": "new"}));
+    for sandbox in ["", "\n[sandbox]\nhardening = \"besteffort\"\n"] {
+        let server = MockServer::start(vec![
+            write("a.txt"),
+            tool("read_file", json!({"path": "a.txt"})),
+            write("a.txt"),
+            write("a.txt"),
+            Round::text("done"),
+        ])
+        .await;
+        let dir = project(&server, sandbox);
+
+        chat(dir.path()).await;
+
+        let requests = server.requests();
+        let told = mock_llm::tool_results(requests.last().expect("a request"));
+        assert!(told[0].contains("have not read it"), "{told:?}");
+        assert!(told[2].contains("success"), "{told:?}");
+        assert!(told[3].contains("success"), "{told:?}");
+    }
+}

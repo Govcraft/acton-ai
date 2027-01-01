@@ -2,6 +2,7 @@
 //!
 //! Writes content to a file, creating parent directories if needed.
 
+use crate::known_files::{hash_of, How, Knows, Seen};
 use crate::tools::security::{PathValidator, Spot};
 use crate::tools::{MayChange, ToolConfig, ToolError, ToolExecutionFuture, ToolExecutorTrait};
 use serde::Deserialize;
@@ -39,6 +40,10 @@ struct WriteFileArgs {
     /// call has been made before in the turn.
     #[serde(rename = "_sent_before", default)]
     sent_before: Option<u32>,
+    /// Set by the prompt loop, never by the model: what the chat knows
+    /// of the file. Without it any file is replaced.
+    #[serde(rename = "_known", default)]
+    known: Option<Knows>,
 }
 
 impl WriteFileArgs {
@@ -58,6 +63,15 @@ impl WriteFileArgs {
         let first = self.sent_before == Some(0);
         let why = first.then(|| ends("content", &self.content, &["path", "content"]));
         Some(ToolError::execution_failed("write_file", why.flatten()?))
+    }
+
+    /// Why the file is not replaced, which holds `now`. Nothing is lost when
+    /// that is what it will hold.
+    fn unread(&self, now: &[u8]) -> Option<String> {
+        let knows = self.known.as_ref()?;
+        (now != self.content.as_bytes())
+            .then(|| knows.refuses(&self.path, now))
+            .flatten()
     }
 }
 
@@ -114,6 +128,19 @@ impl WriteFileTool {
             .with_kept_out(self.kept_out.clone())
             .with_kept_out(self.shielded.clone())
             .with_unwritable(self.unwritable.clone())
+    }
+
+    /// Why a call with `args`, which say what the chat [knows](Knows), will
+    /// not replace `file`. `None` also when that can't be told yet: the call
+    /// looks again when it runs.
+    pub(crate) fn unread(args: Value, file: &Path) -> Option<ToolError> {
+        let args = WriteFileArgs::parse(args).ok()?;
+        // A pipe would keep whoever reads it waiting.
+        if !std::fs::symlink_metadata(file).ok()?.is_file() {
+            return None;
+        }
+        let why = args.unread(&std::fs::read(file).ok()?)?;
+        Some(ToolError::execution_failed("write_file", why))
     }
 
     /// Returns the tool configuration for registration.
@@ -197,18 +224,32 @@ impl ToolExecutorTrait for WriteFileTool {
 
             // Write the file
             let bytes_written = args.content.len();
-            let content = args.content;
-            super::at_spot(&validator, &validated_path, move |spot| {
-                spot.write(content.as_bytes())
-            })
-            .await
-            .map_err(|e| refused(&validated_path, "failed to write file", &e))?;
-
-            Ok(json!({
+            let mut result = json!({
                 "success": true,
                 "path": args.path,
                 "bytes_written": bytes_written
-            }))
+            });
+            if args.known.is_some() {
+                let seen = Seen {
+                    path: validated_path.clone(),
+                    hash: hash_of(args.content.as_bytes()),
+                    how: How::Written,
+                };
+                seen.put_into(&mut result);
+            }
+            let unread = super::at_spot(&validator, &validated_path, move |spot| {
+                let content = args.content.as_bytes();
+                match args.known {
+                    Some(_) => spot.write_unless(content, |now| args.unread(now)),
+                    None => spot.write(content).map(|()| None),
+                }
+            })
+            .await
+            .map_err(|e| refused(&validated_path, "failed to write file", &e))?;
+            match unread {
+                Some(why) => Err(ToolError::execution_failed("write_file", why)),
+                None => Ok(result),
+            }
         })
     }
 

@@ -117,6 +117,8 @@ pub(crate) struct Rules {
     /// The most when the configuration doesn't say either, where that is not
     /// the library's own.
     pub(crate) rounds_unless_set: Option<usize>,
+    /// Whether a file has to be read before it is replaced, as in a chat.
+    pub(crate) reads_first: bool,
     /// Which of the tools whose [answers change from day to
     /// day](CHANGES_BY_THE_DAY) the job named, and so has.
     pub(crate) names_live: Vec<&'static str>,
@@ -200,6 +202,7 @@ impl Rules {
             // A turn of a chat that was kept as a case gets as far as it did
             // there.
             rounds_unless_set: is_the_chat.then_some(CHAT_MAX_TOOL_ROUNDS),
+            reads_first: is_the_chat,
             names_live,
             template: job.message_template,
         })
@@ -580,5 +583,6 @@ mod tests {
         assert_eq!(chat.rounds_unless_set, Some(CHAT_MAX_TOOL_ROUNDS));
         let it = settled(&mut config, "it").await.expect("it settles");
         assert_eq!(it.rounds_unless_set, None);
+        assert!(chat.reads_first && !it.reads_first);
     }
 }

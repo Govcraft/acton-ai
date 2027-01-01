@@ -48,6 +48,7 @@ use crate::conversation::TurnEnded;
 use crate::error::{ActonAIError, Advice};
 use crate::extract::{ensure_name_is_available, AnswerSpec, StructuredSpec};
 use crate::facade::ActonAI;
+use crate::known_files::{KnownFiles, ReadsFirst};
 use crate::llm::{ExtraBody, SamplingParams};
 use crate::messages::{
     Content, ContentPart, Image, ImageSource, LLMRequest, Message, MessageRole, StopReason,
@@ -59,6 +60,7 @@ use crate::tools::{MayChange, PersonSaid, ToolError};
 use crate::types::{AgentId, CorrelationId, TurnId};
 use acton_reactive::prelude::*;
 use caller::Listener;
+use futures::future::BoxFuture;
 use futures::FutureExt;
 use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
@@ -299,6 +301,11 @@ type ToolResultCallback = Box<dyn FnMut(Result<&serde_json::Value, &str>) + Send
 /// speak the same future type rather than two structurally-equal aliases.
 use crate::tools::ToolFuture;
 
+/// What a chat knows of its files, as the turn hands it to a tool.
+#[doc(hidden)]
+#[derive(Clone, Debug)]
+pub struct KnownToTools(pub(crate) KnownFiles);
+
 /// Trait for tool execution functions.
 ///
 /// This trait allows both closures and custom executors to be used
@@ -339,6 +346,36 @@ pub trait ToolExecutorFn: Send + Sync {
     fn call_again(&self, args: serde_json::Value, sent_before: usize) -> ToolFuture {
         let _ = sent_before;
         self.call(args)
+    }
+
+    /// Runs a call for a chat that keeps what it knows of its files.
+    ///
+    /// Only the built-in file tools have to do with that. Every other tool
+    /// runs as it does without.
+    #[doc(hidden)]
+    fn call_knowing(
+        &self,
+        args: serde_json::Value,
+        sent_before: Option<usize>,
+        known: &KnownToTools,
+    ) -> ToolFuture {
+        let _ = known;
+        match sent_before {
+            Some(before) => self.call_again(args, before),
+            None => self.call(args),
+        }
+    }
+
+    /// Why a call would be refused for a file that the chat has not read. It
+    /// is asked before a person is asked about the call.
+    #[doc(hidden)]
+    fn unread<'a>(
+        &'a self,
+        args: &'a serde_json::Value,
+        known: &'a KnownToTools,
+    ) -> BoxFuture<'a, Option<ToolError>> {
+        let _ = (args, known);
+        Box::pin(std::future::ready(None))
     }
 
     /// Why a call with these arguments, which the turn has already made
@@ -431,6 +468,24 @@ impl ToolExecutorFn for crate::tools::builtins::BuiltinExecutor {
 
     fn call_again(&self, args: serde_json::Value, sent_before: usize) -> ToolFuture {
         crate::tools::builtins::BuiltinExecutor::call_again(self, args, sent_before)
+    }
+
+    fn call_knowing(
+        &self,
+        args: serde_json::Value,
+        sent_before: Option<usize>,
+        known: &KnownToTools,
+    ) -> ToolFuture {
+        crate::tools::builtins::BuiltinExecutor::call_knowing(self, args, sent_before, &known.0)
+    }
+
+    fn unread<'a>(
+        &'a self,
+        args: &'a serde_json::Value,
+        known: &'a KnownToTools,
+    ) -> BoxFuture<'a, Option<ToolError>> {
+        let unread = crate::tools::builtins::BuiltinExecutor::unread;
+        Box::pin(unread(self, args.clone(), &known.0))
     }
 
     fn may_change(&self, args: &serde_json::Value) -> MayChange {
@@ -756,6 +811,8 @@ pub struct PromptBuilder {
     recorder: Option<crate::record::RunRecorder>,
     /// What keeps the files its tools change.
     files: Option<crate::kept_files::TurnFiles>,
+    /// Whether `write_file` has to have read what it replaces.
+    reads_first: ReadsFirst,
     /// Where the turn says what its tool work leaves for a history, when
     /// the caller keeps one.
     kept: Option<kept::Keeper>,
@@ -849,6 +906,7 @@ impl PromptBuilder {
             context_sources: Vec::new(),
             recorder: None,
             files: None,
+            reads_first: ReadsFirst::No,
             kept: None,
             keeps_rounds: false,
             add_from: None,
@@ -1818,6 +1876,30 @@ impl PromptBuilder {
         self
     }
 
+    /// Has `write_file` refuse to replace a file that the model has not read
+    /// in this turn, or that changed since.
+    ///
+    /// The refusal tells the model what to do: to read the file first, or to
+    /// change a part with `edit_file`. A file that is new or empty is written
+    /// as ever, and so is one that the turn wrote itself. Agents that the turn
+    /// delegates to have to read for themselves. Off, `write_file` replaces
+    /// whatever is there. A command that `bash` runs is not looked at.
+    ///
+    /// For a whole conversation there is
+    /// [`ConversationBuilder::read_before_replacing`](crate::conversation::ConversationBuilder::read_before_replacing).
+    #[must_use]
+    pub fn read_before_replacing(mut self) -> Self {
+        self.reads_first = ReadsFirst::InThisTurn;
+        self
+    }
+
+    /// As [`read_before_replacing`](Self::read_before_replacing), where what
+    /// was read is in `known`.
+    pub(crate) fn knowing_files(mut self, known: &KnownFiles) -> Self {
+        self.reads_first = ReadsFirst::Knowing(known.clone());
+        self
+    }
+
     /// Enables the built-in tools configured on the runtime.
     ///
     /// This method adds all tools that were configured via
@@ -2195,6 +2277,7 @@ impl PromptBuilder {
             context_sources: _,
             recorder,
             files,
+            reads_first,
             kept,
             keeps_rounds,
             add_from,
@@ -2481,6 +2564,7 @@ impl PromptBuilder {
             },
             seed,
         );
+        let known = reads_first.known(runtime.runtime()).await;
         let driver = TurnDriver {
             audit: runtime
                 .audit()
@@ -2511,6 +2595,7 @@ impl PromptBuilder {
             resumed,
             recorder,
             files,
+            known: known.map(KnownToTools),
             limits: round_limits,
             kept,
             keeps_rounds,

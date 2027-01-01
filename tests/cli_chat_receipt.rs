@@ -1280,7 +1280,6 @@ async fn a_session_opened_twice_leaves_nothing_behind_when_it_is_deleted() {
     ])
     .await;
     let dir = project(&server, "");
-    std::fs::write(dir.path().join("notes.txt"), "old").expect("a file");
 
     on_a_terminal(dir.path(), |terminal| {
         typing(
@@ -1503,7 +1502,6 @@ async fn a_turn_after_a_tool_call_is_run_again_with_the_call_before_it() {
     ])
     .await;
     let dir = project(&server, "");
-    std::fs::write(dir.path().join("notes.txt"), "old").expect("a file");
     let shown = on_a_terminal(dir.path(), |terminal| {
         typing(
             terminal,

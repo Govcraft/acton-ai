@@ -474,6 +474,9 @@ impl Ready {
         if input.trial_of().is_some() {
             prompt = prompt.wait_for_room();
         }
+        if self.settled.rules.reads_first {
+            prompt = prompt.read_before_replacing();
+        }
         if !input.said_before.is_empty() {
             let said = input.said_before.iter().cloned();
             prompt = prompt.messages(said.chain([Message::user(message)]));

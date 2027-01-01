@@ -207,7 +207,7 @@ Writes content to a file, creating parent directories if needed.
 **Behavior:**
 - Path must be absolute, or relative to the directory the tool is confined to.
 - Parent directories are created automatically if they do not exist.
-- Overwrites existing files.
+- Overwrites existing files. A turn or a conversation built with `read_before_replacing()` refuses to overwrite one that the model has not read whole with `read_file`, or that changed since. `acton-ai chat` works that way.
 - Marked as requiring sandbox (`sandboxed: true`).
 
 ---

@@ -108,6 +108,7 @@ pub mod instructions;
 pub mod introspection;
 pub mod job;
 pub mod kept_files;
+mod known_files;
 pub mod launch;
 pub mod llm;
 pub mod logging;

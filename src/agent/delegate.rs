@@ -276,6 +276,9 @@ pub(crate) struct RunTask {
     pub(crate) recorder: Option<RunRecorder>,
     /// What keeps the files the caller's turn changes, the task's included.
     pub(crate) files: Option<crate::kept_files::TurnFiles>,
+    /// What the agent knows of the files that it may replace, when it has to
+    /// have read them. Nothing yet.
+    pub(crate) known: Option<crate::known_files::KnownFiles>,
 }
 
 /// How a [`RunTask`] ended.

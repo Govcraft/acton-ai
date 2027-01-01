@@ -8,7 +8,7 @@
 //! way came later.
 
 use std::ffi::OsStr;
-use std::io::{self, Read as _, Write as _};
+use std::io::{self, Read as _, Seek as _, Write as _};
 use std::path::{Component, Path, PathBuf};
 
 use cap_fs_ext::{DirExt as _, FollowSymlinks, MetadataExt as _, OpenOptionsFollowExt as _};
@@ -64,6 +64,43 @@ impl Spot {
         let mut how = OpenOptions::new();
         how.write(true).create(true).truncate(true);
         self.open_with(&mut how, true)?.write_all(text)
+    }
+
+    /// As [`write`](Self::write), unless `refuses` has a word against it when
+    /// it is given what the file holds now. That word is what comes back.
+    ///
+    /// The file is open from the look to the write, so what is replaced is
+    /// what was looked at, and a file that turns up where there was none is
+    /// looked at too.
+    pub(crate) fn write_unless(
+        &self,
+        text: &[u8],
+        refuses: impl Fn(&[u8]) -> Option<String>,
+    ) -> io::Result<Option<String>> {
+        let mut new = OpenOptions::new();
+        new.write(true).create_new(true);
+        let mut file = match self.open_with(OpenOptions::new().read(true).write(true), false) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                match self.open_with(&mut new, true) {
+                    Ok(mut file) => return file.write_all(text).map(|()| None),
+                    // Somebody else was quicker.
+                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                        self.open_with(OpenOptions::new().read(true).write(true), false)?
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            opened => opened?,
+        };
+        let mut now = Vec::new();
+        file.read_to_end(&mut now)?;
+        if let Some(why) = refuses(&now) {
+            return Ok(Some(why));
+        }
+        file.rewind()?;
+        file.set_len(0)?;
+        file.write_all(text)?;
+        Ok(None)
     }
 
     /// Whether the file, if it is there, has no other name. With a second
@@ -219,6 +256,29 @@ mod tests {
         spot.write(b"deep").expect("written");
         assert_eq!(read(&place.root.join("a/b/c.txt")), "deep");
         assert_eq!(spot.read().expect("read"), b"deep");
+    }
+
+    #[test]
+    fn a_file_is_replaced_unless_what_it_holds_speaks_against_it() {
+        let place = place();
+        let spot = place.spot("src/main.rs");
+        let if_it_is = |was: &'static [u8]| {
+            move |now: &[u8]| (now != was).then(|| String::from_utf8_lossy(now).into_owned())
+        };
+        let refused = spot.write_unless(b"new", if_it_is(b"other"));
+        assert_eq!(refused.expect("read").as_deref(), Some("old"));
+        assert_eq!(read(&place.root.join("src/main.rs")), "old");
+        // Also by something shorter.
+        assert_eq!(
+            spot.write_unless(b"n", if_it_is(b"old")).expect("read"),
+            None
+        );
+        assert_eq!(read(&place.root.join("src/main.rs")), "n");
+        // Nobody is asked about a file that is new.
+        let new = place.spot("src/new.rs");
+        let written = new.write_unless(b"new", |_| Some("no".to_string()));
+        assert_eq!(written.expect("written"), None);
+        assert_eq!(read(&place.root.join("src/new.rs")), "new");
     }
 
     #[test]

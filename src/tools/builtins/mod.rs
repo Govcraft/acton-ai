@@ -115,6 +115,7 @@ pub use latest_release::{LatestReleaseTool, LATEST_RELEASE_TOOL};
 pub(crate) const CHANGES_BY_THE_DAY: [&str; 2] = [WEB_SEARCH_TOOL, LATEST_RELEASE_TOOL];
 pub use list_directory::ListDirectoryTool;
 pub use read_file::ReadFileTool;
+pub(crate) use read_file::READ_FILE_TOOL;
 pub(crate) use update_plan::mark_unchanged_plan;
 pub use update_plan::UpdatePlanTool;
 pub use web_fetch::WebFetchTool;

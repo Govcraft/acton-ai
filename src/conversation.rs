@@ -34,6 +34,7 @@
 
 use crate::error::ActonAIError;
 use crate::facade::ActonAI;
+use crate::known_files::KnownFiles;
 use crate::llm::{ExtraBody, SamplingParams};
 use crate::memory::note::{FOR_THE_NEXT, NOTE_SAYS};
 use crate::messages::{Content, Message, ToolDefinition};
@@ -1587,6 +1588,7 @@ pub struct ConversationBuilder {
     keep_tool_rounds: Option<bool>,
     tool_history_tokens: Option<usize>,
     waits_for_room: bool,
+    reads_first: bool,
     /// Override for the per-turn context window. `Some(None)` = explicit
     /// opt-out; `Some(Some(cw))` = explicit override; `None` = inherit
     /// from the runtime at [`build`](Self::build).
@@ -1611,6 +1613,7 @@ impl ConversationBuilder {
             keep_tool_rounds: None,
             tool_history_tokens: None,
             waits_for_room: false,
+            reads_first: false,
             context_window_override: None,
             tools: Vec::new(),
         }
@@ -1791,6 +1794,20 @@ impl ConversationBuilder {
     #[must_use]
     pub const fn wait_for_room(mut self) -> Self {
         self.waits_for_room = true;
+        self
+    }
+
+    /// Has `write_file` refuse to replace a file that this conversation has
+    /// not read, or that changed since.
+    ///
+    /// It is
+    /// [`PromptBuilder::read_before_replacing`](crate::prompt::PromptBuilder::read_before_replacing),
+    /// and what one turn read, the next ones know. Nothing is known yet of a
+    /// conversation that is opened again, and after
+    /// [`clear`](Conversation::clear).
+    #[must_use]
+    pub const fn read_before_replacing(mut self) -> Self {
+        self.reads_first = true;
         self
     }
 
@@ -2034,7 +2051,12 @@ impl ConversationBuilder {
         let agent_tools = agent_tools.map(str::to_string).collect();
         let own_tools = self.tools.iter().map(|tool| tool.name().to_string());
         let own_tools = own_tools.collect();
+        let known = match self.reads_first {
+            true => Some(KnownFiles::start(self.runtime.runtime()).await),
+            false => None,
+        };
         let handle = actor::start(Dialogue {
+            known,
             runtime: self.runtime.clone(),
             sampling: self.sampling,
             conversation_id: conversation_id.clone(),
