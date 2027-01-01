@@ -344,6 +344,9 @@ async fn what_another_program_did_is_seen_without_a_look() {
     app.answered(1).await;
     app.stop(1).await.expect("it is at rest");
     app.enters().await;
+    // Who leaves and comes back sees it too.
+    app.work.ask(LeaveProject).await.expect("it answers");
+    app.enters().await;
 
     let other = machine.app(|_| {}).await;
     other.hands_out("hello").await;

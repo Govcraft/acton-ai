@@ -12,8 +12,8 @@ use acton_ai::agreements::Answer;
 use acton_ai::approval::desk;
 use acton_ai::prelude::*;
 use acton_ai::projects::work::{
-    AnswerCheck, CheckFailure, CheckOutcome, CheckTask, EnterProject, LookAtChecks, ProjectView,
-    TaskCheck, TaskError, TaskNow, TaskStage, Undecided,
+    AnswerCheck, CheckFailure, CheckOutcome, CheckStep, CheckTask, EnterProject, LookAtChecks,
+    ProjectView, StopTrials, TaskCheck, TaskError, TaskNow, TaskStage, TryCheck, Undecided,
 };
 use acton_ai::projects::CheckCommands;
 use acton_ai::session::asked::AnswerCall;
@@ -125,7 +125,7 @@ impl App {
     async fn is_checked(&self, number: u32) -> ProjectView {
         let is_checked = |view: &ProjectView| {
             view.task(number)
-                .is_some_and(|one| one.now == TaskNow::Checking)
+                .is_some_and(|one| matches!(one.now, TaskNow::Checking(_)))
         };
         self.once(is_checked).await
     }
@@ -326,6 +326,12 @@ async fn a_check_that_is_stopped_puts_the_files_back() {
     let app = machine.checked_by(&command).await;
     let one = app.hands_out("write note.txt cocoa").await;
     machine.began().await;
+    // The person is told why it takes so long.
+    let is_without = |view: &ProjectView| {
+        let task = view.task(one);
+        task.is_some_and(|one| one.now == TaskNow::Checking(CheckStep::WithoutTheChange))
+    };
+    app.once(is_without).await;
     let task = app.stop(one).await.expect("it is stopped");
     let stopped = CheckOutcome::Undecided(Undecided::Stopped);
     assert_eq!(task.check.map(|check| check.outcome), Some(stopped));
@@ -368,6 +374,44 @@ async fn a_program_that_dies_while_it_checks_checks_again() {
     let told = machine.model.heard_last("The project's check");
     assert!(told.is_some());
     assert!(machine.model.heard.lock().expect("a lock").len() > heard);
+    app.ends().await;
+}
+
+/// The person sees what a command says of their own files. It needs no word of
+/// theirs and no place in the project's file.
+#[tokio::test]
+async fn a_command_is_tried_in_the_folder_as_it_is() {
+    let machine = Machine::new();
+    let app = machine.not_agreed(NOT_BAD).await;
+    let shop = machine.shop();
+    let tries = |folder: &Path, command: &str| {
+        let (folder, command) = (folder.to_path_buf(), command.to_string());
+        app.work.ask(TryCheck { folder, command })
+    };
+    let tried = tries(&shop, "pwd; echo it; touch made; exit 3").await;
+    let tried = tried.expect("it answers").result.expect("it runs");
+    let failed = CheckOutcome::Failed(CheckFailure::Exited(3));
+    assert_eq!(tried.outcome, failed);
+    let here = dunce::canonicalize(&shop).expect("it is there");
+    assert_eq!(tried.printed, format!("{}\nit", here.display()));
+    assert!(shop.join("made").exists());
+    let tried = tries(&shop, "true").await.expect("it answers").result;
+    assert_eq!(tried.expect("it runs").outcome, CheckOutcome::Passed);
+
+    let elsewhere = tries(&machine.root(), "true").await;
+    let elsewhere = elsewhere.expect("it answers").result.map(|_| ());
+    let folder = machine.root();
+    assert_eq!(elsewhere, Err(TaskError::NotItsFolder { folder }));
+
+    let waits = machine.waits_for("never", "true");
+    let stops = async {
+        machine.began().await;
+        app.work.send(StopTrials).await;
+    };
+    let (tried, ()) = tokio::join!(tries(&shop, &waits), stops);
+    let tried = tried.expect("it answers").result.expect("it ran");
+    let stopped = CheckOutcome::Undecided(Undecided::Stopped);
+    assert_eq!(tried.outcome, stopped);
     app.ends().await;
 }
 

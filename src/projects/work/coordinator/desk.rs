@@ -743,7 +743,7 @@ const fn is_under_way(now: &TaskNow) -> bool {
         TaskNow::Queued(_)
             | TaskNow::Starting
             | TaskNow::Working
-            | TaskNow::Checking
+            | TaskNow::Checking(_)
             | TaskNow::Asks(_)
     )
 }
@@ -758,7 +758,7 @@ fn state(view: &TaskView) -> String {
             "at work, and went on by itself after the program ended"
         }
         TaskNow::Starting | TaskNow::Working => "at work",
-        TaskNow::Checking => "has answered, and the project's check of its work runs",
+        TaskNow::Checking(_) => "has answered, and the project's check of its work runs",
         TaskNow::Asks(_) => "waits for the user, who was asked something",
         TaskNow::Stopping => "is being stopped",
         TaskNow::Elsewhere => "open in another program",

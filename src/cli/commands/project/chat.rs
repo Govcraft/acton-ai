@@ -34,8 +34,8 @@ use crate::cli::ConfigSource;
 use crate::config::conversation::Finds;
 use crate::projects::work::coordinator::OpenCoordinator;
 use crate::projects::work::{
-    EnterProject, LeaveProject, ProjectView, TaskError, TaskRuns, TaskView, WatchTasks,
-    WOULD_BE_ASKED,
+    EnterProject, LeaveProject, LookAtChecks, ProjectView, TaskError, TaskRuns, TaskView,
+    WatchTasks, WOULD_BE_ASKED,
 };
 use crate::session::chat::Submit;
 use crate::session::note::{Returned, Tool};
@@ -138,6 +138,9 @@ impl Command<'_> {
         for line in self.about(&view) {
             self.aside(&line)?;
         }
+        for line in self.about_the_check().await? {
+            self.aside(&line)?;
+        }
         self.aside(&format!(
             "{}/task shows the tasks, and /task merge 3 merges one. /stop stops every agent. \
              Ctrl+D leaves, and stops them too.{}",
@@ -177,6 +180,23 @@ impl Command<'_> {
             format!("The coordinator starts tasks by itself. All tasks together {used}.")
         });
         lines
+    }
+
+    /// The commands that check no work, because the person has not said
+    /// whether they may.
+    async fn about_the_check(&self) -> Result<Vec<String>, CliError> {
+        let checks = self.desk.ask(LookAtChecks).await?.result;
+        let checks = checks.unwrap_or_default().into_iter();
+        let (program, key) = (program_name(), &self.desk.project.key);
+        let unsaid = checks.filter(|check| check.answer.is_none());
+        let lines = unsaid.map(|check| {
+            let command = make_safe(&check.command).to_string();
+            format!(
+                "Work is not checked with `{command}` until you agree to that. `{program} project \
+                 check {key}` asks you."
+            )
+        });
+        Ok(lines.collect())
     }
 
     /// Has the screen draw the chat that `runs`.

@@ -23,6 +23,7 @@
 //! | call it something else | [`RenameTask`] |
 //! | let it use more | [`SetTaskBudget`] |
 //! | check its work again, or agree to the command that does | [`CheckTask`], [`LookAtChecks`], [`AnswerCheck`] |
+//! | see what that command says of a folder as it is | [`TryCheck`], and [`StopTrials`] ends it |
 //! | know what other programs did meanwhile | [`LookAtTasks`] |
 //! | work in the project | [`EnterProject`], and at the end [`LeaveProject`] |
 //! | leave what broke off as it is | [`PutOffTasks`] |
@@ -136,19 +137,23 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 pub use actor::ProjectWork;
+pub(super) use check::shown as shown_check;
 pub(crate) use check::SENT_BACK;
-pub use check::{CheckFailure, CheckOutcome, TaskCheck, Undecided, USUAL_MINUTES, USUAL_TRIES};
+pub use check::{
+    CheckFailure, CheckOutcome, CheckStep, TaskCheck, Undecided, USUAL_MINUTES, USUAL_TRIES,
+};
 pub use earlier::READ_EARLIER_CHANGE_TOOL;
 pub(super) use files::{has_tasks, unless_unfinished};
 pub use files::{UnfinishedTasks, UnreadableTask};
 pub(crate) use fitted::BRANCH_MOVED;
 pub use from_task::NotFromTask;
 pub use messages::{
-    AnswerCheck, CheckAnswered, CheckCommand, CheckTask, ChecksLooked, EnterProject, FitTask,
-    FollowUp, FollowedUp, HandOut, HandedOut, LeaveProject, LookAtChecks, LookAtTask, LookAtTasks,
-    OpenTask, ProjectEntered, ProjectLeft, PutOffTasks, ReadTaskDiff, RenameTask, SetTaskBudget,
-    SettleTask, StartTask, StopTask, SwapTaskVersions, TaskChangeLooked, TaskDiffRead, TaskFitted,
-    TaskOpened, TaskSaid, TaskVersionsSwapped, TasksLooked, TasksPutOff, WatchTasks, WatchingTasks,
+    AnswerCheck, CheckAnswered, CheckCommand, CheckTask, CheckTried, ChecksLooked, EnterProject,
+    FitTask, FollowUp, FollowedUp, HandOut, HandedOut, LeaveProject, LookAtChecks, LookAtTask,
+    LookAtTasks, OpenTask, ProjectEntered, ProjectLeft, PutOffTasks, ReadTaskDiff, RenameTask,
+    SetTaskBudget, SettleTask, StartTask, StopTask, StopTrials, SwapTaskVersions, TaskChangeLooked,
+    TaskDiffRead, TaskFitted, TaskOpened, TaskSaid, TaskVersionsSwapped, TasksLooked, TasksPutOff,
+    TryCheck, WatchTasks, WatchingTasks,
 };
 pub use reports::{ReportedLimit, ReportedState, TaskReport, TasksReported};
 pub use runs::{RuntimeHeld, TaskInstructions, TaskRuns, WorkConfig};
@@ -430,8 +435,8 @@ pub enum TaskNow {
     Starting,
     /// Its agent works.
     Working,
-    /// Its agent has answered, and the project's command checks the work.
-    Checking,
+    /// Its agent has answered, and its work is being checked.
+    Checking(CheckStep),
     /// Its agent waits for the person's answers to so many questions. They
     /// are in the task's chat.
     Asks(usize),
@@ -449,7 +454,7 @@ impl TaskNow {
     pub const fn is_at_work(&self) -> bool {
         matches!(
             self,
-            Self::Starting | Self::Working | Self::Checking | Self::Asks(_)
+            Self::Starting | Self::Working | Self::Checking(_) | Self::Asks(_)
         )
     }
 }

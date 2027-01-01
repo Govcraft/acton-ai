@@ -261,6 +261,140 @@ async fn a_change_that_clashes_is_fitted_and_merged() {
     assert_eq!(milk.expect("read"), "fresh and sour\n");
 }
 
+/// The project's command looks at what an agent changed, and sends it back to
+/// work.
+#[tokio::test]
+async fn work_is_checked_with_the_projects_command() {
+    let stale = json!({ "path": "milk.txt", "content": "stale\n" });
+    let reads = |id: &str| Round::tool_call(id, "read_file", json!({ "path": "milk.txt" }));
+    let server = MockServer::start(vec![
+        Round::tool_call("one", "write_file", stale.clone()),
+        Round::text("There is milk."),
+        reads("looks"),
+        writes("milk.txt"),
+        Round::text("It is fresh now."),
+        // In another program it knows nothing of its files.
+        reads("looks again"),
+        Round::tool_call("two", "write_file", stale),
+        Round::text("Here is more milk."),
+        Round::text("I leave it."),
+        Round::text("I still leave it."),
+    ])
+    .await;
+    let place = place(&server);
+    let command = "! grep stale milk.txt";
+    place.run(&["project", "new", "Shop"]).await;
+    let none = place.refused(&["project", "check"]).await;
+    assert!(none.contains("project edit shop --check"), "{none}");
+    let saved = place
+        .run(&["project", "edit", "shop", "--check", command])
+        .await;
+    assert!(saved.contains("project check shop` runs"), "{saved}");
+    let tried = place.run(&["project", "check"]).await;
+    assert!(tried.contains("The check of ~/shop passed."), "{tried}");
+
+    let done = place.run(&["task", "new", "Add milk"]).await;
+    for said in [
+        "It is fresh now.\n",
+        "Its check passed: `! grep stale milk.txt`. Its agent was sent back to work once before.",
+        "task merge 1` commits them on main.",
+    ] {
+        assert!(done.contains(said), "{said}: {done}");
+    }
+    let list = place.run(&["task", "list"]).await;
+    assert!(list.contains("1  checked  -  Add milk"), "{list}");
+
+    let asked = ["task", "say", "1", "Another one"];
+    let done = place.run(&asked).await;
+    for said in [
+        "I still leave it.\n",
+        "Its check failed: `! grep stale milk.txt` ended with exit code 1. Its agent was sent back \
+         to work twice and did not put it right.",
+        "It printed:\n  stale",
+    ] {
+        assert!(done.contains(said), "{said}: {done}");
+    }
+    let shown = place.json(&["task", "show", "1"]).await;
+    let check = &shown["check"];
+    assert_eq!(check["outcome"], json!("failed"), "{check}");
+    assert_eq!(check["changed_since"], json!(false), "{check}");
+
+    // The person puts it right, and nobody has to say anything to the agent.
+    let worktrees = place.home.path().join(".data/acton-ai/worktrees");
+    let milk = find(&worktrees, "milk.txt").expect("it is there");
+    std::fs::write(milk, "fresh\n").expect("written");
+    let said = place.run(&["task", "show", "1"]).await;
+    assert!(said.contains("Its files have changed since"), "{said}");
+    let done = place.run(&["task", "check", "1"]).await;
+    assert!(done.contains("Its check passed"), "{done}");
+    let merged = place.run(&["task", "merge", "1"]).await;
+    let before = merged.find("Its check passed").expect("it says so");
+    assert!(
+        before < merged.find("is merged").expect("it is"),
+        "{merged}"
+    );
+}
+
+/// A command that the person did not type runs once they agreed to it.
+#[tokio::test]
+async fn a_command_from_elsewhere_waits_for_the_persons_word() {
+    let server = MockServer::start(vec![
+        writes("milk.txt"),
+        Round::text("There is milk."),
+        Round::text("I can't put that right."),
+        Round::text("I still can't."),
+    ])
+    .await;
+    let place = place(&server);
+    place.run(&["project", "new", "Shop"]).await;
+    let file = place.home.path().join(".agents/projects/shop.md");
+    let text = std::fs::read_to_string(&file).expect("read");
+    let text = text.replacen(
+        "name: Shop\n",
+        "name: Shop\ncheck: touch ran; test ! -e milk.txt\n",
+        1,
+    );
+    std::fs::write(&file, text).expect("written");
+
+    let done = place.run(&["task", "new", "Add milk"]).await;
+    assert!(
+        done.contains("you have not agreed to `touch ran;"),
+        "{done}"
+    );
+    assert!(
+        done.contains("project check shop` shows what it does"),
+        "{done}"
+    );
+    let way = place.refused(&["project", "check", "shop"]).await;
+    assert!(way.contains("say so with --agree"), "{way}");
+    assert!(!place.shop.join("ran").exists());
+
+    let asked = place.command(&["project", "check", "shop"]);
+    let screen = on_a_terminal(asked, &[(&["Do you agree? [y/N]"], Then::Enter("y"))]).await;
+    assert!(
+        words(&screen).contains("The check of ~/shop passed."),
+        "{screen}"
+    );
+    assert!(place.shop.join("ran").exists());
+
+    // The agent's own work is what fails it.
+    let checked = place.output(&["--json", "task", "check", "1"]).await;
+    assert_eq!(checked.status.code(), Some(8), "{checked:?}");
+    let checked: Value = serde_json::from_slice(&checked.stdout).expect("JSON");
+    assert_eq!(checked["check"]["outcome"], json!("failed"), "{checked}");
+    assert_eq!(checked["text"], json!("I still can't."), "{checked}");
+}
+
+/// The first file called `name` somewhere in `folder`.
+fn find(folder: &Path, name: &str) -> Option<PathBuf> {
+    let here = std::fs::read_dir(folder).ok()?;
+    let mut here = here.filter_map(|one| Some(one.ok()?.path()));
+    here.find_map(|path| match path.is_dir() {
+        true => find(&path, name),
+        false => (path.file_name()? == name).then_some(path),
+    })
+}
+
 /// A repository with one commit, called `name`, beside the shop.
 fn beside(place: &Place, name: &str) -> PathBuf {
     let at = place.home.path().join(name);

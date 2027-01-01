@@ -16,15 +16,23 @@ const LOOKS_EVERY: Duration = Duration::from_secs(2);
 
 /// To itself: see whether the files changed.
 #[acton_message]
-pub(super) struct SeekChanges;
+pub(super) struct SeekChanges {
+    /// For which visit of the person's: one that is over looks no more.
+    visit: usize,
+}
 
 /// To itself: what came of that.
 #[acton_message]
-struct FilesSought(Sought);
+struct FilesSought {
+    visit: usize,
+    sought: Sought,
+}
 
 pub(super) fn handlers(work: &mut ManagedActor<Idle, ProjectWork, Supervising>) {
-    work.mutate_on_sync::<SeekChanges>(|actor, _| {
-        let Some(files) = actor.model.files.clone() else {
+    work.mutate_on_sync::<SeekChanges>(|actor, ctx| {
+        let visit = ctx.message().visit;
+        let files = actor.model.files.clone();
+        let Some(files) = files.filter(|_| is_on(actor, visit)) else {
             return;
         };
         let seen: Arc<Stamps> = Arc::clone(&actor.model.seen);
@@ -41,16 +49,17 @@ pub(super) fn handlers(work: &mut ManagedActor<Idle, ProjectWork, Supervising>) 
                     changed: Vec::new(),
                 },
             };
-            tell::while_running(&me, FilesSought(sought)).await;
+            tell::while_running(&me, FilesSought { visit, sought }).await;
         });
     });
     work.mutate_on_sync::<FilesSought>(|actor, ctx| {
-        if !actor.model.leaving.is_empty() {
+        let FilesSought { visit, sought } = ctx.message().clone();
+        if !is_on(actor, visit) {
             return;
         }
         // One that is being handed out here is in its file before it is known.
         if actor.model.adding == 0 {
-            let Sought { seen, changed } = ctx.message().0.clone();
+            let Sought { seen, changed } = sought;
             actor.model.seen = seen;
             let is_news = |task: &Task| {
                 let known = actor.model.tasks.get(&task.number);
@@ -66,7 +75,15 @@ pub(super) fn handlers(work: &mut ManagedActor<Idle, ProjectWork, Supervising>) 
     });
 }
 
+/// Whether the person is still there since they came for this visit.
+fn is_on(actor: &Work, visit: usize) -> bool {
+    actor.model.entered && actor.model.visits == visit
+}
+
 /// Has it look again in a moment.
 pub(super) fn seeks(actor: &Work) {
-    actor.handle().send_after(SeekChanges, LOOKS_EVERY);
+    let visit = actor.model.visits;
+    actor
+        .handle()
+        .send_after(SeekChanges { visit }, LOOKS_EVERY);
 }

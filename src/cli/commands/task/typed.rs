@@ -16,7 +16,7 @@ use crate::cli::error::CliError;
 use crate::cli::output::OutputWriter;
 use crate::cli::program_name;
 use crate::cli::tasks::TaskDesk;
-use crate::projects::work::{FollowUp, StartTask};
+use crate::projects::work::{CheckTask, FollowUp, StartTask};
 
 /// What is typed behind `/task`.
 #[derive(Debug, clap::Parser)]
@@ -185,6 +185,14 @@ impl Command<'_> {
             } => {
                 self.fit(*number, false, *elsewhere).await?;
                 *number
+            }
+            TaskCommand::Check { task: number } => {
+                let number = *number;
+                let checks = self.desk.ask(CheckTask { number }).await?.result;
+                checks.map_err(|why| self.refused(Some(number), &why))?;
+                self.output
+                    .status(&format!("Task {number} is being checked."))?;
+                return Ok(());
             }
             TaskCommand::Open { task: number } => {
                 return Err(CliError::request(format!(

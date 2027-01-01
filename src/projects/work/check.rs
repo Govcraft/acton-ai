@@ -20,21 +20,24 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use acton_reactive::prelude::{ActorHandleInterface as _, AskError};
+use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
 use super::runs::{Setup, GIT_LIMIT};
-use super::{Task, TaskRuns};
+use super::{Task, TaskRuns, WorkConfig};
 use crate::agreements::{self, Answer, FileShown};
 use crate::eval::{says, Says};
+use crate::facade::ActonAI;
 use crate::projects::FoundProject;
 use crate::secrets::Cut;
 use crate::session::row::{AskedBy, What};
 use crate::session::view::View;
+use crate::tell;
 use crate::tools::check::{self, CheckEnd, Checked};
 use crate::types::{ChangeId, WorktreeId};
 use crate::worktrees::{
-    Change, ChangedFile, LeftOut, LookAtChange, PutChangeBack, TakeChangeOut, WorktreeError,
+    Change, ChangedFile, LookAtChange, PutChangeBack, TakeChangeOut, WorktreeError,
 };
 
 /// How often an agent is sent back to work where the project doesn't say.
@@ -84,6 +87,10 @@ pub struct TaskCheck {
     /// that pins versions.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub wrote: Vec<PathBuf>,
+    /// Files in no commit that the command deleted when it ran without the
+    /// change. Nobody can bring them back.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deleted: Vec<PathBuf>,
 }
 
 /// Whether a task's work is right.
@@ -100,6 +107,18 @@ pub enum CheckOutcome {
     Undecided(Undecided),
     /// The task changed no file.
     NothingToCheck,
+}
+
+/// What is done while a task's work is [being checked](super::TaskNow::Checking).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum CheckStep {
+    /// The command runs.
+    Command,
+    /// The command has failed. It runs once more without the agent's change,
+    /// which says whether that is why. Each of the two runs can take as long
+    /// as the project lets a check take.
+    WithoutTheChange,
 }
 
 /// How a command said that the work is wrong.
@@ -228,6 +247,7 @@ impl TaskCheck {
             sent_back: 0,
             of: None,
             wrote: Vec::new(),
+            deleted: Vec::new(),
         }
     }
 
@@ -268,7 +288,7 @@ impl TaskCheck {
 
 /// What the person is shown of a command and answers about: where it runs and
 /// what it is, as the project's file at `file` has it.
-pub(super) fn shown(file: &Path, folder: &Path, command: &str) -> FileShown {
+pub(in crate::projects) fn shown(file: &Path, folder: &Path, command: &str) -> FileShown {
     // The path alone is what the file's other questions would be about.
     let is = format!("check\n{}\n{command}", folder.display());
     FileShown::new(file, &is)
@@ -332,9 +352,14 @@ pub(super) struct Checks {
     pub(super) by: CheckBy,
     /// How often the agent was sent back before.
     pub(super) sent_back: u8,
+    /// Is told what is done now.
+    pub(super) goes_on: GoesOn,
     /// Becomes true when it is to stop.
     pub(super) stops: watch::Receiver<bool>,
 }
+
+/// Tells the task's actor what a check does now.
+pub(super) type GoesOn = Box<dyn Fn(CheckStep) -> BoxFuture<'static, ()> + Send + Sync>;
 
 /// The person stopped it.
 struct Stopped;
@@ -377,8 +402,8 @@ impl Checks {
             Ok(ran) => ran,
             Err(why) => return Ok(TaskCheck::trouble(&command, why)),
         };
-        let mut check = TaskCheck::new(&command, self.outcome_of(ran.end));
-        check.printed = self.cleaned(&ran).await;
+        let mut check = TaskCheck::new(&command, outcome_of(ran.end, self.by.minutes));
+        check.printed = cleaned(&self.runs.ai, &ran).await;
         match self.change(&worktree).await {
             Ok(now) => {
                 check.wrote = written_between(&was, &now);
@@ -414,7 +439,7 @@ impl Checks {
     /// Runs the command in the worktree as it is, unless this is to stop.
     /// Dropping it stops the command.
     async fn run(&mut self) -> Result<Result<Checked, String>, Stopped> {
-        let limit = Duration::from_secs(u64::from(self.by.minutes) * 60);
+        let limit = limit_of(self.by.minutes);
         let worker = self.setup.how.worker.as_deref();
         let (ai, folder) = (&self.runs.ai, &self.runs.folder);
         let run = check::run(ai, worker, folder, &self.by.command, limit);
@@ -422,23 +447,6 @@ impl Checks {
             biased;
             _ = self.stops.wait_for(|stops| *stops) => Err(Stopped),
             ran = run => Ok(ran.map_err(|error| error.to_string())),
-        }
-    }
-
-    fn outcome_of(&self, end: CheckEnd) -> CheckOutcome {
-        let code = match end {
-            CheckEnd::Exited(code) => code,
-            CheckEnd::Killed => return CheckOutcome::Failed(CheckFailure::Killed),
-            CheckEnd::TimeUp => {
-                let minutes = self.by.minutes;
-                return CheckOutcome::Failed(CheckFailure::TimeUp { minutes });
-            }
-        };
-        match says(code) {
-            Says::Passed => CheckOutcome::Passed,
-            Says::Failed => CheckOutcome::Failed(CheckFailure::Exited(code)),
-            Says::NotRun => CheckOutcome::Undecided(Undecided::NotRun { code }),
-            Says::CanNotTell => CheckOutcome::Undecided(Undecided::CanNotTell),
         }
     }
 
@@ -465,7 +473,17 @@ impl Checks {
         let take = TakeChangeOut {
             worktree: worktree.clone(),
         };
+        (self.goes_on)(CheckStep::WithoutTheChange).await;
+        // Whatever comes of it, and also when this is to stop.
+        let put = PutChangeBack {
+            worktree: worktree.clone(),
+        };
         let taken = worktrees.ask_with_timeout(take, GIT_LIMIT).await;
+        if taken.is_err() {
+            // It can be taken out later still. Where it is in place, this does
+            // nothing.
+            tell::while_running(&worktrees, put.clone()).await;
+        }
         if let Err(why) = taken.map_err(no_answer).and_then(|taken| taken.result) {
             check.outcome = match why {
                 WorktreeError::NotPutBack { commit, why } => not_back(commit, &why),
@@ -474,13 +492,12 @@ impl Checks {
             return Ok(());
         }
         let ran = self.run().await;
-        // Whatever came of that, and also when this is to stop.
-        let put = PutChangeBack {
-            worktree: worktree.clone(),
-        };
         let back = worktrees.ask_with_timeout(put, GIT_LIMIT).await;
         match back.map_err(no_answer).and_then(|back| back.result) {
-            Ok(gone) => name_what_is_gone(&gone, &mut check.printed),
+            Ok(gone) => {
+                let gone = gone.iter().take(MOST_NAMED);
+                check.deleted = gone.map(|one| one.path().to_path_buf()).collect();
+            }
             Err(WorktreeError::NotPutBack { commit, why }) => {
                 check.outcome = not_back(commit, &why);
                 return Ok(());
@@ -498,8 +515,8 @@ impl Checks {
                 return Ok(());
             }
         };
-        check.printed_without = Some(self.cleaned(&ran).await);
-        check.outcome = match self.outcome_of(ran.end) {
+        check.printed_without = Some(cleaned(&self.runs.ai, &ran).await);
+        check.outcome = match outcome_of(ran.end, self.by.minutes) {
             CheckOutcome::Passed => return Ok(()),
             CheckOutcome::Failed(_) => CheckOutcome::Undecided(Undecided::FailsWithoutToo(failed)),
             CheckOutcome::Undecided(why) => not_known(why.to_string()),
@@ -507,19 +524,84 @@ impl Checks {
         };
         Ok(())
     }
+}
 
-    /// The end of what a command printed, without the keys and tokens in it.
-    async fn cleaned(&self, ran: &Checked) -> String {
-        let secrets = self.runs.ai.secrets().await;
-        let printed = ran.printed.trim_end();
-        let cut = Cut {
-            before: ran.is_cut,
-            after: false,
+/// A command that the person tries in a folder of the project as it is.
+pub(super) struct Trial {
+    pub(super) how: Arc<WorkConfig>,
+    pub(super) folder: PathBuf,
+    /// The project's other folders.
+    pub(super) others: Vec<PathBuf>,
+    pub(super) command: String,
+    /// How many minutes it may run.
+    pub(super) minutes: u8,
+    /// Changes when it is to stop.
+    pub(super) stops: watch::Receiver<usize>,
+}
+
+impl Trial {
+    /// Runs it as it would run to check a task's work, and says what came of
+    /// it.
+    pub(super) async fn run(mut self) -> TaskCheck {
+        let command = self.command.as_str();
+        let ai = match self.how.runtime_to_try_in(&self.folder, &self.others).await {
+            Ok(ai) => ai,
+            Err(why) => return TaskCheck::trouble(command, why),
         };
-        let whole = secrets.taken_out_of_piece(printed, cut);
-        let whole = whole.as_deref().unwrap_or(printed);
-        end_of(whole, MOST_PRINTED).to_string()
+        let worker = self.how.worker.as_deref();
+        let run = check::run(&ai, worker, &self.folder, command, limit_of(self.minutes));
+        let ran = tokio::select! {
+            biased;
+            // An error is the end of who would say it.
+            _ = self.stops.changed() => None,
+            ran = run => Some(ran),
+        };
+        let check = match ran {
+            None => TaskCheck::stopped(command),
+            Some(Err(why)) => TaskCheck::trouble(command, why),
+            Some(Ok(ran)) => {
+                let mut check = TaskCheck::new(command, outcome_of(ran.end, self.minutes));
+                check.printed = cleaned(&ai, &ran).await;
+                check
+            }
+        };
+        if let Err(error) = ai.shutdown().await {
+            tracing::warn!(%error, "what a command was tried in did not stop");
+        }
+        check
     }
+}
+
+fn limit_of(minutes: u8) -> Duration {
+    Duration::from_secs(u64::from(minutes) * 60)
+}
+
+/// What a command says with how it ended, which may run for so many minutes.
+fn outcome_of(end: CheckEnd, minutes: u8) -> CheckOutcome {
+    let code = match end {
+        CheckEnd::Exited(code) => code,
+        CheckEnd::Killed => return CheckOutcome::Failed(CheckFailure::Killed),
+        CheckEnd::TimeUp => return CheckOutcome::Failed(CheckFailure::TimeUp { minutes }),
+    };
+    match says(code) {
+        Says::Passed => CheckOutcome::Passed,
+        Says::Failed => CheckOutcome::Failed(CheckFailure::Exited(code)),
+        Says::NotRun => CheckOutcome::Undecided(Undecided::NotRun { code }),
+        Says::CanNotTell => CheckOutcome::Undecided(Undecided::CanNotTell),
+    }
+}
+
+/// The end of what a command printed, without the keys and tokens in it.
+async fn cleaned(ai: &ActonAI, ran: &Checked) -> String {
+    let secrets = ai.secrets().await;
+    let printed = ran.printed.trim_end();
+    let cut = Cut {
+        before: ran.is_cut,
+        after: false,
+    };
+    let whole = secrets.taken_out_of_piece(printed, cut);
+    let whole = whole.as_deref().unwrap_or(printed);
+    end_of(whole, MOST_PRINTED).to_string()
 }
 
 /// Why a command does not run without the agent's change.
@@ -534,16 +616,6 @@ fn short(why: &impl fmt::Display) -> String {
 fn not_back(commit: String, why: &str) -> CheckOutcome {
     let why = short(&why);
     CheckOutcome::Undecided(Undecided::NotPutBack { commit, why })
-}
-
-/// Says of files that are in no commit and that the command took away.
-fn name_what_is_gone(gone: &[LeftOut], printed: &mut String) {
-    for one in gone.iter().take(MOST_NAMED) {
-        let path = one.path().display();
-        printed.push_str(&format!(
-            "\n[The command deleted {path}, which git does not have.]"
-        ));
-    }
 }
 
 /// The last whole lines of `text` that `most` bytes hold.
