@@ -698,7 +698,7 @@ acton-ai task new "Add streaming percentiles." --agent builder
 acton-ai task list                      # those you have not decided about
 acton-ai task show 3                    # what was asked, the answer, and the files
 acton-ai task diff 3                    # line by line
-acton-ai task say 3 "Test the empty list too."
+acton-ai task say 3 Test the empty list too
 acton-ai task open 3                    # its chat, here in the terminal
 acton-ai task merge 3                   # one commit on the branch you are on
 ```
@@ -737,6 +737,7 @@ acton-ai task new "Check the change for edge cases." --from 1 --read-only --agen
 acton-ai task new "Add the tests that are missing." --from 1
 ```
 
+- Its agent sees what task 1 changed line by line, also with `--read-only`.
 - It has the files as task 1 has them at that moment. When task 1 goes on later, the new one keeps what it began with, and `task show` says that the other has changed since.
 - Its own change is only what it did itself, and is merged after task 1. Until then `task merge` says which one comes first.
 - When you throw task 1 away or keep it as a branch, the other keeps its files. Its change then has the work of both, and `task merge` and `task show` say so.
@@ -792,12 +793,14 @@ What an agent in a task needs your OK for is asked in this chat too, with the nu
 |---|---|
 | `/task` | Lists the tasks. Behind it goes whatever `acton-ai task` takes: `/task show 3`, `/task diff 3`, `/task merge 3`. It doesn't wait for an agent, and the coordinator hears what you did |
 | `/stop` | Stops the coordinator and every agent. Nothing starts until you write again. `/stop 3` stops only task 3 |
+| `/limit` | Says what all tasks together used and may use. `/limit 10` lets them cost $10, and `/limit 2,000,000 tokens` sets a limit in tokens, which a model without a price needs. The other limit stays as it is |
 | Ctrl+D | Leaves, and stops them too. While agents work you have to press it twice. The next `project chat` goes on where you left |
 
 - The coordinator reads the project's files and has the tools for tasks. It can't change a file, run a command, use the web, stop a task, change a limit, or merge. That is yours.
 - What you change in the project elsewhere, such as its limit, counts here from your next message.
 - It is the agent that `--coordinator` names, with that agent's model and instructions. Without one it is an agent without a role on your default provider.
 - What it costs itself counts for the project's limit.
+- When that limit is used up, no task goes on and the coordinator can't answer. The chat says so, and with which `/limit` they go on. The coordinator hears that you raised it, and the same of the limit of a task.
 - One program at a time has the chat. A task that is open here can't be opened with `acton-ai task open` at the same time.
 - `/sessions`, `/new`, `/back`, `/settings`, `/model` and `/agent` are not there, and neither are `/receipt`, `/case`, `/context`, `/again` and your own `!` commands.
 - It needs a terminal that can keep the input box at the bottom.

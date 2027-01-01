@@ -26,7 +26,9 @@ use crate::approval::make_safe;
 use crate::cli::error::{CliError, SENT_NOTHING};
 use crate::cli::output::{OutputMode, OutputWriter, ResponseMetadata};
 use crate::cli::program_name;
-use crate::cli::projects::{folder_around, folder_called, folder_in, parse_dollars};
+use crate::cli::projects::{
+    folder_around, folder_called, folder_in, parse_dollars, used_up_in_a_shell,
+};
 use crate::cli::runtime::show_failed_requests;
 use crate::cli::stopping::{runs_end, unless, RunsEnded};
 use crate::cli::tasks::{Answers, TaskDesk};
@@ -113,7 +115,8 @@ pub enum TaskCommand {
     /// Hand out work, wait for the answer, and write it.
     New {
         /// What is to be done.
-        words: String,
+        #[arg(required = true, num_args = 1..)]
+        words: Vec<String>,
         /// Who does it, as `agent list` names them. Without this it is an
         /// agent without a role, on your default provider.
         #[arg(long, value_name = "NAME")]
@@ -143,7 +146,8 @@ pub enum TaskCommand {
         /// Its number, as `list` gives it.
         task: u32,
         /// What to tell it.
-        words: String,
+        #[arg(required = true, num_args = 1..)]
+        words: Vec<String>,
         /// Send the task's chat to a provider that has not seen it.
         #[arg(long)]
         elsewhere: bool,
@@ -304,7 +308,8 @@ impl Command<'_> {
                 budget,
             } => {
                 let (agent, folder) = (agent.as_ref(), folder.as_deref());
-                let task = self.hand_out(words, agent, !read_only, *from, folder, budget);
+                let words = words.join(" ");
+                let task = self.hand_out(&words, agent, !read_only, *from, folder, budget);
                 let task = task.await?;
                 let place = folder_in(&self.desk.look().await?, &task.folder);
                 let place = place.map_or_else(String::new, |place| format!(", in {place}"));
@@ -322,7 +327,7 @@ impl Command<'_> {
                 words,
                 elsewhere,
             } => {
-                let words = words.clone();
+                let words = words.join(" ");
                 let agreed = *elsewhere;
                 let number = *number;
                 let follow = self.desk.ask(FollowUp {
@@ -802,12 +807,11 @@ impl Command<'_> {
             }
             Ok(now) = used_up => {
                 let program = program_name();
-                let key = &self.desk.project.key;
+                let why = used_up_in_a_shell(&now.spending, &self.desk.project.key);
                 Err(CliError::request(format!(
-                    "task {number} has not begun, because the project has used up what it may: \
-                     {}. Raise that with `{program} project edit {key} --budget-usd DOLLARS`, and \
-                     begin the task with `{program} task start {number}`",
-                    amount(&now.spending)
+                    "task {number} has not begun. {} `{program} task start {number}` begins it \
+                     then",
+                    why.unwrap_or_default()
                 )))
             }
         }

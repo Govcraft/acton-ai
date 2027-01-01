@@ -7,10 +7,10 @@
 //! kept as a branch, it starts from where the other did and has the work of
 //! both.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use super::change::{Brought, NotMade, Worktree, WorktreeError};
-use super::kept::{About, After, Began};
+use super::change::{BeganWith, Brought, NotMade, Worktree, WorktreeError};
+use super::kept::{About, After, Began, Had};
 use super::steps::Steps;
 use super::MakeWorktreeFrom;
 use crate::types::WorktreeId;
@@ -61,6 +61,10 @@ impl Steps {
         self.place.save(&about)?;
         let with = self.files_of(&other.start, &other.change).await?;
         let began = Began {
+            had: Some(Had {
+                start: other.start.clone(),
+                change: other.change.clone(),
+            }),
             after: Some(After {
                 id: of.id,
                 made_for: of.made_for,
@@ -75,6 +79,28 @@ impl Steps {
         let filled = self.fill_with(&mut about, other.change, other.left_out);
         let filled = filled.await;
         self.is_made(about, filled).await
+    }
+
+    /// What a worktree began with from another one: all of it, or what it is
+    /// in the file `path`. That is nothing for one that began from no other.
+    pub(super) async fn start_of(
+        &self,
+        id: &WorktreeId,
+        path: Option<&Path>,
+    ) -> Result<BeganWith, WorktreeError> {
+        // Whether there is such a worktree.
+        self.about(id)?;
+        let Some(Had { start, change }) = self.place.began(id)?.had else {
+            return Ok(BeganWith::default());
+        };
+        let mut files = self.files_between(&start, &change).await?;
+        files.retain(|file| path.is_none_or(|path| file.path == path));
+        if files.is_empty() {
+            return Ok(BeganWith::default());
+        }
+        let of = files.first().filter(|_| path.is_some());
+        let diff = self.diff_between(&start, &change, of).await?;
+        Ok(BeganWith { files, diff })
     }
 
     /// What is known of `id` and of what it began from. When that is gone and

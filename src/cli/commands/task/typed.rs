@@ -69,7 +69,10 @@ fn refused(why: impl Into<String>) -> TaskSaid {
 /// What the words behind `/task` mean. Without any it is the list, and a
 /// number alone shows that task.
 fn read(words: &str) -> Result<TaskCommand, TaskSaid> {
-    let mut words = split(words).map_err(refused)?;
+    let mut words = match as_it_is(words) {
+        Some(words) => words,
+        None => split(words).map_err(refused)?,
+    };
     match words.first() {
         None => words.push("list".to_string()),
         Some(first) if first.parse::<u32>().is_ok() => words.insert(0, "show".to_string()),
@@ -88,6 +91,30 @@ fn read(words: &str) -> Result<TaskCommand, TaskSaid> {
         let said = said.trim_end();
         refused(said.strip_prefix("error: ").unwrap_or(said))
     })
+}
+
+/// What `say 3 ...` tells an agent, just as it was typed: without quotes
+/// around it, those within are part of it. `None` for anything else.
+fn as_it_is(typed: &str) -> Option<Vec<String>> {
+    let (say, rest) = typed.trim().split_once(char::is_whitespace)?;
+    let (number, rest) = rest.trim_start().split_once(char::is_whitespace)?;
+    number.parse::<u32>().ok()?;
+    let rest = rest.trim_start();
+    if say != "say" || rest.starts_with(['"', '\'']) {
+        return None;
+    }
+    let elsewhere = "--elsewhere";
+    let before = rest.strip_prefix(elsewhere);
+    let before = before.filter(|rest| rest.starts_with(char::is_whitespace));
+    let bare = before.or_else(|| rest.strip_suffix(elsewhere));
+    let words = bare.unwrap_or(rest).trim();
+    // With nothing to tell, the command says what is missing.
+    if words.is_empty() || words.starts_with(['"', '\'']) {
+        return None;
+    }
+    let flag = bare.map(|_| elsewhere);
+    let own = [say, number].into_iter().chain(flag).chain(["--", words]);
+    Some(own.map(str::to_string).collect())
 }
 
 /// The words, where one in quotes may hold spaces.
@@ -128,7 +155,8 @@ impl Command<'_> {
                 budget,
             } => {
                 let (agent, folder) = (agent.as_ref(), folder.as_deref());
-                let task = self.hand_out(words, agent, !read_only, *from, folder, budget);
+                let words = words.join(" ");
+                let task = self.hand_out(&words, agent, !read_only, *from, folder, budget);
                 task.await?.number
             }
             TaskCommand::Start { task: number } => {
@@ -143,7 +171,7 @@ impl Command<'_> {
             } => {
                 let follow = FollowUp {
                     number: *number,
-                    words: words.clone(),
+                    words: words.join(" "),
                     agreed: *elsewhere,
                 };
                 let told = self.desk.ask(follow).await?.result;
@@ -180,6 +208,39 @@ mod tests {
         assert_eq!(split("say 3 don't"), ["say", "3", "don't"]);
         assert_eq!(split("rename 3 ''"), ["rename", "3", ""]);
         assert!(super::split(r#"say 3 "Use"#).is_err());
+    }
+
+    #[test]
+    fn what_an_agent_is_told_needs_no_quotes() {
+        let said = |typed: &str| match read(typed) {
+            Ok(TaskCommand::Say {
+                task: 2,
+                words,
+                elsewhere,
+            }) => (words.join(" "), elsewhere),
+            other => panic!("{typed}: {other:?}"),
+        };
+        let told = |words: &str, elsewhere| (words.to_string(), elsewhere);
+        assert_eq!(
+            said("say 2 look at this too"),
+            told("look at this too", false)
+        );
+        let odd = "don't call it \"Tea\",\n  and use --force";
+        assert_eq!(said(&format!("say 2 {odd}")), told(odd, false));
+        assert_eq!(said("say 2 \"look here\""), told("look here", false));
+        for elsewhere in [
+            "say 2 --elsewhere go on",
+            "say 2 go on --elsewhere",
+            "say 2 --elsewhere \"go on\"",
+        ] {
+            assert_eq!(said(elsewhere), told("go on", true), "{elsewhere}");
+        }
+        for nothing in ["say 2", "say 2 --elsewhere", "say"] {
+            assert!(read(nothing).is_err(), "{nothing}");
+        }
+        let new = read("new add tea --agent builder").expect("it is a task");
+        assert!(matches!(new, TaskCommand::New { words, agent: Some(_), .. }
+            if words == ["add", "tea"]));
     }
 
     #[test]

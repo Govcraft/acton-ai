@@ -25,7 +25,7 @@ use crate::cli::commands::task::words::{amount, listed, not_done};
 use crate::cli::error::CliError;
 use crate::cli::output::{OutputMode, OutputWriter};
 use crate::cli::program_name;
-use crate::cli::projects::folders;
+use crate::cli::projects::{folders, used_up_in_a_shell};
 use crate::cli::runtime::show_failed_requests;
 use crate::cli::stopping::{runs_end, unless, RunsEnded};
 use crate::cli::tasks::{Answers, TaskDesk};
@@ -246,6 +246,9 @@ impl Command<'_> {
             self.aside(&line)?;
         }
         let (program, key) = (program_name(), &self.desk.project.key);
+        if let Some(said) = used_up_in_a_shell(&view.spending, key) {
+            self.aside(&said)?;
+        }
         self.aside(&format!(
             "All tasks together {}. `{program} project chat {key}` goes on.",
             amount(&view.spending)
@@ -340,7 +343,9 @@ impl Command<'_> {
             return Ok(());
         }
         let (program, key) = (program_name(), &self.desk.project.key);
-        let within = match self.desk.project.project.budget.is_unlimited() {
+        let project = &self.desk.project.project;
+        // Where the project asks each time, a limit changes nothing.
+        let within = match project.budget.is_unlimited() && !project.coordinator_asks {
             true => format!(
                 ". Within a limit tasks start by themselves: `{program} project edit {key} \
                  --budget-usd 5` sets one"

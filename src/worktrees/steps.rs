@@ -14,7 +14,7 @@ use crate::types::{ChangeId, WorktreeId};
 /// The file that names what git ignores and a worktree gets all the same.
 const INCLUDED: &str = ".worktreeinclude";
 
-/// The most of one file's difference that is read.
+/// The most of a difference that is read at once.
 const LONGEST_DIFF: usize = 512 * 1024;
 
 /// The largest new file, in bytes, that is copied to a worktree or taken from
@@ -471,10 +471,22 @@ impl Steps {
     ) -> Result<FileDiff, WorktreeError> {
         let files = self.files_between(&looked.start, &looked.change).await?;
         let file = files.into_iter().find(|file| file.path == path);
-        let was = file.and_then(|file| match file.how {
-            HowChanged::Renamed(was) => Some(was),
-            _ => None,
+        let file = file.unwrap_or_else(|| ChangedFile {
+            path: path.to_path_buf(),
+            how: HowChanged::Edited,
+            lines: None,
         });
+        let (start, change) = (&looked.start, &looked.change);
+        Ok(self.diff_between(start, change, Some(&file)).await?)
+    }
+
+    /// What differs between two commits as text, in all files or in `of`.
+    pub(super) async fn diff_between(
+        &self,
+        start: &str,
+        change: &str,
+        of: Option<&ChangedFile>,
+    ) -> Result<FileDiff, GitFailed> {
         let asked = [
             "diff-tree",
             "-r",
@@ -487,9 +499,12 @@ impl Steps {
             "--dst-prefix=b/",
         ];
         let mut git = self.theirs.git(asked);
-        git = git.arg(&looked.start).arg(&looked.change).arg("--");
-        for path in [Some(path), was.as_deref()].into_iter().flatten() {
-            git = git.arg(literally(path));
+        git = git.arg(start).arg(change).arg("--");
+        if let Some(file) = of {
+            git = git.arg(literally(&file.path));
+            if let HowChanged::Renamed(was) = &file.how {
+                git = git.arg(literally(was));
+            }
         }
         let text = git.read().await?;
         let is_cut = text.len() > LONGEST_DIFF;

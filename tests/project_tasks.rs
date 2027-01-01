@@ -254,6 +254,7 @@ async fn a_task_goes_on_after_its_program_ended() {
         .expect("told");
     let task = app.answered(1).await;
     assert_eq!(task.worktree, worktree);
+    assert_eq!(task.commit_message(), "wait\n\nwrite milk.txt fresh");
     let change = app.change(1).await.expect("read");
     assert_eq!(change.files.len(), 1);
     // Whoever has not seen the change doesn't throw it away.
@@ -604,6 +605,41 @@ async fn a_task_stops_at_its_budget_and_goes_on_when_that_is_raised() {
     let task = app.stop(number).await.expect("it stops");
     assert_eq!(task.spent.providers["near"].output_tokens, 1_220);
     assert_eq!(used(&app.look().await), Some(1_220));
+    app.ends().await;
+}
+
+/// A task that broke off says so until somebody goes on with it, and one that
+/// the person stopped stays that.
+#[tokio::test]
+async fn a_look_into_the_chat_does_not_change_how_a_task_was_left() {
+    let machine = Machine::new();
+    let app = machine.app(|_| ()).await;
+    for number in 1..=2 {
+        assert_eq!(app.hands_out("wait").await, number);
+        let works = |view: &ProjectView| {
+            view.task(number)
+                .is_some_and(|one| one.now == TaskNow::Working)
+        };
+        app.once(works).await;
+        // One works at a time. The other one is left at work.
+        if number == 1 {
+            app.stop(1).await.expect("it stops");
+        }
+    }
+    app.ends().await;
+
+    let app = machine.app(|_| ()).await;
+    for (number, stage) in [(1, TaskStage::Stopped), (2, TaskStage::BrokenOff)] {
+        app.open(number).await.expect("it opens");
+        let is_open = |view: &ProjectView| {
+            view.task(number)
+                .is_some_and(|one| one.now == TaskNow::Open)
+        };
+        let view = app.once(is_open).await;
+        assert_eq!(view.task(number).map(|one| &one.task.stage), Some(&stage));
+        let task = app.stop(number).await.expect("it is closed");
+        assert_eq!(task.stage, stage);
+    }
     app.ends().await;
 }
 

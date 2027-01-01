@@ -13,6 +13,7 @@ use serde_json::Value;
 use super::{make_safe, on_one_line};
 use crate::approval::refusal::is_a_no;
 use crate::policy::HOOK_REFUSED;
+use crate::tools::plan::{plan_from_tool_call, UPDATE_PLAN_TOOL};
 
 /// The arguments one of which says what a call does, the most telling
 /// first. `words` is what an agent is told that is handed a task. `content`
@@ -87,6 +88,16 @@ pub fn headline(arguments: &Value) -> Headline {
         return Headline {
             argument: Some("task".to_string()),
             text: task.to_string(),
+            within: None,
+        };
+    }
+    // The steps of a plan are shown by themselves. What it is at says enough
+    // here.
+    if let Some(plan) = plan_from_tool_call(UPDATE_PLAN_TOOL, arguments) {
+        let step = plan.next_open().or_else(|| plan.steps().last());
+        return Headline {
+            argument: Some("steps".to_string()),
+            text: step.map_or_else(String::new, |step| on_one_line(step.title().as_str())),
             within: None,
         };
     }
@@ -536,6 +547,15 @@ mod tests {
             of(json!({ "repository": "a/b" })),
             named("repository", "a/b")
         );
+        // Of a plan it is the step that it is at.
+        let plan = |first: &str| {
+            json!({ "steps": [
+                { "title": "Look", "status": first },
+                { "title": "Write", "status": "pending" },
+            ] })
+        };
+        assert_eq!(of(plan("in_progress")), named("steps", "Look"));
+        assert_eq!(of(plan("completed")), named("steps", "Write"));
         // Nothing stands out, or what would is empty: all of them.
         for arguments in [
             json!({ "foo": 1 }),

@@ -12,6 +12,7 @@ pub(crate) fn told(news: &TasksReported) -> String {
             ReportedState::StoppedByTheUser => "stopped",
             ReportedState::BrokenOff => "broken off",
             ReportedState::MergedByTheUser { .. } => "merged",
+            ReportedState::TakenByTheUser { .. } => "taken into your files",
             ReportedState::KeptByTheUser { .. } => "kept as a branch",
             ReportedState::ThrownAwayByTheUser => "thrown away",
             ReportedState::ClosedByTheUser => "closed",
@@ -19,7 +20,12 @@ pub(crate) fn told(news: &TasksReported) -> String {
         format!("{} {how}", report.task)
     });
     let tasks = tasks.collect::<Vec<_>>().join(", ");
-    format!("The coordinator is told of tasks: {tasks}.")
+    let limit = "that the limit is raised";
+    match (tasks.is_empty(), news.limit_raised) {
+        (true, _) => format!("The coordinator is told {limit}."),
+        (false, true) => format!("The coordinator is told {limit}, and of tasks: {tasks}."),
+        (false, false) => format!("The coordinator is told of tasks: {tasks}."),
+    }
 }
 
 #[cfg(test)]

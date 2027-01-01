@@ -16,6 +16,7 @@
 //! | have one that begins with what is in another one | [`MakeWorktreeFrom`] |
 //! | say that nobody works in it, or somebody again | [`RestWorktree`], [`UseWorktree`] |
 //! | see what changed, and whether it could be merged | [`LookAtChange`], [`ReadDiff`] |
+//! | see what it began with from another one | [`ReadStart`] |
 //! | bring the change to their folder | [`MergeChange`] |
 //! | keep it for later | [`KeepAsBranch`] |
 //! | be rid of it | [`ThrowAway`] |
@@ -85,11 +86,11 @@ pub(crate) use kept::write_whole;
 
 pub use actor::{
     BranchKept, ChangeLooked, ChangeMerged, DiffRead, KeepAsBranch, ListWorktrees, LookAtChange,
-    MakeWorktree, MakeWorktreeFrom, MergeChange, MergeSettled, ReadDiff, RestWorktree, ThrowAway,
-    ThrownAway, UseWorktree, WorktreeInUse, WorktreeMade, WorktreeRests, Worktrees,
-    WorktreesChanged, WorktreesConfig, WorktreesListed,
+    MakeWorktree, MakeWorktreeFrom, MergeChange, MergeSettled, ReadDiff, ReadStart, RestWorktree,
+    StartRead, ThrowAway, ThrownAway, UseWorktree, WorktreeInUse, WorktreeMade, WorktreeRests,
+    Worktrees, WorktreesChanged, WorktreesConfig, WorktreesListed,
 };
 pub use change::{
-    Brought, Change, ChangedFile, ComesAfter, FileDiff, HowChanged, LeftOut, MergeAs, Merged,
-    MergesInto, NotKept, NotMade, NotMerged, Worktree, WorktreeError,
+    BeganWith, Brought, Change, ChangedFile, ComesAfter, FileDiff, HowChanged, LeftOut, MergeAs,
+    Merged, MergesInto, NotKept, NotMade, NotMerged, Worktree, WorktreeError,
 };

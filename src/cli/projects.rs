@@ -14,9 +14,9 @@ use super::chat_ui::{grouped, usd};
 use super::error::CliError;
 use super::program_name;
 use super::settings::tilde;
-use crate::accounting::Allowance;
+use crate::accounting::{dollars_to_microusd, Allowance};
 use crate::approval::make_safe;
-use crate::projects::work::{default_place, ProjectView};
+use crate::projects::work::{default_place, ProjectView, Spending};
 use crate::projects::{
     own_folder, FolderTrouble, FoundProject, LookAtProjects, ProjectChangeError, ProjectFile,
     ProjectKeeper, ProjectList, SaveProject, SaveProjectTo,
@@ -261,6 +261,83 @@ pub(crate) fn limit(most: Allowance) -> Option<String> {
     (!both.is_empty()).then(|| both.join(" or "))
 }
 
+/// What to say where all of a project's tasks together have used up what they
+/// may. `raises` is the command that allows as much as it is given. `None`
+/// while something is left.
+pub(crate) fn used_up(
+    spending: &Spending,
+    raises: impl FnOnce(Allowance) -> String,
+) -> Option<String> {
+    let higher = |used: u64, most: u64, unit: u64| {
+        let twice = most.saturating_mul(2);
+        let enough = if twice > used {
+            twice
+        } else {
+            used.saturating_mul(2)
+        };
+        enough.div_ceil(unit).max(1).saturating_mul(unit)
+    };
+    let over = |used: u64, most: Option<u64>| most.filter(|most| used >= *most);
+    let dollars = over(spending.microusd, spending.budget.microusd);
+    let tokens = over(spending.tokens, spending.budget.tokens);
+    let used = Allowance {
+        microusd: dollars,
+        tokens,
+    };
+    let most = limit(used)?;
+    let enough = Allowance {
+        microusd: dollars.map(|most| higher(spending.microusd, most, 1_000_000)),
+        tokens: tokens.map(|most| higher(spending.tokens, most, 1_000)),
+    };
+    Some(format!(
+        "The project's limit of {most} is used up. Until it is higher, no task goes on and the \
+         coordinator can't answer. `{}` raises it.",
+        raises(enough)
+    ))
+}
+
+/// The same in a shell, for the project called `key`.
+pub(crate) fn used_up_in_a_shell(spending: &Spending, key: &str) -> Option<String> {
+    used_up(spending, |enough| {
+        let dollars = enough.microusd.map(|most| most / 1_000_000);
+        let dollars = dollars.map(|most| format!(" --budget-usd {most}"));
+        let tokens = (enough.tokens).map(|most| format!(" --budget-tokens {most}"));
+        let (dollars, tokens) = (dollars.unwrap_or_default(), tokens.unwrap_or_default());
+        format!("{} project edit {key}{dollars}{tokens}", program_name())
+    })
+}
+
+/// The same in the project's own chat, where `/limit` sets one limit at a
+/// time.
+pub(crate) fn used_up_in_the_chat(spending: &Spending) -> Option<String> {
+    used_up(spending, |enough| match (enough.microusd, enough.tokens) {
+        (Some(most), _) => format!("/limit {}", most / 1_000_000),
+        (None, most) => format!("/limit {} tokens", grouped(most.unwrap_or_default())),
+    })
+}
+
+/// Reads a limit such as `5`, `$2.50` or `2,000,000 tokens`.
+pub(crate) fn parse_limit(typed: &str) -> Result<Allowance, String> {
+    let wrong = || {
+        "The limit is an amount in dollars, such as 5 or 2.50, or in tokens, such as 2,000,000 \
+         tokens."
+            .to_string()
+    };
+    if let Some(tokens) = typed.strip_suffix("tokens") {
+        let digits = tokens.trim().replace([',', '_'], "");
+        let tokens = digits.parse().ok().filter(|tokens: &u64| *tokens > 0);
+        return Ok(Allowance {
+            microusd: None,
+            tokens: Some(tokens.ok_or_else(wrong)?),
+        });
+    }
+    let dollars = parse_dollars(typed).map_err(|_| wrong())?;
+    Ok(Allowance {
+        microusd: Some(dollars_to_microusd(dollars)),
+        tokens: None,
+    })
+}
+
 /// Reads an amount such as `2.50`.
 pub(crate) fn parse_dollars(typed: &str) -> Result<f64, String> {
     let amount = typed.strip_prefix('$').unwrap_or(typed).parse::<f64>();
@@ -273,6 +350,50 @@ pub(crate) fn parse_dollars(typed: &str) -> Result<f64, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_limit_is_in_dollars_or_in_tokens() {
+        let most = |microusd, tokens| Ok(Allowance { microusd, tokens });
+        assert_eq!(parse_limit("$2.50"), most(Some(2_500_000), None));
+        assert_eq!(parse_limit("2,000,000 tokens"), most(None, Some(2_000_000)));
+        assert_eq!(parse_limit("500tokens"), most(None, Some(500)));
+        for wrong in [
+            "",
+            "0",
+            "tokens",
+            "0 tokens",
+            "-3 tokens",
+            "much",
+            "5 dollars",
+        ] {
+            let why = parse_limit(wrong).expect_err(wrong);
+            assert!(why.contains("2,000,000 tokens"), "{why}");
+        }
+    }
+
+    #[test]
+    fn what_raises_a_limit_is_above_what_was_used() {
+        let spending = |microusd, tokens, budget| Spending {
+            microusd,
+            tokens,
+            budget,
+            ..Spending::default()
+        };
+        let most = |microusd, tokens| Allowance { microusd, tokens };
+        let both = most(Some(5_000_000), Some(1_000));
+        assert_eq!(used_up_in_the_chat(&spending(4_999_999, 999, both)), None);
+        assert_eq!(used_up_in_the_chat(&spending(1, 1, most(None, None))), None);
+        let said = |spending: Spending| used_up_in_the_chat(&spending).expect("it is used up");
+        let dollars = said(spending(5_030_000, 9, both));
+        assert!(dollars.contains("limit of $5.00 is used up"), "{dollars}");
+        assert!(dollars.contains("`/limit 10` raises it"), "{dollars}");
+        let tokens = said(spending(0, 9_100, both));
+        assert!(tokens.contains("`/limit 19,000 tokens`"), "{tokens}");
+        let shell = used_up_in_a_shell(&spending(20_000_000, 1_500, both), "shop");
+        let shell = shell.expect("it is used up");
+        let raises = "project edit shop --budget-usd 40 --budget-tokens 2000`";
+        assert!(shell.contains(raises), "{shell}");
+    }
 
     #[test]
     fn an_amount_is_above_zero() {

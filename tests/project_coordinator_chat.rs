@@ -8,7 +8,9 @@ use acton_ai::agents::{AgentFile, AgentSource, SaveAgent, SaveAgentTo};
 use acton_ai::memory::DeleteSession;
 use acton_ai::prelude::*;
 use acton_ai::projects::work::coordinator::{CloseCoordinator, OpenCoordinator, StopAll};
-use acton_ai::projects::work::{ProjectView, ReportedState, Settle, TaskError, TaskNow, TaskRuns};
+use acton_ai::projects::work::{
+    ProjectView, ReportedLimit, ReportedState, Settle, TaskError, TaskNow, TaskRuns,
+};
 use acton_ai::session::chat::{Stop, Submit};
 use acton_ai::session::row::{AskedBy, Question, What};
 use acton_ai::session::view::View;
@@ -94,7 +96,8 @@ fn told(view: &View) -> Vec<String> {
                 ReportedState::Answered { said } => format!("{} {said}", one.task),
                 state => format!("{} {state:?}", one.task),
             });
-            format!("news: {}", tasks.collect::<Vec<_>>().join(", "))
+            let limit = if news.limit_raised { "limit " } else { "" };
+            format!("news: {limit}{}", tasks.collect::<Vec<_>>().join(", "))
         }
         other => format!("{other:?}"),
     };
@@ -262,6 +265,59 @@ async fn it_stays_quiet_when_the_person_wants_that() {
     app.failed(3).await;
     sleep(QUIET).await;
     assert_eq!(answers(&talk.0.session.view()), answers(&view));
+
+    // With more to use it goes on, and knows why it can.
+    app.changes(|project| project.budget = tokens(1_000_000))
+        .await;
+    let before = answers(&view);
+    let view = talk.once(|view| answers(view) > before && view.turn.is_none());
+    let said = told(&view.await);
+    let news = said.iter().rfind(|line| line.starts_with("news: "));
+    let news = news.expect("there is news");
+    assert!(news.starts_with("news: limit 3 Failed"), "{news}");
+    talk.says("go on").await;
+    let news = told(&talk.0.session.view());
+    let limits = news.iter().filter(|line| line.contains("limit 3"));
+    assert_eq!(limits.count(), 1, "it is told once");
+    app.ends().await;
+}
+
+#[tokio::test]
+async fn it_hears_that_a_task_may_use_more() {
+    let machine = Machine::new();
+    let app = machine.app(|_| {}).await;
+    let talk = app.talks().await;
+    talk.starts("one").await;
+    app.answered(1).await;
+    let by_itself = |view: &View| told(view).contains(&"by itself".to_string());
+    talk.once(|view| by_itself(view) && view.turn.is_none())
+        .await;
+    let limits = |view: &View| -> Vec<_> {
+        let rows = view.rows.iter().filter_map(|row| match &row.what {
+            What::Reported(news) => Some(news.reports.iter().map(|one| one.limit)),
+            _ => None,
+        });
+        rows.flatten().collect()
+    };
+    assert_eq!(limits(&talk.0.session.view()), [None]);
+
+    // It is theirs to decide, so it waits for what they say next.
+    for (most, limit) in [
+        (1, ReportedLimit::UsedUp),
+        (1_000_000, ReportedLimit::Raised),
+    ] {
+        let before = talk.0.session.view();
+        app.gives(1, Some(tokens(most))).await;
+        sleep(QUIET).await;
+        let view = talk.0.session.view();
+        assert_eq!(answers(&view), answers(&before));
+        talk.says("go on").await;
+        let heard = limits(&talk.0.session.view());
+        assert_eq!(heard.last(), Some(&Some(limit)));
+        assert_eq!(heard.len(), limits(&before).len() + 1);
+    }
+    talk.says("go on").await;
+    assert_eq!(limits(&talk.0.session.view()).len(), 3, "it is told once");
     app.ends().await;
 }
 

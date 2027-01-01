@@ -89,6 +89,7 @@
 
 mod actor;
 pub mod coordinator;
+mod earlier;
 mod files;
 mod from_task;
 mod messages;
@@ -102,6 +103,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 pub use actor::ProjectWork;
+pub use earlier::READ_EARLIER_CHANGE_TOOL;
 pub(super) use files::{has_tasks, unless_unfinished};
 pub use files::{UnfinishedTasks, UnreadableTask};
 pub use from_task::NotFromTask;
@@ -110,7 +112,7 @@ pub use messages::{
     ProjectLeft, ReadTaskDiff, RenameTask, SetTaskBudget, SettleTask, StartTask, StopTask,
     TaskChangeLooked, TaskDiffRead, TaskOpened, TaskSaid, TasksLooked, WatchTasks, WatchingTasks,
 };
-pub use reports::{ReportedState, TaskReport, TasksReported};
+pub use reports::{ReportedLimit, ReportedState, TaskReport, TasksReported};
 pub use runs::{RuntimeHeld, TaskInstructions, TaskRuns, WorkConfig};
 pub use task::{HandedOutBy, Task, TaskStage};
 

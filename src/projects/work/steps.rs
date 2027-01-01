@@ -12,6 +12,7 @@ use acton_reactive::prelude::*;
 
 use super::actor::{no_answer, Found, HasWorktrees};
 use super::coordinator::OWN;
+use super::earlier::READ_EARLIER_CHANGE_TOOL;
 use super::files::{AddTask, ChangeTask, Changed, KeepCoordinator, ReadTasks, TaskKept};
 use super::from_task::Source;
 use super::runs::{release, GIT_LIMIT};
@@ -63,7 +64,14 @@ pub(super) async fn who_does(
     asked: &HandOut,
 ) -> Result<Doer, TaskError> {
     let is_on_the_team = |name: &str| project.has_on_its_team(name);
-    who_answers(how, project, asked, is_on_the_team).await
+    let mut doer = who_answers(how, project, asked, is_on_the_team).await?;
+    let agent = doer.agent.as_mut();
+    let tools = agent.and_then(|agent| agent.agent.tools.as_mut());
+    if let Some(tools) = tools.filter(|_| asked.from_task.is_some()) {
+        // Without it the agent couldn't tell what it is to check.
+        tools.push(READ_EARLIER_CHANGE_TOOL.to_string());
+    }
+    Ok(doer)
 }
 
 /// Finds who the project's coordinator is. The person names it by itself, so
@@ -157,6 +165,7 @@ pub(super) async fn coordinator(
         stage: TaskStage::Waiting,
         ends_as: None,
         knows: BTreeMap::new(),
+        later: Vec::new(),
         revision: 0,
         number: COORDINATOR,
         id,
@@ -201,6 +210,7 @@ pub(super) async fn hand_out(
         spent: SpendCarried::new(),
         made_at: u64::try_from(made_at).unwrap_or(0),
         knows: BTreeMap::new(),
+        later: Vec::new(),
         stage: TaskStage::Waiting,
         ends_as: None,
         revision: 0,

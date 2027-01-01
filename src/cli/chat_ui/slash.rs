@@ -81,6 +81,9 @@ pub enum SlashAction<'a> {
     /// `/stop`: stop every task of the project. Carries what follows the
     /// command: nothing, or the number of the only one to stop.
     Stop(&'a str),
+    /// `/limit`: what all tasks of the project together may use. Carries the
+    /// new limit, or nothing to see the one there is.
+    Limit(&'a str),
     /// `/exit`, `/quit`, or `/q`.
     Exit,
     /// Unrecognized `/something` — name is the raw first token.
@@ -141,6 +144,7 @@ pub fn parse(input: &str) -> SlashAction<'_> {
         "/agents" => SlashAction::TakesNothing(AGENTS_USAGE),
         "/task" | "/tasks" => SlashAction::Tasks(rest),
         "/stop" => SlashAction::Stop(rest),
+        "/limit" => SlashAction::Limit(rest),
         "/exit" | "/quit" | "/q" if rest.is_empty() => SlashAction::Exit,
         "/exit" | "/quit" | "/q" => SlashAction::TakesNothing(EXIT_USAGE),
         other => SlashAction::Unknown(other),
@@ -294,6 +298,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("/logout", "sign out of ChatGPT on this machine"),
     ("/task", "see the tasks; /task merge 3 merges one"),
     ("/stop", "stop every agent; /stop 3 stops one task"),
+    ("/limit", "what all tasks may use; /limit 10 sets $10"),
     ("/exit", "end the session"),
 ];
 
@@ -324,12 +329,13 @@ pub fn commands(place: Place) -> impl Iterator<Item = (&'static str, &'static st
 /// `None` when it does something.
 pub fn not_here(action: &SlashAction<'_>, place: Place) -> Option<String> {
     match (action, place) {
-        (SlashAction::Tasks(_) | SlashAction::Stop(_), Place::Own | Place::Task(_)) => {
-            Some(format!(
-                "This belongs to the chat of a project. `{} project chat` opens it.",
-                crate::cli::program_name()
-            ))
-        }
+        (
+            SlashAction::Tasks(_) | SlashAction::Stop(_) | SlashAction::Limit(_),
+            Place::Own | Place::Task(_),
+        ) => Some(format!(
+            "This belongs to the chat of a project. `{} project chat` opens it.",
+            crate::cli::program_name()
+        )),
         (_, Place::Own) => None,
         (_, Place::Task(task)) => not_in_a_task(action, task),
         (_, Place::Project) => not_with_a_coordinator(action),
@@ -502,8 +508,8 @@ mod tests {
         };
         assert_eq!(names("/h"), ["/help", "/history"]);
         assert_eq!(names("/hist"), ["/history"]);
-        // Two are of a project's chat.
-        assert_eq!(names("/").len(), COMMANDS.len() - 2);
+        // Three are of a project's chat.
+        assert_eq!(names("/").len(), COMMANDS.len() - 3);
         assert!(names("/nope").is_empty());
     }
 
@@ -535,7 +541,7 @@ mod tests {
 
     #[test]
     fn a_task_is_offered_only_what_works_in_its_chat() {
-        let in_projects = ["/task", "/stop"];
+        let in_projects = ["/task", "/stop", "/limit"];
         assert_eq!(
             commands(Place::Own).count(),
             COMMANDS.len() - in_projects.len()

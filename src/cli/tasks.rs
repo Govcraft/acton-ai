@@ -18,7 +18,7 @@ use super::runtime::CliRuntime;
 use super::trust::{Trust, TrustArgs};
 use super::typed::ChatTyped;
 use super::{first_run, own_files, ConfigSource};
-use crate::accounting::dollars_to_microusd;
+use crate::accounting::Allowance;
 use crate::config::{ActonAIConfig, CliFileConfig};
 use crate::facade::ActonAIBuilder;
 use crate::memory::FactStoreConfig;
@@ -224,18 +224,19 @@ impl TaskDesk {
         looked.map_err(|why| CliError::request(why.to_string()))
     }
 
-    /// Has all of the project's tasks together cost `dollars` at the most
-    /// from now on, and says what the project says then. A limit in tokens
-    /// stays as it is.
+    /// Has all of the project's tasks together use `most` from now on, and
+    /// says what the project says then. A limit that isn't named stays as it
+    /// is.
     ///
     /// # Errors
     ///
     /// When there is no such project any more, and when its file can't be
     /// written.
-    pub(crate) async fn limit(&self, dollars: f64) -> Result<FoundProject, CliError> {
+    pub(crate) async fn limit(&self, most: Allowance) -> Result<FoundProject, CliError> {
         let found = self.projects.find(&self.project.key).await?;
         let mut changed = found.project.clone();
-        changed.budget.microusd = Some(dollars_to_microusd(dollars));
+        changed.budget.microusd = most.microusd.or(changed.budget.microusd);
+        changed.budget.tokens = most.tokens.or(changed.budget.tokens);
         self.projects.change(found, &changed).await
     }
 

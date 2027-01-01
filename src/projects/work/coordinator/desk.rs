@@ -22,10 +22,10 @@ use crate::config::tool::PERSON_REPLY;
 use crate::projects::work::runs::GIT_LIMIT;
 use crate::projects::FolderUnusable;
 use crate::tell;
-use crate::worktrees::{Change, HowChanged};
+use crate::worktrees::{Change, ChangedFile, HowChanged};
 
 /// The most of a change's text that one reading gives, in bytes.
-const MOST_OF_A_CHANGE: usize = 24_000;
+pub(in crate::projects::work) const MOST_OF_A_CHANGE: usize = 24_000;
 
 /// What the coordinator is told of a task that has not answered. A model that
 /// doesn't know it asks again and again.
@@ -350,7 +350,7 @@ impl Way {
             return Ok(says);
         }
         says["where"] = json!(NOT_IN_THE_FOLDER);
-        says["files"] = files_of(&change);
+        says["files"] = files_of(&change.files);
         says["change"] = json!(self.text_of(number, &change).await);
         Ok(says)
     }
@@ -447,8 +447,8 @@ fn has_it_from(task: &Task, other: &Task, view: &ProjectView) -> bool {
     false
 }
 
-fn files_of(change: &Change) -> Value {
-    let files = change.files.iter().map(|file| {
+pub(in crate::projects::work) fn files_of(files: &[ChangedFile]) -> Value {
+    let files = files.iter().map(|file| {
         let how = match &file.how {
             HowChanged::Added => "added",
             HowChanged::Edited => "edited",
@@ -519,7 +519,13 @@ fn state(view: &TaskView) -> String {
                 TaskStage::BrokenOff => "broken off when the program ended".to_string(),
                 TaskStage::Failed { why } => format!("failed: {why}"),
                 TaskStage::Answered { .. } => "answered".to_string(),
-                TaskStage::Merged { branch, .. } => format!("merged into {branch}"),
+                TaskStage::Merged {
+                    branch,
+                    commit: Some(_),
+                } => format!("merged into {branch}"),
+                TaskStage::Merged { branch, .. } => {
+                    format!("taken by the user into their files on {branch}")
+                }
                 TaskStage::Kept { branch } => format!("kept as the branch {branch}"),
                 TaskStage::ThrownAway => "thrown away by the user".to_string(),
                 TaskStage::Closed => "closed".to_string(),

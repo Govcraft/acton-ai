@@ -152,7 +152,7 @@ pub(super) async fn does(side: &ProjectSide, screen: &ActorHandle, wanted: ForPr
             }
             // It goes to the task's own chat.
             ForProject::AnswerCall { .. } => Vec::new(),
-            ForProject::Limit(dollars) => match side.desk.limit(dollars).await {
+            ForProject::Limit(most) => match side.desk.limit(most).await {
                 Ok(found) => {
                     let most = limit(found.project.budget).unwrap_or_default();
                     vec![Line::plain("  ").with(Tone::Good, "✓").with(
