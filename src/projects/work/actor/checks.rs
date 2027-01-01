@@ -105,7 +105,10 @@ fn may_be_checked(actor: &Work, number: u32) -> Result<(), TaskError> {
     let commands = model.project.as_ref().zip(home);
     let commands = commands.map(|(project, home)| project.project.checks_at(home));
     let mut commands = commands.into_iter().flatten();
-    if !task.writes || !commands.any(|(folder, _)| folder == task.folder) {
+    let has_checker =
+        (model.project.as_ref()).is_some_and(|project| project.project.checker.is_some());
+    let has_command = commands.any(|(folder, _)| folder == task.folder);
+    if !task.writes || !(has_command || has_checker) {
         return Err(TaskError::NoCheck);
     }
     if entry.now.is_at_work() {

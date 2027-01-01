@@ -11,6 +11,7 @@ use std::path::PathBuf;
 use acton_reactive::prelude::*;
 
 use super::actor::{no_answer, Found, HasWorktrees};
+use super::checker::{forget_copies, VERDICT_TOOL};
 use super::coordinator::OWN;
 use super::earlier::READ_EARLIER_CHANGE_TOOL;
 use super::files::{AddTask, ChangeTask, Changed, KeepCoordinator, ReadTasks, TaskKept};
@@ -102,6 +103,31 @@ pub(super) async fn who_coordinates(
     Ok(doer)
 }
 
+/// Finds the agent that says whether the work of others is right. The person
+/// names it for that, so it needn't be on the team either.
+pub(super) async fn who_checks(
+    how: &WorkConfig,
+    project: &ProjectFile,
+    checker: &str,
+) -> Result<Doer, TaskError> {
+    let asked = HandOut {
+        agent: Some(checker.to_string()),
+        words: String::new(),
+        title: None,
+        writes: false,
+        folder: None,
+        from_task: None,
+        budget: None,
+    };
+    let mut doer = who_answers(how, project, &asked, |_| true).await?;
+    let agent = doer.agent.as_mut();
+    if let Some(tools) = agent.and_then(|agent| agent.agent.tools.as_mut()) {
+        // It can't do this work without them.
+        tools.extend([READ_EARLIER_CHANGE_TOOL, VERDICT_TOOL].map(str::to_string));
+    }
+    Ok(doer)
+}
+
 async fn who_answers(
     how: &WorkConfig,
     project: &ProjectFile,
@@ -162,6 +188,7 @@ pub(super) async fn coordinator(
         conversation: None,
         budget: None,
         spent: SpendCarried::new(),
+        spent_on_checks: SpendCarried::new(),
         made_at: u64::try_from(how.time.now().as_utc().timestamp()).unwrap_or(0),
         stage: TaskStage::Waiting,
         check: None,
@@ -222,6 +249,7 @@ pub(super) async fn hand_out(
         conversation: None,
         budget: asked.budget,
         spent: SpendCarried::new(),
+        spent_on_checks: SpendCarried::new(),
         made_at: u64::try_from(made_at).unwrap_or(0),
         knows: BTreeMap::new(),
         later: Vec::new(),
@@ -496,7 +524,7 @@ impl WorkConfig {
                 }
                 Err(why) => return Err(why),
             };
-            let Some(own) = now.worktree.clone().zip(worktrees) else {
+            let Some(own) = now.worktree.clone().zip(worktrees.clone()) else {
                 let stage = without_worktree(&how)?;
                 return change(files, task.number, Changed::Stage(stage)).await;
             };
@@ -519,6 +547,9 @@ impl WorkConfig {
                     return Err(why);
                 }
             };
+            if let Some(worktrees) = &worktrees {
+                forget_copies(worktrees, task).await;
+            }
             let kept = change(files, task.number, Changed::Stage(stage.clone())).await;
             Ok(kept.unwrap_or_else(|error| {
                 // It is done all the same, and the next look notes it.

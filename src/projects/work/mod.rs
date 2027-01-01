@@ -121,6 +121,7 @@
 
 mod actor;
 mod check;
+mod checker;
 pub mod coordinator;
 mod earlier;
 mod files;
@@ -142,6 +143,7 @@ pub(crate) use check::SENT_BACK;
 pub use check::{
     CheckFailure, CheckOutcome, CheckStep, TaskCheck, Undecided, USUAL_MINUTES, USUAL_TRIES,
 };
+pub use checker::{AgentVerdict, VERDICT_TOOL};
 pub use earlier::READ_EARLIER_CHANGE_TOOL;
 pub(super) use files::{has_tasks, unless_unfinished};
 pub use files::{UnfinishedTasks, UnreadableTask};
@@ -375,6 +377,9 @@ pub struct TaskView {
     pub chat_is_gone: bool,
     /// What it used, and what it may.
     pub spending: Spending,
+    /// How much of that the [second agent](TaskCheck::by_agent) used that
+    /// checks its work. It has no limit of its own.
+    pub spent_on_checks: Spending,
     /// Why it doesn't go on by itself, for one that broke off, and why it
     /// didn't when the person [said](StartTask) that it should.
     pub why_not: Option<WhyNot>,

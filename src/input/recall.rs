@@ -1,6 +1,6 @@
 //! Going back through the messages the person sent earlier.
 
-use crate::session::row::{Row, What};
+use crate::session::row::{AskedBy, Row, What};
 use crate::shell::MARK;
 
 /// Where the person is among their earlier messages.
@@ -73,15 +73,20 @@ pub fn sent_list<T: AsRef<str>>(sent: impl IntoIterator<Item = T>) -> Vec<T> {
 #[must_use]
 pub fn sent_in(rows: &[Row]) -> Vec<String> {
     let sent = rows.iter().flat_map(|row| match &row.what {
-        What::Question(question) => vec![question.text.to_string()],
+        What::Question(question) if question.by == AskedBy::ThePerson => {
+            vec![question.text.to_string()]
+        }
         What::Command(command) => vec![format!("{MARK}{}", command.command)],
         What::Answer(answer) => {
             let added = answer.added.iter();
             added.map(|added| added.said.text.to_string()).collect()
         }
-        What::MemoryChanged(_) | What::SkillsChanged(_) | What::Reported(_) | What::Noted(_) => {
-            Vec::new()
-        }
+        // The rest was not typed by anybody, such as what a check said.
+        What::Question(_)
+        | What::MemoryChanged(_)
+        | What::SkillsChanged(_)
+        | What::Reported(_)
+        | What::Noted(_) => Vec::new(),
     });
     sent.filter(|text| !text.trim().is_empty()).collect()
 }
@@ -97,6 +102,7 @@ pub fn add_sent<T: AsRef<str>>(list: &mut Vec<T>, text: T) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::projects::work::SENT_BACK;
     use crate::session::row::{Added, Answer, Command, Question};
     use crate::shell::{Ending, RanCommand};
     use std::sync::Arc;
@@ -174,6 +180,9 @@ mod tests {
             // Only a picture.
             question(" "),
             Row::new(What::Noted(Arc::from("a note"))),
+            Row::new(What::Question(Question::of_their_check(
+                SENT_BACK.to_string(),
+            ))),
         ];
         assert_eq!(sent_in(&rows), ["build it", "no tabs", "!cargo test"]);
     }

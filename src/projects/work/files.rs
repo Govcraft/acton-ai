@@ -514,6 +514,11 @@ fn make_change(folder: &Path, number: u32, change: Changed) -> Result<Task, Task
         Changed::Later(words) => task.later = words,
         Changed::Spent(more) => task.spent.add(&more),
         _ if task.stage.is_over() => return Err(TaskError::IsOver),
+        // Its chat was opened again and still ends with that answer. What is
+        // known of the work stays known.
+        Changed::Stage(stage @ TaskStage::Answered { .. }) if task.stage == stage => {
+            task.ends_as = None;
+        }
         Changed::Stage(stage) => {
             let still_works = task.stage == stage && stage == TaskStage::Working;
             task.went_on &= still_works;
@@ -542,6 +547,9 @@ fn make_change(folder: &Path, number: u32, change: Changed) -> Result<Task, Task
             }
         }
         Changed::Checked { check, said } => {
+            if let Some(by_agent) = &check.by_agent {
+                task.spent_on_checks.add(&by_agent.spent);
+            }
             task.check = Some(*check);
             if let Some(said) = said {
                 task.went_on = false;
@@ -614,6 +622,7 @@ pub(super) mod tests {
             conversation: None,
             budget: None,
             spent: SpendCarried::new(),
+            spent_on_checks: SpendCarried::new(),
             made_at: 0,
             stage: TaskStage::Waiting,
             check: None,
@@ -691,6 +700,27 @@ pub(super) mod tests {
         // It has gone further meanwhile.
         let stays = change(Changed::GoesBack(before));
         assert_eq!(stays.stage, answered.stage);
+    }
+
+    #[test]
+    fn what_is_known_of_an_answer_stays_when_its_chat_is_opened_again() {
+        let dir = tempfile::tempdir().expect("a folder");
+        let folder = dir.path().join("shop");
+        let number = add(&folder, a_task("One")).expect("kept").number;
+        let change = |what| make_change(&folder, number, what).expect("kept");
+        let answered = || TaskStage::Answered {
+            said: "Done.".to_string(),
+        };
+        change(Changed::Stage(answered()));
+        let refused = change(Changed::MergeRefused("It clashes.".to_string()));
+        assert!(refused.merge_refused.is_some());
+
+        let again = change(Changed::Stage(answered()));
+        assert_eq!(again.merge_refused, refused.merge_refused);
+        // The same words after more work are another answer.
+        change(Changed::Stage(TaskStage::Working));
+        let later = change(Changed::Stage(answered()));
+        assert_eq!(later.merge_refused, None);
     }
 
     #[test]

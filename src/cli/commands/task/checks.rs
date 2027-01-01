@@ -6,7 +6,7 @@ use super::words::line_of;
 use crate::approval::make_safe;
 use crate::cli::error::{CliError, CliErrorKind};
 use crate::cli::program_name;
-use crate::projects::work::{CheckOutcome, TaskCheck, Undecided};
+use crate::projects::work::{CheckFailure, CheckOutcome, TaskCheck, Undecided};
 use crate::worktrees::Change;
 
 /// The most lines of what a command printed that stand below an answer.
@@ -41,7 +41,7 @@ pub(in crate::cli::commands) fn of_check(
     printed: Printed,
 ) -> Vec<String> {
     let (program, number) = (program_name(), of.task);
-    let command = line_of(&check.command);
+    let by = by(check);
     let mut lines = match &check.outcome {
         CheckOutcome::NothingToCheck => return Vec::new(),
         CheckOutcome::Passed => {
@@ -49,17 +49,30 @@ pub(in crate::cli::commands) fn of_check(
             let after = after.map_or_else(String::new, |times| {
                 format!(" Its agent was sent back to work {times} before.")
             });
-            vec![format!("Its check passed: `{command}`.{after}")]
+            vec![format!("Its check passed: {by}.{after}")]
         }
         CheckOutcome::Failed(failed) => {
             let after = sent_back(check.sent_back);
             let after = after.map_or_else(String::new, |times| {
                 format!(" Its agent was sent back to work {times} and did not put it right.")
             });
-            vec![format!("Its check failed: `{command}` {failed}.{after}")]
+            vec![match failed {
+                CheckFailure::SaidSo => format!("Its check failed: {by}.{after}"),
+                failed => {
+                    let command = command(check);
+                    format!("Its check failed: `{command}` {failed}.{after}")
+                }
+            }]
         }
-        CheckOutcome::Undecided(why) => vec![undecided(why, &command, of)],
+        CheckOutcome::Undecided(why) => vec![undecided(why, &command(check), of)],
     };
+    if let Some(said) = check.by_agent.as_ref().filter(|_| printed != Printed::No) {
+        if !said.why.is_empty() {
+            lines.push(format!("{} said why:", line_of(&said.agent)));
+            let why = make_safe(&said.why).to_string();
+            lines.extend(why.lines().map(|line| format!("  {line}")));
+        }
+    }
     lines.extend(said(check, printed, number));
     let is_known = !matches!(
         check.outcome,
@@ -89,6 +102,30 @@ pub(in crate::cli::commands) fn of_check(
         ));
     }
     lines
+}
+
+fn command(check: &TaskCheck) -> String {
+    line_of(check.command.as_deref().unwrap_or_default())
+}
+
+/// Who says that the work is right, or wrong.
+fn by(check: &TaskCheck) -> String {
+    let command = check
+        .command
+        .as_ref()
+        .map(|_| format!("`{}`", command(check)));
+    let agent = check.by_agent.as_ref().map(|said| line_of(&said.agent));
+    let wrong = matches!(check.outcome, CheckOutcome::Failed(CheckFailure::SaidSo));
+    match (command, agent) {
+        (None, Some(agent)) if wrong => format!("{agent} says that it is not right"),
+        (Some(command), Some(agent)) if wrong => {
+            format!("{command} passed, and {agent} says that the work is not right")
+        }
+        (None, Some(agent)) => format!("{agent} says that it is right"),
+        (Some(command), Some(agent)) => format!("{command}, and {agent} says that it is right"),
+        (Some(command), None) => command,
+        (None, None) => String::new(),
+    }
 }
 
 fn undecided(why: &Undecided, command: &str, of: Of<'_>) -> String {
@@ -128,7 +165,11 @@ fn sent_back(times: u8) -> Option<String> {
 
 /// What the command printed, for a check that didn't pass.
 fn said(check: &TaskCheck, most: Printed, number: u32) -> Vec<String> {
-    if most == Printed::No || check.outcome == CheckOutcome::Passed {
+    let is_of_no_use = matches!(
+        check.outcome,
+        CheckOutcome::Passed | CheckOutcome::Failed(CheckFailure::SaidSo)
+    );
+    if most == Printed::No || is_of_no_use {
         return Vec::new();
     }
     let mut lines = Vec::new();
@@ -179,6 +220,11 @@ pub(in crate::cli::commands) fn told_check(check: &TaskCheck, now: Option<&Chang
         "outcome": outcome,
         "says": check.outcome.to_string(),
         "command": check.command,
+        "by_agent": check.by_agent.as_ref().map(|said| json!({
+            "agent": said.agent,
+            "provider": said.provider,
+            "why": said.why,
+        })),
         "printed": check.printed,
         "printed_without": check.printed_without,
         "sent_back": check.sent_back,

@@ -23,10 +23,11 @@ const TASK_BUDGET_TOKENS: &str = "task_budget_tokens";
 const COORDINATOR: &str = "coordinator";
 const COORDINATOR_ASKS: &str = "coordinator_asks";
 const CHECK: &str = "check";
+const CHECKER: &str = "checker";
 const CHECK_TRIES: &str = "check_tries";
 const CHECK_MINUTES: &str = "check_minutes";
 /// Every setting that is known here, in the order a new file gets them.
-const KNOWN: [&str; 16] = [
+const KNOWN: [&str; 17] = [
     NAME,
     GOAL,
     FOLDERS,
@@ -41,6 +42,7 @@ const KNOWN: [&str; 16] = [
     COORDINATOR,
     COORDINATOR_ASKS,
     CHECK,
+    CHECKER,
     CHECK_TRIES,
     CHECK_MINUTES,
 ];
@@ -139,6 +141,11 @@ pub struct ProjectFile {
     /// A file can come from anywhere, so the person agrees to a command
     /// before it runs.
     pub check: Option<CheckCommands>,
+    /// The agent that says whether a task's work is right, by name. It looks
+    /// at what another agent changed, once [`check`](Self::check) has passed
+    /// or where there is none, and can change nothing. It needn't be on the
+    /// team. `None` for no check by an agent.
+    pub checker: Option<String>,
     /// How often an agent is sent back to work after a check that failed,
     /// from 0 to 5. `None` for twice.
     pub check_tries: Option<u8>,
@@ -169,6 +176,7 @@ impl ProjectFile {
             coordinator: None,
             coordinator_asks: false,
             check: None,
+            checker: None,
             check_tries: None,
             check_minutes: None,
             instructions: String::new(),
@@ -352,6 +360,7 @@ impl ProjectFile {
                     _ => return None,
                 });
             }
+            CHECKER => self.checker = Some(front_matter::line_in(value)?),
             CHECK_TRIES => self.check_tries = Some(value.as_u64()?.try_into().ok()?),
             CHECK_MINUTES => self.check_minutes = Some(value.as_u64()?.try_into().ok()?),
             _ => return None,
@@ -388,6 +397,7 @@ impl ProjectFile {
                     format!("{{{}}}", commands.collect::<Vec<_>>().join(", "))
                 }
             }),
+            CHECKER => self.checker.as_deref().map(scalar),
             CHECK_TRIES => self.check_tries.map(|most| most.to_string()),
             CHECK_MINUTES => self.check_minutes.map(|most| most.to_string()),
             _ => None,
@@ -444,6 +454,7 @@ impl ProjectFile {
             (TASK_BUDGET_USD, is_some(self.task_budget.microusd)),
             (TASK_BUDGET_TOKENS, is_some(self.task_budget.tokens)),
             (COORDINATOR, self.coordinator.as_deref().is_none_or(is_name)),
+            (CHECKER, self.checker.as_deref().is_none_or(is_name)),
             (CHECK, self.check.as_ref().is_none_or(are_commands)),
             (
                 CHECK_TRIES,
@@ -510,7 +521,7 @@ const fn takes(setting: &str) -> ProjectTakes {
         b"providers" => ProjectTakes::Providers,
         b"tasks_at_once" => ProjectTakes::Number { most: MOST_AT_ONCE },
         b"worktrees" | b"coordinator_asks" => ProjectTakes::YesOrNo,
-        b"coordinator" => ProjectTakes::Agent,
+        b"coordinator" | b"checker" => ProjectTakes::Agent,
         b"check" => ProjectTakes::Commands,
         b"check_tries" => ProjectTakes::UpTo { most: MOST_TRIES },
         b"check_minutes" => ProjectTakes::Number { most: MOST_MINUTES },
@@ -794,6 +805,7 @@ One change for each pull request.
         let old = Path::new("~/old/client");
         assert_eq!(each.check_in(old), Some("npm test, twice"));
         (each.check_tries, each.check_minutes) = (Some(0), Some(60));
+        each.checker = Some("reviewer".to_string());
         let text = each.to_text().expect("written");
         assert!(text.contains("\ncheck_tries: 0\n"), "{text}");
         assert_eq!(ProjectFile::parse(&text, "x"), Ok(each));

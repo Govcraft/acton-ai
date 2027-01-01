@@ -39,6 +39,9 @@ pub(super) fn row(view: &TaskView) -> (&'static str, Option<String>) {
                 Some("failed, and runs without the change now".to_string()),
             )
         }
+        TaskNow::Checking(CheckStep::SecondAgent) => {
+            return ("being checked", Some("by a second agent".to_string()))
+        }
         TaskNow::Checking(_) => return ("being checked", None),
         _ => {}
     }
@@ -144,6 +147,10 @@ pub(super) fn shown(view: &TaskView) -> Vec<String> {
         format!("{stage}{more} · {who} · {}", amount(&view.spending)),
         place,
     ];
+    if view.spent_on_checks.tokens > 0 {
+        let used = amount(&view.spent_on_checks);
+        lines.push(format!("The agent that checks its work {used} of that"));
+    }
     if let Some(own) = task.budget.and_then(limit) {
         lines.push(format!("It has a limit of its own: {own}"));
     }

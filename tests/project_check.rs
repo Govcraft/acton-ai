@@ -8,6 +8,8 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+use acton_ai::accounting::SpendCarried;
+use acton_ai::agents::{AgentFile, AgentSource, SaveAgent, SaveAgentTo};
 use acton_ai::agreements::Answer;
 use acton_ai::approval::desk;
 use acton_ai::prelude::*;
@@ -156,6 +158,18 @@ async fn work_that_is_right_passes() {
     let change = app.change(one).await.expect("it is looked at");
     assert_eq!(check.of.as_ref(), Some(&change.id));
     assert!(check.wrote.is_empty());
+
+    // What came of it stays when the person comes back to the task.
+    app.stop(one).await.expect("its chat is closed");
+    drop(app.open(one).await.expect("it is open again"));
+    let is_open = |view: &ProjectView| {
+        view.task(one)
+            .is_some_and(|one| one.now == TaskNow::Open && one.runs.is_some())
+    };
+    app.once(is_open).await;
+    // All that its chat says has been noted by then.
+    let back = app.stop(one).await.expect("its chat is closed");
+    assert_eq!(back.check.as_ref(), Some(&check));
 
     // Who changed nothing is not checked.
     let two = app.hands_out("hello").await;
@@ -374,6 +388,114 @@ async fn a_program_that_dies_while_it_checks_checks_again() {
     let told = machine.model.heard_last("The project's check");
     assert!(told.is_some());
     assert!(machine.model.heard.lock().expect("a lock").len() > heard);
+    app.ends().await;
+}
+
+impl App {
+    /// Has `name` look at what the others changed.
+    async fn is_looked_at_by(&self, name: &str) {
+        let mut reviewer = AgentFile::new("reviewer", "Looks closely");
+        reviewer.provider = Some("near".to_string());
+        // It names what it works with, and not what it says its verdict with.
+        reviewer.tools = Some(vec!["read_file".to_string(), "bash".to_string()]);
+        let text = reviewer.to_text().expect("it can be written");
+        let to = SaveAgentTo::New(AgentSource::Own);
+        let saved = self.agents.ask(SaveAgent { to, text }).await;
+        saved.expect("it answers").result.expect("it is saved");
+        let name = name.to_string();
+        self.changes(|project| project.checker = Some(name)).await;
+    }
+}
+
+#[tokio::test]
+async fn a_second_agent_sends_work_back_and_says_why() {
+    let machine = Machine::new();
+    let app = machine.app(|_| {}).await;
+    app.is_looked_at_by("reviewer").await;
+    let one = app.hands_out("write note.txt bad").await;
+    let check = app.check_of(one).await;
+    assert_eq!(check.outcome, CheckOutcome::Passed, "{check:?}");
+    assert_eq!((check.command.as_ref(), check.sent_back), (None, 1));
+    let said = check.by_agent.expect("it was asked");
+    assert_eq!((&*said.agent, &*said.why), ("reviewer", "It is fine."));
+    let told = machine.model.heard_last("Another agent, reviewer, looked");
+    assert!(told
+        .expect("it was told")
+        .contains("do: write note.txt good"));
+
+    // It could change nothing, and was told what it is about.
+    let asked = machine.model.asked.lock().expect("a lock").clone();
+    let mut its = asked
+        .iter()
+        .filter(|(_, tools)| tools.iter().any(|tool| tool == "verdict"));
+    let (system, tools) = its.next_back().expect("it was asked");
+    assert_eq!(tools.len(), 3, "{tools:?}");
+    assert!(!tools.iter().any(|tool| tool == "bash"), "{tools:?}");
+    for part in [
+        "Sell tea.",
+        "Be kind to customers.",
+        "no reason for `failed`",
+    ] {
+        assert!(system.contains(part), "{part}: {system}");
+    }
+
+    // What it used is known apart, and counts for the task.
+    let view = app.look().await;
+    let task = &view.task(one).expect("it is there").task;
+    let tokens = |spent: &SpendCarried| -> u64 {
+        spent
+            .providers
+            .values()
+            .map(|used| used.output_tokens)
+            .sum()
+    };
+    let (last, checks) = (tokens(&said.spent), tokens(&task.spent_on_checks));
+    // It looked twice, and each verdict alone is 7.
+    assert!(last >= 7 && checks >= last + 7, "{last} of {checks}");
+    // They count for the task, whose file says so a moment later.
+    let used = view.task(one).expect("it is there").spending.tokens;
+    assert!(used > checks, "{used} of {checks}");
+    // Its copies are gone.
+    let copies = std::fs::read_dir(machine.root().join("worktrees")).expect("read");
+    let copies = copies.flat_map(|of| {
+        std::fs::read_dir(of.expect("read").path())
+            .into_iter()
+            .flatten()
+    });
+    let copies: Vec<_> = copies.map(|one| one.expect("read").file_name()).collect();
+    let copies = copies
+        .iter()
+        .filter(|name| name.to_string_lossy().starts_with("worktree_"));
+    assert_eq!(copies.count(), 1);
+    app.ends().await;
+}
+
+#[tokio::test]
+async fn a_second_agent_looks_at_what_the_command_has_passed() {
+    let machine = Machine::new();
+    let app = machine.checked_by("! grep wrong note.txt").await;
+    app.is_looked_at_by("reviewer").await;
+    app.changes(|project| project.check_tries = Some(0)).await;
+    let one = app.hands_out("write note.txt wrong").await;
+    let check = app.check_of(one).await;
+    let failed = CheckOutcome::Failed(CheckFailure::Exited(1));
+    assert_eq!((&check.outcome, &check.by_agent), (&failed, &None));
+    let two = app.hands_out("write note.txt bad").await;
+    let check = app.check_of(two).await;
+    assert_eq!(check.outcome, CheckOutcome::Failed(CheckFailure::SaidSo));
+    assert_eq!(check.sent_back, 0);
+
+    // Who says nothing decides nothing, and nobody checks their own work.
+    let three = app.hands_out("write note.txt shrug").await;
+    let check = app.check_of(three).await;
+    let undecided = CheckOutcome::Undecided(Undecided::NoVerdict);
+    assert_eq!(check.outcome, undecided);
+    let builder = Some("builder".to_string());
+    app.changes(|project| project.checker = builder).await;
+    let four = app.hands_out("write note.txt good").await;
+    let check = app.check_of(four).await;
+    let undecided = CheckOutcome::Undecided(Undecided::SameAgent);
+    assert_eq!((check.outcome, check.by_agent), (undecided, None));
     app.ends().await;
 }
 

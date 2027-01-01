@@ -36,7 +36,8 @@ pub const PATIENCE: Duration = Duration::from_secs(30);
 /// `run COMMAND`, `thrice COMMAND`, `count ROUNDS`, `spend TOKENS`, `wait`, `call TOOL {ARGUMENTS}`, `held WORDS`,
 /// or anything to say yes to. When a check failed, it does what that printed
 /// after `do: `. When its change was fitted to the branch, it does what the last
-/// commit there says after that. `solve FILE TEXT` reads the file first.
+/// commit there says after that. As a second agent it finds wrong what has `bad` in it, and says
+/// nothing of a `shrug`. `solve FILE TEXT` reads the file first.
 #[derive(Debug)]
 pub struct Model {
     /// The system prompt and the tools of each request.
@@ -133,6 +134,23 @@ impl LLMClient for Model {
             };
             LLMClientResponse::new("", StopReason::ToolUse).with_tool_calls(vec![call])
         };
+        if text.contains("Is the work right?") {
+            // It looks at the change, and then says what it makes of it.
+            let change = came.map(Message::text).unwrap_or_default();
+            let verdict = |verdict: &str, why: &str| {
+                let usage = Usage {
+                    output_tokens: 7,
+                    ..Usage::default()
+                };
+                calls("verdict", json!({ "verdict": verdict, "why": why })).with_usage(usage)
+            };
+            return Ok(match results {
+                0 => calls("read_earlier_change", json!({})),
+                1 if change.contains("bad") => verdict("failed", "do: write note.txt good"),
+                1 if !change.contains("shrug") => verdict("passed", "It is fine."),
+                _ => LLMClientResponse::new("That is that.", StopReason::EndTurn),
+            });
+        }
         let most = words
             .strip_prefix("count ")
             .and_then(|most| most.parse().ok());

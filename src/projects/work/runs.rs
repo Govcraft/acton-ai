@@ -10,6 +10,7 @@ use acton_reactive::prelude::*;
 use runtime::sync::watch;
 
 use super::check::{times_sent_back, CheckBy, CheckStep, Checks, TaskCheck};
+use super::checker;
 use super::coordinator::{self, CoordinatorTools};
 use super::earlier::{self, EarlierChange};
 use super::files::{Broke, ChangeTask, Changed, TaskKept};
@@ -1152,7 +1153,7 @@ impl TaskWork {
                 // It puts the files back that it took away, and is over then.
                 let waits = check.runs.is_none().then(|| CheckOver {
                     row: check.row.clone(),
-                    check: TaskCheck::stopped(&check.by.command),
+                    check: TaskCheck::stopped(&check.by),
                 });
                 check.stops.send_replace(true);
                 actor.model.ends = Some(stage);
@@ -1267,10 +1268,10 @@ fn asks_to_check(actor: &mut Running, setup: &Arc<Setup>) -> bool {
         return false;
     };
     let me = actor.handle().clone();
-    let errand = Errand::new(format!("check: {}", by.command), &me).alone();
+    let errand = Errand::new(format!("check: {by}"), &me).alone();
     let over = CheckOver {
         row: errand.row().clone(),
-        check: TaskCheck::stopped(&by.command),
+        check: TaskCheck::stopped(&by),
     };
     actor.model.checking = Some(CheckAtHand {
         row: errand.row().clone(),
@@ -1327,7 +1328,7 @@ fn both_of(task: &str, then: &str) -> String {
     format!("{}\n\n{then}", task.trim())
 }
 
-async fn say(session: &Session, words: &str) -> Result<(), TaskError> {
+pub(super) async fn say(session: &Session, words: &str) -> Result<(), TaskError> {
     send(session, Question::new(words)).await
 }
 
@@ -1342,7 +1343,7 @@ async fn send(session: &Session, said: Question) -> Result<(), TaskError> {
     }
 }
 
-fn not_started(why: impl fmt::Display) -> TaskError {
+pub(super) fn not_started(why: impl fmt::Display) -> TaskError {
     TaskError::NotStarted {
         why: why.to_string(),
     }
@@ -2087,6 +2088,72 @@ impl Setup {
         others: &[PathBuf],
         works_for: Vec<AllowanceId>,
     ) -> Result<ActonAI, TaskError> {
+        let is_attended = self.how.is_attended;
+        self.launch_for(task, folder, others, works_for, is_attended)
+            .await
+    }
+
+    /// The runtime of the agent that checks the work of `task` in `copy`. Its
+    /// tools ask nobody: one that would have to is refused.
+    pub(super) async fn launch_checker(
+        &self,
+        task: &Task,
+        doer: &Doer,
+        copy: &Worktree,
+        works_for: Vec<AllowanceId>,
+    ) -> Result<ActonAI, TaskError> {
+        let looks = Task {
+            writes: false,
+            from_task: Some(task.number),
+            provider: doer.provider.clone(),
+            ..task.clone()
+        };
+        let found = self.how.folders_of(&self.project).await;
+        let others = found.iter().filter(|one| one.is_usable());
+        let others = others.filter(|one| !one.is_at(&task.folder));
+        let others: Vec<PathBuf> = others.map(|one| one.path.clone()).collect();
+        self.launch_for(&looks, &copy.folder, &others, works_for, false)
+            .await
+    }
+
+    /// What the requests of somebody else count under who works for this
+    /// task: what is theirs alone, the task's limit and the project's.
+    pub(super) fn counts_under(&self, own: Option<&AllowanceId>) -> Vec<AllowanceId> {
+        let task = self.counted.borrow().as_ref().map(|it| it.id.clone());
+        let project = self.project_may.clone();
+        own.cloned()
+            .into_iter()
+            .chain(task)
+            .chain(project)
+            .collect()
+    }
+
+    /// What everybody who works on the project is told of it.
+    pub(super) fn about_the_project(&self) -> String {
+        let mut about = self.how.system.trim_end().to_string();
+        let project = &self.project;
+        about.push_str(&format!(
+            "\n\n# The project\n\nIt is called {}.",
+            project.name
+        ));
+        if let Some(goal) = &project.goal {
+            about.push_str(&format!(" Its goal: {goal}"));
+        }
+        let instructions = project.instructions.trim();
+        if !instructions.is_empty() {
+            about.push_str(&format!("\n\n{instructions}"));
+        }
+        about
+    }
+
+    async fn launch_for(
+        &self,
+        task: &Task,
+        folder: &Path,
+        others: &[PathBuf],
+        works_for: Vec<AllowanceId>,
+        is_attended: bool,
+    ) -> Result<ActonAI, TaskError> {
         let mut approvals = Approvals::as_configured();
         if task.writes && !self.in_folder {
             approvals = approvals.edits_freely_in(folder);
@@ -2096,7 +2163,7 @@ impl Setup {
             approvals = approvals.that_ask_themselves(coordinator::ASK_THEMSELVES);
         }
         if task.from_task.is_some() {
-            approvals = approvals.that_ask_themselves(earlier::ASK_THEMSELVES);
+            approvals = approvals.that_ask_themselves(checker::ASK_THEMSELVES);
         }
         let start = SafeStart::new(folder);
         let mut start = others.iter().fold(start, SafeStart::also_reads);
@@ -2108,7 +2175,7 @@ impl Setup {
             let tools = BuiltinTools::available().into_iter();
             start = start.builtin_tools(tools.filter(|tool| !CHANGES_FILES.contains(tool)));
         }
-        if !self.how.is_attended {
+        if !is_attended {
             start = start.unattended();
         }
         if let Some(change) = &self.how.starts {
@@ -2129,6 +2196,7 @@ impl Setup {
         let allow = policy.and_then(|policy| policy.allow.as_mut());
         if let Some(allow) = allow.filter(|_| task.from_task.is_some()) {
             allow.push(earlier::READ_EARLIER_CHANGE_TOOL.to_string());
+            allow.push(checker::VERDICT_TOOL.to_string());
         }
         let config = started_in(config, folder, &task.folder);
         let builder = ActonAI::builder().app_name("acton-ai");

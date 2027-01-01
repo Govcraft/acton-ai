@@ -1003,6 +1003,7 @@ impl Command<'_> {
                         "The check failed. Now it runs without the change, to see whether that is \
                          why."
                     }
+                    CheckStep::SecondAgent => "A second agent looks at its work.",
                     _ => "Its work is being checked.",
                 })?;
             }
@@ -1118,6 +1119,8 @@ pub(super) fn told(view: &TaskView) -> Value {
         "used_usd": dollars(spending.microusd),
         "used_tokens": spending.tokens,
         "is_unpriced": spending.is_unpriced,
+        "used_on_checks_usd": dollars(view.spent_on_checks.microusd),
+        "used_on_checks_tokens": view.spent_on_checks.tokens,
         "budget_usd": spending.budget.microusd.map(dollars),
         "budget_tokens": spending.budget.tokens,
         "check": task.check.as_ref().map(|check| told_check(check, None)),
