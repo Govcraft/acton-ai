@@ -1610,3 +1610,51 @@ async fn the_person_goes_back_to_what_an_earlier_turn_was_sent() {
     assert!(shown.contains("› how many lines?"), "{shown}");
     assert_eq!(server.requests().len(), 2, "no model is asked for it");
 }
+
+/// What the model had read before the turn counts in a run of it as well.
+#[tokio::test]
+async fn a_run_again_may_replace_the_files_that_the_turn_could() {
+    let writes = || {
+        let write = json!({ "path": "notes.txt", "content": "new" });
+        Round::tool_call("call_2", "write_file", write)
+    };
+    let server = MockServer::start(vec![
+        Round::tool_call("call_1", "read_file", json!({ "path": "notes.txt" })),
+        Round::text("first answer"),
+        writes(),
+        Round::text("second answer"),
+        // The run that `/again` makes.
+        writes(),
+        Round::text("another answer"),
+    ])
+    .await;
+    let dir = project(&server, "");
+    std::fs::write(dir.path().join("notes.txt"), "old").expect("written");
+    std::fs::write(dir.path().join(".gitignore"), ".data/\n.config/\n").expect("written");
+    a_repository(dir.path());
+    let shown = on_a_terminal(dir.path(), |terminal| {
+        typing(
+            terminal,
+            &[
+                ("Message the model", b"read it\r"),
+                ("recorded ", b"write it down\r"),
+                (ALLOW, b"y"),
+                ("recorded ", b"/again 1\r"),
+                ("Start with", b"/again go\r"),
+                ("records in", b"\x04"),
+            ],
+        )
+    })
+    .await
+    .left;
+
+    let requests = server.requests();
+    assert_eq!(requests.len(), 6, "{shown}");
+    let told = |request: &Value| {
+        let messages = request["messages"].as_array().cloned().unwrap_or_default();
+        let last = messages.last().cloned().unwrap_or_default();
+        last["content"].to_string()
+    };
+    assert!(!told(&requests[3]).contains("rror"), "{}", requests[3]);
+    assert_eq!(told(&requests[5]), told(&requests[3]));
+}

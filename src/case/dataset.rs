@@ -15,6 +15,12 @@
 //! Where the model called tools before that turn, the calls and what they
 //! returned are part of it: see [`Said`].
 //!
+//! `known_files` says which files the model had read by then, with a hash of
+//! each. A chat's `write_file` replaces no other. A turn that was recorded
+//! before that was noted gives a case without it, and then `write_file`
+//! replaces any file, as it did in that turn. In a case that you write
+//! yourself the model has read nothing yet.
+//!
 //! A case is read strictly. A misspelled check would otherwise be a check
 //! that never runs, and a case that passes for that reason is worse than
 //! one that fails to load.
@@ -33,6 +39,7 @@ use serde_json::Value;
 
 use super::history::{check, Said};
 use super::{CaseError, CaseErrorKind, MadeCase};
+use crate::known_files::KnownFile;
 
 /// One input and what its answer has to satisfy.
 #[derive(Debug, Clone, PartialEq)]
@@ -47,6 +54,11 @@ pub struct Case {
     /// What was said before the input, oldest first. Empty for a case that
     /// stands alone.
     pub history: Vec<Said>,
+    /// What the model knew of its files before the input, for a chat's
+    /// `write_file`. `None` where nobody noted it, as for a turn that an
+    /// earlier version recorded: then it replaces any file. In a case that
+    /// was written by hand, nothing is known unless the case says so.
+    pub known_files: Option<Vec<KnownFile>>,
     /// What the answer has to satisfy.
     pub expect: Expect,
     /// The whole case as written.
@@ -267,6 +279,8 @@ struct Line {
     params: serde_json::Map<String, Value>,
     #[serde(default)]
     history: Vec<Said>,
+    #[serde(default)]
+    known_files: Option<Vec<KnownFile>>,
     #[serde(default, deserialize_with = "checks")]
     expect: Expect,
     /// Anything a grader wants to find with the case. Nothing here reads it.
@@ -440,6 +454,9 @@ fn read(line: &str, number: usize) -> Result<Case, CaseErrorKind> {
         return Err(CaseErrorKind::HistoryWithoutInput);
     }
     check(&parsed.history)?;
+    // What was made from a run says which one.
+    let is_by_hand = written["meta"]["from_run"].is_null();
+    let nothing = || is_by_hand.then(Vec::new);
     // A grader is handed the case with the id it has in the results.
     written["id"] = Value::String(id.clone());
     Ok(Case {
@@ -451,6 +468,7 @@ fn read(line: &str, number: usize) -> Result<Case, CaseErrorKind> {
             .map(|(name, value)| (name, as_parameter(value)))
             .collect(),
         history: parsed.history,
+        known_files: parsed.known_files.or_else(nothing),
         expect: parsed.expect,
         written,
     })

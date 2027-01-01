@@ -16,6 +16,12 @@
 //!
 //! What a file held is not kept, only a hash of it. A conversation that is
 //! opened again begins with nothing known.
+//!
+//! The record of a turn has a [`KnownFile`] for each file of which the chat
+//! knew something when the turn began. Who makes the turn again, as `/again`
+//! and evaluations do, starts the run with these, so that it faces what the
+//! turn faced. That is about the files as the run finds them, and not about
+//! what they held then: the turn itself may have changed them since.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -45,6 +51,13 @@ const SEEN_KEY: &str = "_seen";
 /// What names a file's content.
 pub(crate) fn hash_of(content: &[u8]) -> String {
     blake3::hash(content).to_hex().to_string()
+}
+
+/// The [hash](hash_of) of the file at `path`, when there is one.
+fn hash_at(path: &Path) -> Option<String> {
+    let is_file = std::fs::metadata(path).is_ok_and(|about| about.is_file());
+    let content = is_file.then(|| std::fs::read(path))?;
+    Some(hash_of(&content.ok()?))
 }
 
 /// What a chat knows of one file. It goes to `write_file` beside what the
@@ -161,6 +174,35 @@ pub(crate) enum How {
     Edited { was: String },
 }
 
+/// A file of which the model knew something when its turn began. What the file
+/// held is not in here.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct KnownFile {
+    /// Where it is, from the folder the tools work in. Whole for a file
+    /// outside of that.
+    pub path: PathBuf,
+    /// The BLAKE3 hash of what it held when the model last read or wrote it.
+    pub hash: String,
+    /// Whether it held something else by the time the turn began. The model
+    /// has to read such a file again before it replaces it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub changed: bool,
+    /// The lines that the model had read. `None` for all.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read: Option<LinesRead>,
+}
+
+/// The lines of a file that a model read.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct LinesRead {
+    /// How many lines the file had.
+    pub of: u64,
+    /// The first and the last one of each part, counted from 1.
+    pub parts: Vec<(u64, u64)>,
+}
+
 /// What is known of a file.
 #[derive(Debug)]
 struct Known {
@@ -236,12 +278,76 @@ impl Request for AskWhatIsKnown {
     type Response = WhatIsKnown;
 }
 
+/// To the actor: what is known of every file?
+#[acton_message]
+struct AskForAll {
+    by: Reader,
+}
+
+/// Reply to [`AskForAll`], with whole paths.
+#[acton_message]
+struct AllKnown(Vec<KnownFile>);
+
+impl Request for AskForAll {
+    type Response = AllKnown;
+}
+
+/// To the actor: this was known before. The paths are whole.
+#[acton_message]
+struct KnownBefore {
+    by: Reader,
+    files: Vec<KnownFile>,
+}
+
+impl Request for KnownBefore {
+    type Response = FileNoted;
+}
+
 #[acton_actor]
 struct Keeper {
     files: HashMap<(Reader, PathBuf), Known>,
 }
 
 impl Keeper {
+    /// In the order of their paths.
+    fn all(&self, by: &Reader) -> Vec<KnownFile> {
+        let theirs = self.files.iter().filter(|((reader, _), _)| reader == by);
+        let mut all: Vec<KnownFile> = theirs
+            .map(|((_, path), known)| KnownFile {
+                path: path.clone(),
+                hash: known.hash.clone(),
+                changed: false,
+                read: match known.says() {
+                    Knows::Part { .. } => known.lines.clone().map(|parts| LinesRead {
+                        of: known.of,
+                        parts,
+                    }),
+                    _ => None,
+                },
+            })
+            .collect();
+        all.sort_by(|a, b| a.path.cmp(&b.path));
+        all
+    }
+
+    fn knew(&mut self, by: &Reader, files: Vec<KnownFile>) {
+        for KnownFile {
+            path, hash, read, ..
+        } in files
+        {
+            let (of, lines) = match read {
+                Some(LinesRead { of, parts }) => {
+                    let parts = parts.into_iter().filter(|(first, last)| first <= last);
+                    let apart = parts.fold(Vec::new(), |all, (first, last)| with(all, first, last));
+                    (of, Some(apart))
+                }
+                None => (0, None),
+            };
+            let known = Known { hash, of, lines };
+            self.files.insert((by.clone(), path), known);
+        }
+    }
+
     fn sees(&mut self, by: Reader, seen: Seen) {
         let Seen { path, hash, how } = seen;
         let file = (by, path);
@@ -330,6 +436,17 @@ impl KnownFiles {
                 let asker = ctx.reply_envelope();
                 Reply::pending(async move { tell::the_asker(&asker, FileNoted).await })
             })
+            .mutate_on::<KnownBefore>(|actor, ctx| {
+                let KnownBefore { by, files } = ctx.message().clone();
+                actor.model.knew(&by, files);
+                let asker = ctx.reply_envelope();
+                Reply::pending(async move { tell::the_asker(&asker, FileNoted).await })
+            })
+            .act_on::<AskForAll>(|actor, ctx| {
+                let all = AllKnown(actor.model.all(&ctx.message().by));
+                let asker = ctx.reply_envelope();
+                Reply::pending(async move { tell::the_asker(&asker, all).await })
+            })
             .act_on::<AskWhatIsKnown>(|actor, ctx| {
                 let AskWhatIsKnown { by, path } = ctx.message().clone();
                 let known = actor.model.files.get(&(by, path));
@@ -341,6 +458,56 @@ impl KnownFiles {
             keeper: Arc::new(Held(keeper.start().await)),
             reader: TaskId::new(),
         }
+    }
+
+    /// Starts an actor that knows what `files` say, whose paths are from
+    /// `root`.
+    async fn start_with(runtime: &ActorRuntime, files: &[KnownFile], root: Option<&Path>) -> Self {
+        let this = Self::start(runtime).await;
+        let root = root.map(acton_sandbox::resolved);
+        let mut files = files.to_vec();
+        let looking = tokio::task::spawn_blocking(move || {
+            for file in &mut files {
+                if let Some(root) = &root {
+                    // A whole path stays as it is.
+                    file.path = root.join(&file.path);
+                }
+                if let Some(now) = hash_at(&file.path).filter(|_| !file.changed) {
+                    file.hash = now;
+                }
+            }
+            files
+        });
+        let before = KnownBefore {
+            by: this.reader.clone(),
+            files: looking.await.unwrap_or_default(),
+        };
+        if let Err(error) = this.keeper.0.ask_with_timeout(before, LONGEST_WAIT).await {
+            tracing::warn!(%error, "what was known of the files is not taken over");
+        }
+        this
+    }
+
+    /// Every file of which something is known, with its path from `root`.
+    pub(crate) async fn all(&self, root: Option<&Path>) -> Option<Vec<KnownFile>> {
+        let by = self.reader.clone();
+        let asked = self
+            .keeper
+            .0
+            .ask_with_timeout(AskForAll { by }, LONGEST_WAIT);
+        let AllKnown(mut files) = asked.await.ok()?;
+        let root = root.map(acton_sandbox::resolved);
+        let looking = tokio::task::spawn_blocking(move || {
+            for file in &mut files {
+                file.changed = hash_at(&file.path).is_some_and(|now| now != file.hash);
+                let inside = root.as_ref().map(|root| file.path.strip_prefix(root));
+                if let Some(Ok(inside)) = inside {
+                    file.path = inside.to_path_buf();
+                }
+            }
+            files
+        });
+        looking.await.ok()
     }
 
     /// The same for somebody else, who begins with nothing known: an agent
@@ -386,16 +553,30 @@ pub(crate) enum ReadsFirst {
     No,
     /// It knows what this turn read.
     InThisTurn,
+    /// The same, and this was known when it began.
+    After(Vec<KnownFile>),
     /// It knows what the conversation read.
     Knowing(KnownFiles),
 }
 
 impl ReadsFirst {
+    /// For a turn that is made again. `known` is what its record says, and
+    /// `None` where nobody noted it: then nothing is held against the model.
+    pub(crate) fn as_before(known: Option<Vec<KnownFile>>) -> Self {
+        known.map_or(Self::No, Self::After)
+    }
+
     /// What the turn knows, with an actor of its own where it needs one.
-    pub(crate) async fn known(self, runtime: &ActorRuntime) -> Option<KnownFiles> {
+    /// The turn's tools work in `root`.
+    pub(crate) async fn known(
+        self,
+        runtime: &ActorRuntime,
+        root: Option<&Path>,
+    ) -> Option<KnownFiles> {
         match self {
             Self::No => None,
             Self::InThisTurn => Some(KnownFiles::start(runtime).await),
+            Self::After(files) => Some(KnownFiles::start_with(runtime, &files, root).await),
             Self::Knowing(known) => Some(known),
         }
     }

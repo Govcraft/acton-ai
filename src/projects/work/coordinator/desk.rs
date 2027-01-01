@@ -149,6 +149,14 @@ impl CoordinatorDesk {
     }
 }
 
+/// What a look at a task's files told.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Sight {
+    Changed,
+    /// Nothing, because it failed or took too long.
+    NotRead,
+}
+
 impl Way {
     async fn does(&self, errand: Errand, leash: watch::Receiver<()>) -> Result<Value, String> {
         match errand {
@@ -252,8 +260,12 @@ impl Way {
                 " This task would not see what these changed, because the user has not merged \
                  it:\n\n",
             );
-            for task in not_merged {
-                says.push_str(&format!("- task {}: {}\n", task.number, task.title));
+            for (task, sight) in not_merged {
+                let but = match sight {
+                    Sight::Changed => "",
+                    Sight::NotRead => " (what it changed could not be read)",
+                };
+                says.push_str(&format!("- task {}: {}{but}\n", task.number, task.title));
             }
         }
         if !unfinished.is_empty() {
@@ -277,17 +289,24 @@ impl Way {
         Ok(Some(says))
     }
 
-    /// Those of `tasks` that have changed a file which nobody merged.
-    async fn with_a_change<'a>(&self, tasks: impl Iterator<Item = &'a Task>) -> Vec<&'a Task> {
+    /// Those of `tasks` that have changed a file which nobody merged, and
+    /// those of which that can't be told now.
+    async fn with_a_change<'a>(
+        &self,
+        tasks: impl Iterator<Item = &'a Task>,
+    ) -> Vec<(&'a Task, Sight)> {
         let looks = tasks
             .filter(|task| task.is_unmerged())
             .map(|task| async move {
                 let look = LookAtTask {
                     number: task.number,
                 };
-                let looked = self.work.ask_with_timeout(look, GIT_LIMIT).await.ok()?;
-                let change = looked.result.ok()?;
-                (!change.files.is_empty()).then_some(task)
+                let looked = self.work.ask_with_timeout(look, GIT_LIMIT).await;
+                match looked.map(|looked| looked.result) {
+                    Ok(Ok(change)) if change.files.is_empty() => None,
+                    Ok(Ok(_)) => Some((task, Sight::Changed)),
+                    Ok(Err(_)) | Err(_) => Some((task, Sight::NotRead)),
+                }
             });
         join_all(looks).await.into_iter().flatten().collect()
     }
@@ -384,8 +403,13 @@ impl Way {
                         let others = not_seen_by(&task, &view);
                         let others = self.with_a_change(others.into_iter()).await;
                         let others = others.into_iter();
-                        let others = others
-                            .map(|other| json!({ "task": other.number, "title": other.title }));
+                        let others = others.map(|(other, sight)| {
+                            let mut says = json!({ "task": other.number, "title": other.title });
+                            if sight == Sight::NotRead {
+                                says["but"] = json!("What it changed could not be read.");
+                            }
+                            says
+                        });
                         not_merged = others.collect();
                     }
                 }

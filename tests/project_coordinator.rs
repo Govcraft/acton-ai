@@ -178,6 +178,21 @@ async fn it_starts_a_task_and_reads_it_and_can_do_nothing_more() {
         assert!(said.contains(part), "{part}: {said}");
     }
     assert!(!said.contains("not finished"), "{said}");
+    assert!(!said.contains("could not be read"), "{said}");
+    // Nor does it start blind where nobody can tell what that one changed.
+    let worktree = app.look().await.tasks[0].task.worktree.clone();
+    let worktree = worktree.expect("it has one").to_string();
+    let all = std::fs::read_dir(machine.root().join("worktrees")).expect("a folder");
+    let mut all = all.flatten().map(|one| one.path().join(&worktree));
+    let about = all.find(|one| one.exists()).expect("it is there");
+    let about = about.join("about.json");
+    let known = std::fs::read(&about).expect("it is read");
+    std::fs::write(&about, "{}").expect("written");
+    let blind = json!({ "words": "Describe the milk.", "changes_files": true });
+    let said = lead.calls("start_task", blind).await;
+    let named = "- task 1: write milk.txt fresh (what it changed could not be read)";
+    assert!(said.contains(named), "{said}");
+    std::fs::write(&about, known).expect("written");
     assert_eq!(app.look().await.tasks.len(), 1);
 
     let odd = json!({

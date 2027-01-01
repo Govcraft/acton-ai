@@ -1893,6 +1893,12 @@ impl PromptBuilder {
         self
     }
 
+    /// What `write_file` needs to know of a file before it replaces it.
+    pub(crate) fn reads_first(mut self, reads_first: ReadsFirst) -> Self {
+        self.reads_first = reads_first;
+        self
+    }
+
     /// As [`read_before_replacing`](Self::read_before_replacing), where what
     /// was read is in `known`.
     pub(crate) fn knowing_files(mut self, known: &KnownFiles) -> Self {
@@ -2564,7 +2570,14 @@ impl PromptBuilder {
             },
             seed,
         );
-        let known = reads_first.known(runtime.runtime()).await;
+        let root = runtime.workspace().map(std::path::Path::to_path_buf);
+        let known = reads_first.known(runtime.runtime(), root.as_deref()).await;
+        let is_own = origin.delegation.is_none();
+        if let (Some(known), Some(recorder), true) = (&known, &recorder, is_own) {
+            if let Some(files) = known.all(root.as_deref()).await {
+                recorder.knew(files).await;
+            }
+        }
         let driver = TurnDriver {
             audit: runtime
                 .audit()

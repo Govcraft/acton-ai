@@ -85,6 +85,48 @@ fn case(id: &str) -> Value {
     json!({ "id": id, "input": format!("Is it {id}?"), "expect": { "contains": "yes" } })
 }
 
+/// What is in `notes.txt` after a model wrote to it in a run of `case`. It
+/// held "old" before.
+async fn written_in(case: Value) -> String {
+    let write = json!({ "path": "notes.txt", "content": "new" });
+    let server = MockServer::start(vec![
+        Round::tool_call("call_1", "write_file", write),
+        Round::text("yes"),
+    ])
+    .await;
+    let place = Place::new(&server, "[cli]\napproval = \"auto\"\n");
+    let notes = place.home.path().join("work/notes.txt");
+    std::fs::write(&notes, "old").expect("written");
+    let config = acton_ai::config::from_str(&place.toml).expect("the configuration reads");
+    let job = JobSetup::new(config, "chat", place.home.path().join("work")).follow_auto();
+    let setup = EvalSetup::new(place.dataset(&[case]));
+    let evaluation = Evaluation::prepare(job, setup).await.expect("it is ready");
+    evaluation.run().await.expect("it runs");
+    end(evaluation).await;
+    read(&notes)
+}
+
+#[tokio::test]
+async fn a_run_knows_of_its_files_what_the_turn_knew() {
+    let made = |known: Value| {
+        let mut case = case("a");
+        case["meta"] = json!({ "from_run": "turn_01abc" });
+        case["known_files"] = known;
+        case
+    };
+    // The turn itself may have changed the file since.
+    let known = json!({ "path": "notes.txt", "hash": "of what it held" });
+    let mut stale = known.clone();
+    stale["changed"] = json!(true);
+    assert_eq!(written_in(made(json!([known]))).await, "new");
+    assert_eq!(written_in(made(json!([stale]))).await, "old");
+    assert_eq!(written_in(made(json!([]))).await, "old");
+    // Nobody noted it for an earlier version's turn.
+    assert_eq!(written_in(made(Value::Null)).await, "new");
+    // A chat that begins has read nothing.
+    assert_eq!(written_in(case("a")).await, "old");
+}
+
 /// An answer that is not over before a test is.
 fn endless() -> Round {
     Round::text_by_word(&"word ".repeat(100_000)).paced(Duration::from_millis(20))

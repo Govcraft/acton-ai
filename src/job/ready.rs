@@ -20,6 +20,7 @@ use crate::error::ActonAIError;
 use crate::facade::{ActonAI, ActonAIBuilder};
 use crate::instructions::{AgentInstructions, InForce, LeftOutInstructions};
 use crate::introspection::AdmissionState;
+use crate::known_files::ReadsFirst;
 use crate::llm::outages::ShareOutages;
 use crate::memory::{
     FactStore, FactStoreConfig, MemoryTold, ProjectMemory, ProjectMemoryConfig, WhatWasTold,
@@ -475,7 +476,10 @@ impl Ready {
             prompt = prompt.wait_for_room();
         }
         if self.settled.rules.reads_first {
-            prompt = prompt.read_before_replacing();
+            prompt = match input.known.clone() {
+                Some(known) => prompt.reads_first(ReadsFirst::as_before(known)),
+                None => prompt.read_before_replacing(),
+            };
         }
         if !input.said_before.is_empty() {
             let said = input.said_before.iter().cloned();

@@ -1866,6 +1866,13 @@ are replaced in it as in the input, and the same warnings apply: an earlier
 message can hold private data, and a long history makes a long line. The
 system prompt stays out, because it belongs to the setup you are testing.
 
+`known_files` names the files that the model had read by then, each with a
+hash and the lines it read, and never with what a file held. In a chat
+`write_file` replaces only a file that was read, and with this it allows and
+refuses the same in `eval chat` and `/again`. A turn that an earlier version
+recorded doesn't say, and then `write_file` replaces any file. In a case that
+you write by hand the model has read nothing, unless you say so here.
+
 When tools were called before the turn, `case` asks for `--results`, because
 what they were given and returned can hold whole files. `--results keep`
 takes it along. `--results leave-out` puts a line in the place of each

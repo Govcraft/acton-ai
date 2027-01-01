@@ -17,6 +17,7 @@ use super::history::{carried_in, check, of_messages, text_of, Carried};
 use super::{Case, CaseError, CaseErrorKind, Expect, Said, Speaker};
 use crate::agents::RanAs;
 use crate::config::redact;
+use crate::known_files::KnownFile;
 use crate::memory::note::Noted;
 use crate::memory::{note, OVERSIZED_TOOL_RESULT_PLACEHOLDER};
 use crate::record::RunRecord;
@@ -188,6 +189,8 @@ struct Line<'a> {
     #[serde(skip_serializing_if = "<[Said]>::is_empty")]
     history: &'a [Said],
     #[serde(skip_serializing_if = "Option::is_none")]
+    known_files: Option<&'a [KnownFile]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     expect: Option<&'a Expect>,
     meta: &'a CaseOrigin,
 }
@@ -278,6 +281,7 @@ fn line<'a>(case: &'a Case, id: &'a str, origin: &'a CaseOrigin) -> Line<'a> {
             .map(|(name, value)| (name.as_str(), value.as_str()))
             .collect(),
         history: &case.history,
+        known_files: case.known_files.as_deref(),
         expect: Some(&case.expect).filter(|expect| !expect.is_empty()),
         meta: origin,
     }
@@ -539,6 +543,12 @@ fn make(record: &Value, options: CaseOptions) -> Result<MadeCase, CaseError> {
         }
     }
 
+    let mut known_files: Option<Vec<KnownFile>> =
+        serde_json::from_value(record["known_files"].clone()).unwrap_or_default();
+    for file in known_files.iter_mut().flatten() {
+        file.path = cleaning.clean(None, &file.path.to_string_lossy()).into();
+    }
+
     let origin = CaseOrigin {
         from_run: run.to_string(),
         job: job.to_string(),
@@ -554,6 +564,7 @@ fn make(record: &Value, options: CaseOptions) -> Result<MadeCase, CaseError> {
         input: text,
         params: params.into_iter().collect(),
         history,
+        known_files,
         expect: options.expect.unwrap_or_default(),
         written: Value::Null,
     };
@@ -797,6 +808,7 @@ mod tests {
         assert_eq!(line["meta"]["provider"], "second");
         assert_eq!(line["meta"]["model"], "another-model");
         assert_eq!(line["meta"]["setup"], "setup_01abc");
+        assert!(line.get("known_files").is_none(), "nobody noted them");
         let agent = json!({ "name": "counter", "id": ran_as });
         assert_eq!(line["meta"]["agent"], agent, "and not where its file is");
         // The system prompt belongs to the setup under test, not the case.

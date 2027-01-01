@@ -213,6 +213,50 @@ async fn a_conversation_remembers_until_the_file_changes_or_it_is_cleared() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_record_says_what_was_known_when_its_turn_began() {
+    let script = vec![
+        read("whole.txt"),
+        read_from("part.txt", 1, 1),
+        read("changed.txt"),
+        done(),
+        read("later.txt"),
+        done(),
+    ];
+    let place = Place::new(script).await;
+    for name in ["whole.txt", "part.txt", "changed.txt", "later.txt"] {
+        place.put(name, "one\ntwo\n");
+    }
+    let chat = place.ai.conversation().read_before_replacing();
+    let chat = chat.build().await;
+    chat.send("go").await.expect("it answers");
+    place.put("changed.txt", "three\n");
+
+    let recorder = place.ai.record_run().await;
+    let options = TurnOptions::default().record(&recorder);
+    let turn = chat.send_with("go on", options).await;
+    turn.expect("it answers");
+    let record = recorder.finish().await.expect("there is one");
+
+    let known = record.known_files.clone().expect("it was noted");
+    let said: Vec<_> = known
+        .iter()
+        .map(|file| (file.path.to_str(), file.changed, file.read.is_some()))
+        .collect();
+    let expected = [
+        (Some("changed.txt"), true, false),
+        (Some("part.txt"), false, true),
+        (Some("whole.txt"), false, false),
+    ];
+    assert_eq!(said, expected);
+    let part = known[1].read.as_ref().expect("a part");
+    assert_eq!((part.of, part.parts.as_slice()), (2, &[(1, 1)][..]));
+    // It reads back, and no content is in it.
+    let json = serde_json::to_value(&known).expect("JSON");
+    assert!(!json.to_string().contains("one"), "{json}");
+    assert_eq!(serde_json::from_value::<Vec<_>>(json).ok(), Some(known));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_agent_has_to_read_for_itself() {
     let hand_out = || Round::tool_call("call_d", "helper", json!({"task": "write it"}));
     let place = Place::new(vec![
