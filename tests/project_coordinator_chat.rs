@@ -14,6 +14,7 @@ use acton_ai::projects::work::{
 use acton_ai::session::chat::{Stop, Submit};
 use acton_ai::session::row::{AskedBy, Question, What};
 use acton_ai::session::view::View;
+use acton_ai::worktrees::{Change, MergeAs};
 use serde_json::json;
 use shop::*;
 use std::time::Duration;
@@ -152,9 +153,11 @@ async fn it_goes_on_once_when_its_agents_have_answered() {
     assert_eq!(rows[10], "person: again", "{rows:#?}");
 
     // It is run like a task, and is none.
-    let view = app.look().await;
-    let own = view.coordinator.as_ref().expect("there is one");
-    assert_eq!((&own.now, own.provider.as_str()), (&TaskNow::Open, "mine"));
+    let rests = |view: &ProjectView| {
+        let own = view.coordinator.as_ref().expect("there is one");
+        (&own.now, own.provider.as_str()) == (&TaskNow::Open, "mine")
+    };
+    let view = app.once(rests).await;
     assert_eq!(view.tasks.len(), 3);
     let closed = app.settle(0, Settle::Close).await;
     assert_eq!(closed, Err(TaskError::NoSuchTask));
@@ -494,6 +497,12 @@ async fn a_task_that_is_told_and_waits_shows_as_that() {
     talk.says("how is it").await;
     let rows = told(&talk.0.session.view());
     assert_eq!(rows[2], "news: 1 WaitsForTheUser", "{rows:#?}");
+    let heard = machine.model.heard_last("News of the project's tasks.");
+    let heard = heard.expect("it is told");
+    let waits_for = r#""waits_for":"their OK for the command `touch made.txt`""#;
+    assert!(heard.contains(waits_for), "{heard}");
+    let listed = talk.says("call list_tasks {}").await;
+    assert!(listed.contains(waits_for), "{listed}");
     app.stop(1).await.expect("it stops");
     app.once(|view| is_at(view, 1, &TaskNow::AtRest)).await;
     app.ends().await;
@@ -529,6 +538,76 @@ async fn an_agent_with_few_tools_can_coordinate() {
     assert_eq!(tools.len(), 7, "{tools:?}");
     assert!(tools.contains(&"glob".to_string()), "{tools:?}");
     app.ends().await;
+}
+
+#[tokio::test]
+async fn it_hears_which_change_fits_no_more_and_that_a_merge_was_refused() {
+    let machine = Machine::new();
+    let app = machine
+        .app(|project| project.budget = tokens(1_000_000))
+        .await;
+    let talk = app.talks().await;
+    for (number, words) in [(1, "write milk.txt fresh"), (2, "write milk.txt sour")] {
+        let task = json!({
+            "agent": "builder", "words": words, "changes_files": true, "from_task": 0,
+        });
+        talk.says(&format!("call start_task {task}")).await;
+        app.answered(number).await;
+    }
+    talk.once(|view| {
+        let told = told(view).join("\n");
+        told.contains("news: 1") && told.contains("2 It said") && view.turn.is_none()
+    })
+    .await;
+    let merging = |change: &Change| Settle::Merge {
+        change: change.id.clone(),
+        onto: "main".to_string(),
+        how: MergeAs::Commit("Add milk".to_string()),
+    };
+    let heard = || {
+        let heard = machine.model.heard_last("News of the project's tasks.");
+        let heard = heard.expect("it is told");
+        let news = heard.rsplit("News of the project's tasks.").next();
+        news.expect("there is some").to_string()
+    };
+    let first = app.change(1).await.expect("read");
+    app.settle(1, merging(&first)).await.expect("merged");
+    let before = answers(&talk.0.session.view());
+    sleep(QUIET).await;
+    assert_eq!(answers(&talk.0.session.view()), before, "it waits for them");
+    talk.says("I merged one").await;
+    let why = "the branch changed in the same places: milk.txt";
+    let news = heard();
+    assert!(
+        news.contains(&format!(r#""can_not_merge":"{why}""#)),
+        "{news}"
+    );
+    assert!(
+        news.contains(r#""state":"merged_by_the_user""#) && news.contains("`fit_task` helps"),
+        "{news}"
+    );
+    assert!(!news.contains(r#""merge_refused":"#), "{news}");
+
+    // The person tries it all the same.
+    let second = app.change(2).await.expect("read");
+    let refused = app.settle(2, merging(&second)).await;
+    assert!(refused.is_err(), "{refused:?}");
+    talk.says("it did not work").await;
+    let news = heard();
+    assert!(
+        news.contains(&format!(r#""merge_refused":"{why}""#)),
+        "{news}"
+    );
+    // That is told once.
+    let count = |view: &View| told(view).iter().filter(|row| is_news(row)).count();
+    let before = count(&talk.0.session.view());
+    talk.says("hello").await;
+    assert_eq!(count(&talk.0.session.view()), before);
+    app.ends().await;
+}
+
+fn is_news(row: &str) -> bool {
+    row.starts_with("news: ")
 }
 
 #[tokio::test]

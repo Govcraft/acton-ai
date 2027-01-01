@@ -166,6 +166,7 @@ pub(super) async fn coordinator(
         stage: TaskStage::Waiting,
         check: None,
         other_check: None,
+        merge_refused: None,
         ends_as: None,
         ended_by: None,
         went_on: false,
@@ -226,6 +227,7 @@ pub(super) async fn hand_out(
         stage: TaskStage::Waiting,
         check: None,
         other_check: None,
+        merge_refused: None,
         ends_as: None,
         ended_by: None,
         went_on: false,
@@ -506,7 +508,11 @@ impl WorkConfig {
                 }
                 Err(why) => {
                     if is_as_it_was(&why) {
-                        change(files, task.number, Changed::EndsAs(None)).await?;
+                        let came_to = match &why {
+                            TaskError::NotMerged(why) => Changed::MergeRefused(why.to_string()),
+                            _ => Changed::EndsAs(None),
+                        };
+                        change(files, task.number, came_to).await?;
                     }
                     return Err(why);
                 }

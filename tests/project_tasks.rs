@@ -22,7 +22,7 @@ use acton_ai::projects::{LookAtProjects, ProjectFile, SaveProject, SaveProjectTo
 use acton_ai::session::asked::AnswerCall;
 use acton_ai::session::choices::ChooseForConversation;
 use acton_ai::worktrees::{Change, MergeAs, WorktreeError};
-use tokio::time::timeout;
+use tokio::time::{sleep, timeout};
 
 use shop::*;
 
@@ -820,3 +820,49 @@ async fn a_budget_in_dollars_needs_a_price_or_a_provider_on_this_machine() {
     app.answered(1).await;
     app.ends().await;
 }
+
+#[tokio::test]
+async fn a_task_that_rests_lets_another_program_have_it() {
+    let machine = Machine::new();
+    let app = machine.app(|_| {}).await;
+    for (number, words) in [(1, "write milk.txt fresh"), (2, "hello"), (3, "hello")] {
+        app.hands_out(words).await;
+        app.answered(number).await;
+    }
+    // Somebody looks at this one.
+    app.open(2).await.expect("it is open");
+    let now = |view: &ProjectView, number| view.task(number).map(|one| one.now.clone());
+    let rest = |view: &ProjectView| [1, 3].map(|one| now(view, one)) == [REST, REST];
+    let view = app.once(rest).await;
+    assert_eq!(now(&view, 2), Some(TaskNow::Open));
+    assert!(matches!(
+        view.task(1).expect("there").task.stage,
+        TaskStage::Answered { .. }
+    ));
+
+    // Nobody has to stop anything for this.
+    let other = machine.app(|_| {}).await;
+    let change = other.change(1).await.expect("it is read");
+    let merge = Settle::Merge {
+        change: change.id.clone(),
+        onto: "main".to_string(),
+        how: MergeAs::Commit("Add milk".to_string()),
+    };
+    other.settle(1, merge).await.expect("it is merged");
+    other.ends().await;
+
+    // The next word finds its chat, also when it is just being closed.
+    app.follow_up(3, "one more").await.expect("it is told");
+    assert_eq!(said(&app.answered(3).await), "Done: one more");
+    app.once(|view| now(view, 3) == Some(TaskNow::Open)).await;
+    sleep(Duration::from_millis(4_995)).await;
+    app.follow_up(3, "and another").await.expect("it is told");
+    let has = |view: &ProjectView| {
+        let task = &view.task(3).expect("there").task;
+        matches!(&task.stage, TaskStage::Answered { said } if said == "Done: and another")
+    };
+    app.once(has).await;
+    app.ends().await;
+}
+
+const REST: Option<TaskNow> = Some(TaskNow::AtRest);

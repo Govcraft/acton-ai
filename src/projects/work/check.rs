@@ -433,7 +433,7 @@ impl Checks {
         let worktree = worktree.clone();
         let look = LookAtChange { worktree };
         let looked = self.setup.worktrees.ask_with_timeout(look, GIT_LIMIT).await;
-        looked.map_err(no_answer)?.result
+        looked.map_err(|error| no_answer(&error))?.result
     }
 
     /// Runs the command in the worktree as it is, unless this is to stop.
@@ -484,7 +484,10 @@ impl Checks {
             // nothing.
             tell::while_running(&worktrees, put.clone()).await;
         }
-        if let Err(why) = taken.map_err(no_answer).and_then(|taken| taken.result) {
+        if let Err(why) = taken
+            .map_err(|error| no_answer(&error))
+            .and_then(|taken| taken.result)
+        {
             check.outcome = match why {
                 WorktreeError::NotPutBack { commit, why } => not_back(commit, &why),
                 why => not_known(why.to_string()),
@@ -493,7 +496,10 @@ impl Checks {
         }
         let ran = self.run().await;
         let back = worktrees.ask_with_timeout(put, GIT_LIMIT).await;
-        match back.map_err(no_answer).and_then(|back| back.result) {
+        match back
+            .map_err(|error| no_answer(&error))
+            .and_then(|back| back.result)
+        {
             Ok(gone) => {
                 let gone = gone.iter().take(MOST_NAMED);
                 check.deleted = gone.map(|one| one.path().to_path_buf()).collect();
@@ -643,7 +649,6 @@ fn written_between(was: &Change, now: &Change) -> Vec<PathBuf> {
     paths.take(MOST_NAMED).collect()
 }
 
-#[allow(clippy::needless_pass_by_value)] // `map_err` passes it so
-fn no_answer(error: AskError) -> WorktreeError {
+fn no_answer(error: &AskError) -> WorktreeError {
     WorktreeError::Failed(format!("no answer: {error}"))
 }

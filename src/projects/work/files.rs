@@ -180,6 +180,9 @@ pub(super) enum Changed {
     /// The person decided this, and it is about to be carried out. `None`
     /// when that came to nothing.
     EndsAs(Option<TaskStage>),
+    /// The person wanted to merge it, and that came to nothing, because of
+    /// this.
+    MergeRefused(String),
     /// What it is only when an agent worked on it until now.
     StageIfWorking(TaskStage),
     /// The program that worked on it, or was about to go on with it, ended
@@ -496,6 +499,7 @@ fn is_at(task: &mut Task, stage: TaskStage) {
     task.stage = stage;
     task.ended_by = None;
     task.put_off = false;
+    task.merge_refused = None;
 }
 
 fn make_change(folder: &Path, number: u32, change: Changed) -> Result<Task, TaskError> {
@@ -543,11 +547,21 @@ fn make_change(folder: &Path, number: u32, change: Changed) -> Result<Task, Task
                 task.ends_as = None;
             }
         }
-        Changed::Fitted => task.other_check = task.check.take(),
-        Changed::Swapped => std::mem::swap(&mut task.check, &mut task.other_check),
+        Changed::Fitted => {
+            task.other_check = task.check.take();
+            task.merge_refused = None;
+        }
+        Changed::Swapped => {
+            std::mem::swap(&mut task.check, &mut task.other_check);
+            task.merge_refused = None;
+        }
         Changed::WorksWith(model) => task.worked_with = Some(model),
         Changed::PutOff => task.put_off = task.stage == TaskStage::BrokenOff,
         Changed::EndsAs(stage) => task.ends_as = stage,
+        Changed::MergeRefused(why) => {
+            task.ends_as = None;
+            task.merge_refused = Some(why);
+        }
         Changed::StageIfWorking(stage) => {
             if task.stage == TaskStage::Working {
                 is_at(&mut task, stage);
@@ -601,6 +615,7 @@ pub(super) mod tests {
             stage: TaskStage::Waiting,
             check: None,
             other_check: None,
+            merge_refused: None,
             ends_as: None,
             ended_by: None,
             went_on: false,

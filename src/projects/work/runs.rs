@@ -546,6 +546,18 @@ pub(super) struct End {
     pub(super) stage: TaskStage,
 }
 
+/// To a task: let go of everything if there is nothing to do.
+#[acton_message]
+pub(super) struct LetGo;
+
+impl Request for LetGo {
+    type Response = LetsGo;
+}
+
+/// Reply to [`LetGo`]: whether it does.
+#[acton_message]
+pub(super) struct LetsGo(pub(super) bool);
+
 /// To a task: the person wants its work checked again.
 #[acton_message]
 pub(super) struct CheckAgain;
@@ -1083,6 +1095,27 @@ impl TaskWork {
                 tell::the_asker(&asker, SaidToTask { result }).await;
             })
         })
+        .mutate_on::<LetGo>(|actor, ctx| {
+            let asker = ctx.reply_envelope();
+            let model = &actor.model;
+            let runs = model.setup.as_ref().and_then(|it| it.runs.borrow().clone());
+            let is_free = model.checking.is_none() && model.refitting.is_none();
+            let rests = runs.is_some_and(|runs| {
+                let view = runs.session.view();
+                matches!(Pulse::of(&view), Pulse::Rests(_))
+                    && view.queue.is_empty()
+                    && view.errand.is_none()
+            });
+            let lets_go = rests && is_free && !model.lets_go && model.ends.is_none();
+            let me = actor.handle().clone();
+            Reply::pending(async move {
+                tell::the_asker(&asker, LetsGo(lets_go)).await;
+                if lets_go {
+                    let stage = TaskStage::Stopped;
+                    me.send(End { stage }).await;
+                }
+            })
+        })
         .mutate_on::<End>(|actor, ctx| {
             let stage = ctx.message().stage.clone();
             let Some(setup) = actor.model.setup.clone() else {
@@ -1146,6 +1179,43 @@ impl TaskWork {
             })
         });
     }
+}
+
+/// The most characters of what a person is asked that somebody else is told.
+const MOST_ASKED: usize = 200;
+
+/// What the person is asked in a chat that waits for them, in a few words.
+/// `None` when nothing is open there any more.
+pub(super) fn asks_for(view: &View) -> Option<String> {
+    let short = |text: &str| {
+        let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        match text.char_indices().nth(MOST_ASKED) {
+            Some((end, _)) => format!("{} …", &text[..end]),
+            None => text,
+        }
+    };
+    if let Some(asked) = view.asked_calls.first() {
+        let said = match asked.arguments.get("command").and_then(|it| it.as_str()) {
+            Some(command) => format!("their OK for the command `{}`", short(command)),
+            None => {
+                let with = short(&asked.arguments.to_string());
+                format!("their OK for a call of `{}` with {with}", asked.tool)
+            }
+        };
+        let more = view.asked_calls.len() - 1;
+        return Some(match more {
+            0 => said,
+            more => format!("{said}, and {more} more"),
+        });
+    }
+    if let Some(file) = view.asked_files.first() {
+        let path = file.path.display();
+        return Some(format!(
+            "their word on whether {path} may instruct the agent"
+        ));
+    }
+    let settings = !view.asked_settings.is_empty();
+    settings.then(|| "their OK for a change to their settings".to_string())
 }
 
 #[acton_message]

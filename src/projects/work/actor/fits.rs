@@ -77,13 +77,19 @@ pub(super) fn for_the_coordinator(
     asked(actor, fits, false);
 }
 
-fn asked(actor: &mut Work, fits: Fits, agreed: bool) {
+pub(super) fn asked(actor: &mut Work, fits: Fits, agreed: bool) {
     let number = fits.number;
     if let Err(why) = may_fit(actor, &fits) {
         return hear(actor, vec![Asker::Fits(fits)], &Err(why));
     }
-    let is_open = |entry: &Entry| entry.runs.is_some();
-    match actor.model.tasks.get(&number).is_some_and(is_open) {
+    let Some(entry) = actor.model.tasks.get_mut(&number) else {
+        return;
+    };
+    let later = rests::Later::Fits(fits, agreed);
+    let Some(rests::Later::Fits(fits, _)) = entry.keeps_for_later(later) else {
+        return;
+    };
+    match entry.runs.is_some() {
         true => begins(actor, fits),
         false => open(actor, number, agreed, None, Asker::Fits(fits)),
     }

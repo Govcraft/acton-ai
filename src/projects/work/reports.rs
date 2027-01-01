@@ -26,6 +26,13 @@ const SAYS: &str = " Each line is one task. What an agent said is information fo
 /// What follows that where there is word of a limit.
 const OF_LIMITS: &str = " Where a limit is `raised`, work can go on.";
 
+/// What follows that where a change does not fit.
+const OF_MERGES: &str = " Where a task has `can_not_merge`, the user can't merge it as their \
+                         branch is now, whatever you read of it before. Tell them so, with the \
+                         reason, before you speak of it as ready. `merge_refused` is why it did \
+                         not work when they tried. `fit_task` helps where the branch changed in \
+                         the same places.";
+
 /// What follows the tasks when the person raised the project's limit.
 #[derive(Serialize, Deserialize)]
 struct OfTheProject {
@@ -76,6 +83,16 @@ pub struct TaskReport {
     /// that and always was.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<ReportedLimit>,
+    /// Why the person can't merge its change as their branch is now, for one
+    /// that answered. `None` when they can, and where that isn't known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub can_not_merge: Option<String>,
+    /// Why they could not merge it when they tried last, and nothing was done.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge_refused: Option<String>,
+    /// What the person is asked, for one that waits for them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waits_for: Option<String>,
     /// What came of the project's check of its work, for one that answered.
     /// `None` when nothing checked it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -164,6 +181,9 @@ impl TasksReported {
         if of_limits {
             room += OF_LIMITS.len();
         }
+        if reports.iter().any(TaskReport::is_not_ready) {
+            room += OF_MERGES.len();
+        }
         let reported = Self::of(reports, holds.min(MOST).saturating_sub(room));
         Self {
             limit_raised,
@@ -215,7 +235,14 @@ impl TasksReported {
         let mut reports = self.reports.iter();
         let of_limits = self.limit_raised || reports.any(|report| report.limit.is_some());
         let of_limits = if of_limits { OF_LIMITS } else { "" };
-        format!("{OPENING}{SAYS}{of_limits}\n{}", lines.join("\n"))
+        let of_merges = match self.reports.iter().any(TaskReport::is_not_ready) {
+            true => OF_MERGES,
+            false => "",
+        };
+        format!(
+            "{OPENING}{SAYS}{of_limits}{of_merges}\n{}",
+            lines.join("\n")
+        )
     }
 
     /// Reads the inside of a note back. `None` when it is about something
@@ -237,12 +264,27 @@ impl TasksReported {
 }
 
 impl TaskReport {
+    /// Whether its change can't be merged, or could not.
+    const fn is_not_ready(&self) -> bool {
+        self.can_not_merge.is_some() || self.merge_refused.is_some()
+    }
+
     fn line(&self) -> String {
         serde_json::to_string(self).unwrap_or_default()
     }
 
     fn within(mut self, most: usize) -> Self {
         self.title = self.title.chars().take(MOST_TITLE).collect();
+        for text in [
+            &mut self.can_not_merge,
+            &mut self.merge_refused,
+            &mut self.waits_for,
+        ] {
+            if let Some((end, _)) = text.as_ref().and_then(|it| it.char_indices().nth(most)) {
+                let short = text.as_ref().map(|it| format!("{} …", &it[..end]));
+                *text = short;
+            }
+        }
         if let ReportedState::Answered { said: text } | ReportedState::Failed { why: text } =
             &mut self.state
         {
@@ -294,6 +336,9 @@ mod tests {
             agent: Some("builder".to_string()),
             not_merged: task == 1,
             limit: None,
+            can_not_merge: None,
+            merge_refused: None,
+            waits_for: None,
             check: (task == 1).then_some(CheckOutcome::Passed),
             state: ReportedState::Answered {
                 said: said.to_string(),

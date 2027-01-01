@@ -110,6 +110,11 @@ pub struct Task {
     /// [fitted to the branch](super::FitTask).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) other_check: Option<TaskCheck>,
+    /// Why the person could not merge its change when they tried last. `None`
+    /// when they did not, and once it is something else. A version that knows
+    /// nothing of this leaves the task's file as it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge_refused: Option<String>,
     /// How far it is once its worktree is gone. The person's decision is
     /// noted here before it is carried out, because the program can be killed
     /// between that and the note that it was.

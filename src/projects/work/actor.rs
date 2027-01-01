@@ -11,6 +11,7 @@ mod fits;
 mod gate;
 mod lead;
 mod others;
+mod rests;
 mod trying;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -56,6 +57,10 @@ use crate::worktrees::{LookAtChange, NotMade, ReadDiff, Worktrees};
 
 /// How many tasks are at work at once where the project doesn't say.
 const AT_ONCE: usize = 3;
+
+/// To itself: what a task's file says now.
+#[acton_message]
+struct IsNow(Task);
 
 /// To itself: a task was handed out, or not.
 #[acton_message]
@@ -307,6 +312,8 @@ struct Entry {
     /// Whether its actor has still to hear that. What it says until then is
     /// from before.
     hears_of_check: bool,
+    /// How it lets go of its chat when it has nothing to do.
+    rest: rests::Rest,
 }
 
 /// What a run of a task uses.
@@ -377,6 +384,7 @@ impl Entry {
             check_by: tokio::sync::watch::Sender::default(),
             is_to_check: false,
             hears_of_check: false,
+            rest: rests::Rest::default(),
         }
     }
 
@@ -462,6 +470,7 @@ impl ProjectWork {
         checks::handlers(&mut work);
         fits::handlers(&mut work);
         others::handlers(&mut work);
+        rests::handlers(&mut work);
         trying::handlers(&mut work);
         work.after_start(|actor| {
             let me = actor.handle().clone();
@@ -1027,6 +1036,13 @@ fn from_itself(work: &mut ManagedActor<Idle, ProjectWork, Supervising>) {
         go_on(actor);
         has_left(actor);
     });
+    work.mutate_on_sync::<IsNow>(|actor, ctx| {
+        let now = &ctx.message().0;
+        let entry = actor.model.tasks.get_mut(&now.number);
+        if let Some(entry) = entry.filter(|entry| entry.task.revision < now.revision) {
+            entry.task = now.clone();
+        }
+    });
     work.mutate_on_sync::<HasWorktrees>(|actor, ctx| {
         let HasWorktrees { folder, worktrees } = ctx.message().clone();
         actor.model.coming.remove(&folder);
@@ -1266,7 +1282,8 @@ fn go_on(actor: &mut Work) {
     // What the coordinator says to tasks that have begun.
     let told = actor.model.tasks.values().filter(|_| !is_leaving);
     let told = told.filter(|entry| entry.to_tell.is_some() && !entry.now.is_at_work());
-    let told = told.filter(|entry| entry.child.is_none() || entry.now == TaskNow::Open);
+    let told = told
+        .filter(|entry| entry.child.is_none() || entry.now == TaskNow::Open && !entry.rest.lets_go);
     let told: Vec<u32> = told.map(|entry| entry.task.number).collect();
     for number in told {
         match actor.model.waits_for(number) {
@@ -1282,6 +1299,7 @@ fn go_on(actor: &mut Work) {
     }
     gate::have_stopped(actor);
     lead::hears(actor);
+    rests::notes(actor);
     actor.model.publish();
 }
 
@@ -1296,6 +1314,15 @@ fn open(actor: &mut Work, number: u32, agreed: bool, words: Option<String>, aske
     if let Some(why) = why {
         return hears(actor, asker, why);
     }
+    let later = rests::Later::Opens {
+        agreed,
+        words,
+        asker,
+    };
+    let Some(rests::Later::Opens { words, asker, .. }) = entry.keeps_for_later(later) else {
+        return;
+    };
+    entry.rest.is_shown |= matches!(asker, Asker::Opens(_));
     if let Some(runs) = entry.runs.clone() {
         let child = entry.child.as_ref().and_then(|(_, child)| child.current());
         actor.handle().tracker().spawn(async move {
@@ -1477,6 +1504,12 @@ fn end(
     if let Some(why) = why_not(entry) {
         return said(actor, asker, Err(why));
     }
+    if entry.rest.lets_go {
+        // It does already, by itself.
+        entry.now = TaskNow::Stopping;
+        entry.after.push((how, asker));
+        return actor.model.publish();
+    }
     if how.is_none() && entry.now == TaskNow::Elsewhere {
         return said(actor, asker, Err(TaskError::OpenElsewhere));
     }
@@ -1501,9 +1534,10 @@ fn end(
 
 /// Goes on with what waited for a task to let go.
 fn ended(actor: &mut Work, number: u32) {
-    let after = actor.model.tasks.get_mut(&number);
-    let after = after.map(|entry| std::mem::take(&mut entry.after));
-    for (how, asker) in after.unwrap_or_default() {
+    let entry = actor.model.tasks.get_mut(&number);
+    let left = entry.map(|entry| (std::mem::take(&mut entry.after), rests::is_over(entry)));
+    let (after, later) = left.unwrap_or_default();
+    for (how, asker) in after {
         match how {
             None => {
                 let entry = actor.model.tasks.get(&number);
@@ -1513,6 +1547,7 @@ fn ended(actor: &mut Work, number: u32) {
             Some(how) => settle(actor, number, how, asker),
         }
     }
+    rests::goes_on(actor, number, later);
     if number == COORDINATOR {
         lead::is_closed(actor);
     }
@@ -1548,6 +1583,12 @@ fn settle(actor: &mut Work, number: u32, how: Settle, asker: OutboundEnvelope) {
     actor.handle().tracker().spawn(async move {
         let result = config.settle(&files, worktrees, &task, how).await;
         let result = result.map_err(|why| numbers.in_error(why));
+        if let Err(TaskError::NotMerged(_)) = &result {
+            // Its file says now that they tried.
+            if let Ok(now) = change(&files, number, Changed::Nothing).await {
+                tell::while_running(&me, IsNow(now)).await;
+            }
+        }
         let settled = Settled {
             number,
             result,

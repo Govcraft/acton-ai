@@ -314,6 +314,11 @@ impl Request for PutOffTasks {
 }
 
 /// Opens a task's chat, for the person to read and to write in.
+///
+/// It stays open until you [stop](StopTask) the task. One that nobody opened
+/// like this closes by itself a few seconds after its agent has answered, so
+/// that another program can merge it. Whatever comes for it then opens it
+/// again.
 #[acton_message]
 pub struct OpenTask {
     /// Its number.
