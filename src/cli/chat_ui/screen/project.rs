@@ -857,6 +857,7 @@ mod tests {
                 task: std::sync::Arc::new(task),
                 now: TaskNow::Working,
                 runs: None,
+                why_not: None,
                 chat_is_gone: false,
                 spending: crate::projects::work::Spending::default(),
             }]

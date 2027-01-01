@@ -507,6 +507,9 @@ fn state(view: &TaskView) -> String {
         TaskNow::Queued(QueuedFor::Model) => "waits for the model on this machine",
         TaskNow::Queued(QueuedFor::Files(_)) => "waits for another task in the same files",
         TaskNow::Queued(QueuedFor::Budget) => "waits, because the project's budget is used up",
+        TaskNow::Starting | TaskNow::Working if view.task.went_on => {
+            "at work, and went on by itself after the program ended"
+        }
         TaskNow::Starting | TaskNow::Working => "at work",
         TaskNow::Asks(_) => "waits for the user, who was asked something",
         TaskNow::Stopping => "is being stopped",

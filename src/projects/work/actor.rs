@@ -5,6 +5,7 @@
 //! task has a [`TaskWork`] of its own under this one, git steps are the
 //! [`Worktrees`]'s, and files the [`TaskFiles`]'s.
 
+mod again;
 mod gate;
 mod lead;
 
@@ -20,8 +21,8 @@ use super::coordinator::CoordinatorOpened;
 use super::files::{Changed, ReadTasks, TaskFiles, TaskList, TasksRead, UnreadableTask};
 use super::from_task::{NotFromTask, Numbers, Source};
 use super::runs::{
-    may_use, works_in_folder, End, SaidToTask, Say, Setup, TaskBegan, TaskEnded, TaskIs, TaskSpent,
-    TaskUses, TaskWork, GIT_LIMIT,
+    may_use, works_in_folder, End, GoesOn, SaidToTask, Say, Setup, TaskBegan, TaskEnded, TaskIs,
+    TaskSpent, TaskUses, TaskWork, GIT_LIMIT,
 };
 use super::steps::{change, hand_out, who_does, Doer};
 use super::task::{title_of, Task, TaskStage, COORDINATOR};
@@ -165,6 +166,9 @@ pub struct ProjectWork {
     leaving: Vec<OutboundEnvelope>,
     /// How often everything was stopped.
     stops: usize,
+    /// Whether the person works in the project, so that what broke off may go
+    /// on.
+    entered: bool,
     lead: gate::Lead,
     hears: lead::Hears,
     spend: Spend,
@@ -265,6 +269,11 @@ struct Entry {
     coordinates: Option<Doer>,
     /// What it is told as soon as it is open.
     words: Option<String>,
+    /// Whether its agent takes up what it was asked last as soon as it is
+    /// open.
+    goes_on: Option<GoesOn>,
+    /// Why it did not go on when it was to.
+    trouble: Option<TaskError>,
     /// Whether nothing but a place is missing for it to begin.
     is_queued: bool,
     /// What the coordinator says to it as soon as there is a place.
@@ -334,6 +343,8 @@ impl Entry {
             agent: None,
             coordinates: None,
             words: None,
+            goes_on: None,
+            trouble: None,
             is_queued: false,
             to_tell: None,
             agreed: false,
@@ -352,6 +363,7 @@ impl Entry {
     /// Has it wait for nothing any more, and says who waited for it.
     fn leaves_queue(&mut self) -> Vec<Asker> {
         self.is_queued = false;
+        self.goes_on = None;
         self.agreed = false;
         self.now = TaskNow::AtRest;
         std::mem::take(&mut self.opening)
@@ -410,6 +422,7 @@ impl ProjectWork {
         from_itself(&mut work);
         gate::handlers(&mut work);
         lead::handlers(&mut work);
+        again::handlers(&mut work);
         work.after_start(|actor| {
             let me = actor.handle().clone();
             Reply::pending(async move {
@@ -461,6 +474,7 @@ impl ProjectWork {
             runs: entry.runs.clone(),
             chat_is_gone: entry.chat_is_gone,
             spending: self.used_by(entry),
+            why_not: self.why_not(entry),
         });
         ProjectView {
             project: self.project.clone(),
@@ -606,6 +620,10 @@ fn from_the_person(work: &mut ManagedActor<Idle, ProjectWork, Supervising>) {
     work.mutate_on_sync::<StartTask>(|actor, ctx| {
         let (number, asker) = (ctx.message().number, ctx.reply_envelope());
         let is_leaving = !actor.model.leaving.is_empty();
+        let goes_on = !is_leaving && actor.model.tasks.get(&number).is_some_and(again::may_go_on);
+        if goes_on {
+            return again::said_so(actor, number, asker);
+        }
         let result = match actor.model.tasks.get_mut(&number) {
             None => Err(TaskError::NoSuchTask),
             Some(_) if is_leaving => Err(TaskError::Stopping),
@@ -712,14 +730,19 @@ fn from_the_person(work: &mut ManagedActor<Idle, ProjectWork, Supervising>) {
         actor.model.leaving.push(ctx.reply_envelope());
         gate::nobody_answers(actor, &TaskError::Stopping);
         let (mut open, mut askers) = (Vec::new(), Vec::new());
+        let mut later = Vec::new();
         for entry in actor.model.tasks.all_mut() {
             if entry.child.is_some() {
                 open.push(entry.task.number);
             } else if entry.is_queued {
+                if entry.goes_on.is_some() {
+                    later.push(entry.task.number);
+                }
                 askers.append(&mut entry.leaves_queue());
             }
         }
         hear(actor, askers, &Err(TaskError::Stopping));
+        again::are_left(actor, &later);
         for number in open {
             stop(actor, number, TaskStage::BrokenOff);
         }
@@ -751,10 +774,13 @@ fn from_the_tasks(work: &mut ManagedActor<Idle, ProjectWork, Supervising>) {
                 entry.runs = Some(runs.clone());
                 entry.agent = None;
                 entry.agreed = false;
+                let went_on = entry.goes_on.take().is_some();
+                let works = went_on && entry.task.stage == TaskStage::Working;
+                let works = entry.words.take().is_some() || works;
                 if entry.now != TaskNow::Stopping {
-                    entry.now = match entry.words.take() {
-                        Some(_) => TaskNow::Working,
-                        None => TaskNow::Open,
+                    entry.now = match works {
+                        true => TaskNow::Working,
+                        false => TaskNow::Open,
                     };
                 }
                 let askers = std::mem::take(&mut entry.opening);
@@ -785,6 +811,9 @@ fn from_the_tasks(work: &mut ManagedActor<Idle, ProjectWork, Supervising>) {
         } else {
             entry.words = None;
             entry.agreed = false;
+            if entry.goes_on.take().is_some() && why != TaskError::OpenElsewhere {
+                entry.trouble = Some(why);
+            }
             let askers = std::mem::take(&mut entry.opening);
             hear(actor, askers, &result);
         }
@@ -1141,6 +1170,7 @@ fn let_go_of(actor: &Work, child: Option<(usize, SupervisedChild)>) {
 /// Begins what can begin, and shows how everything stands.
 fn go_on(actor: &mut Work) {
     tell_the_books(actor);
+    again::by_themselves(actor);
     let is_leaving = !actor.model.leaving.is_empty();
     let waiting = actor.model.tasks.all().filter(|_| !is_leaving);
     let waiting = waiting.filter(|entry| entry.is_queued && entry.child.is_none());
@@ -1219,6 +1249,7 @@ fn open(actor: &mut Work, number: u32, agreed: bool, words: Option<String>, aske
         return hears(actor, asker, why);
     }
     entry.words = words;
+    entry.trouble = None;
     entry.agreed = agreed;
     entry.opening.push(asker);
     begin(actor, number);
@@ -1270,6 +1301,7 @@ fn begin(actor: &mut Work, number: u32) {
         agent: entry.agent.clone(),
         coordinates: entry.coordinates.clone(),
         words: entry.words.clone(),
+        goes_on: entry.goes_on,
         is_first: entry.task.conversation.is_none(),
         agreed: entry.agreed,
         in_folder,
@@ -1296,11 +1328,15 @@ fn begin(actor: &mut Work, number: u32) {
     match child {
         Ok(child) => entry.child = Some((run, child)),
         Err(why) => {
+            let why = TaskError::NotStarted { why };
             entry.now = TaskNow::AtRest;
             entry.words = None;
             entry.agreed = false;
+            if entry.goes_on.take().is_some() {
+                entry.trouble = Some(why.clone());
+            }
             let askers = std::mem::take(&mut entry.opening);
-            hear(actor, askers, &Err(TaskError::NotStarted { why }));
+            hear(actor, askers, &Err(why));
         }
     }
 }

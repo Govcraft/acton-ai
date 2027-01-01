@@ -191,7 +191,7 @@ impl ProjectWork {
 
     /// Whether what a task is told next is answered on this machine. The
     /// person can have chosen another model for it.
-    fn answers_here(&self, entry: &Entry) -> bool {
+    pub(super) fn answers_here(&self, entry: &Entry) -> bool {
         let used = entry.uses.as_ref().map(|uses| &uses.used.here);
         let used = used.into_iter().chain([&entry.task.spent]);
         let mut names = used.flat_map(|spent| spent.providers.keys());
