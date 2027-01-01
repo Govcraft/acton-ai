@@ -1,5 +1,7 @@
 //! The five tools of the coordinator, as a model is told about them.
 
+use std::path::PathBuf;
+
 use acton_reactive::prelude::*;
 use serde_json::{json, Value};
 use tokio::sync::watch;
@@ -158,6 +160,12 @@ impl Kind {
                         "type": "boolean",
                         "description": "Whether it may change files. It then works in a copy of \
                                         its own."
+                    },
+                    "folder": {
+                        "type": "string",
+                        "description": "The folder of the project that it works in, by its whole \
+                                        path. Leave it out for the first, or where there is only \
+                                        one."
                     }
                 },
                 "required": ["words", "changes_files"],
@@ -210,10 +218,17 @@ impl Kind {
                     Some(_) => return Err(wrong("`agent` must be a name from `list_team`")),
                 };
                 let writes = args.get("changes_files").and_then(Value::as_bool);
+                let folder = match args.get("folder") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(path)) if path.trim().is_empty() => None,
+                    Some(Value::String(path)) => Some(PathBuf::from(path.trim())),
+                    Some(_) => return Err(wrong("`folder` must be the path of a folder")),
+                };
                 Errand::StartTask {
                     agent,
                     words: words()?,
                     writes: writes.ok_or_else(|| wrong("`changes_files` must be true or false"))?,
+                    folder,
                 }
             }
             Self::TellTask => Errand::TellTask {
@@ -278,6 +293,7 @@ mod tests {
             agent,
             words,
             writes,
+            folder: None,
         } = errand
         else {
             panic!("another errand: {errand:?}");

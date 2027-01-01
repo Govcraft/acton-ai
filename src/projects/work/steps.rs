@@ -19,6 +19,7 @@ use super::{HandOut, HandedOutBy, Settle, TaskError, WorkConfig};
 use crate::accounting::{Allowance, SpendCarried};
 use crate::agents::{AgentsLooked, ChosenAgent, LookAtAgents};
 use crate::memory::{ClaimSession, ListChats, OpenIn, SessionClaim};
+use crate::projects::folders::{look_at, meant, Standing};
 use crate::projects::{FoundProject, ProjectFile};
 use crate::providers::ProviderLocation;
 use crate::tell;
@@ -74,6 +75,7 @@ pub(super) async fn who_coordinates(
         agent: project.coordinator.clone(),
         words: String::new(),
         writes: false,
+        folder: None,
         budget: Some(Allowance::default()),
     };
     let mut doer = who_answers(how, project, &asked, |_| true).await?;
@@ -129,9 +131,8 @@ pub(super) async fn coordinator(
     how: &WorkConfig,
     files: &ActorHandle,
     project: &FoundProject,
-    folder: Option<PathBuf>,
 ) -> Result<Coordinates, TaskError> {
-    let folder = folder.ok_or(TaskError::NoFolder)?;
+    let folder = how.first_folder(&project.project).await?;
     let doer = who_coordinates(how, &project.project).await?;
     let id = ProjectTaskId::new();
     let end = id.to_string();
@@ -144,7 +145,7 @@ pub(super) async fn coordinator(
         by: HandedOutBy::ThePerson,
         provider: doer.provider.clone(),
         writes: false,
-        folder: folder.clone(),
+        folder,
         worktree: None,
         conversation: None,
         budget: None,
@@ -158,9 +159,7 @@ pub(super) async fn coordinator(
         id,
     };
     let kept: Result<TaskKept, _> = files.ask(KeepCoordinator(new)).await;
-    let mut task = kept.map_err(|error| no_answer(&error))?.result?;
-    // It looks where the project is now.
-    task.folder = folder;
+    let task = kept.map_err(|error| no_answer(&error))?.result?;
     Ok(Coordinates { task, doer })
 }
 
@@ -169,11 +168,10 @@ pub(super) async fn hand_out(
     how: &WorkConfig,
     files: &ActorHandle,
     project: &FoundProject,
-    folder: Option<PathBuf>,
     (asked, by): (HandOut, HandedOutBy),
     doer: Doer,
 ) -> Result<(Task, Option<ChosenAgent>), TaskError> {
-    let folder = folder.ok_or(TaskError::NoFolder)?;
+    let folder = how.folder_for(&project.project, asked.folder).await?;
     let Doer { agent, provider } = doer;
     let secrets = how.ai.secrets().await;
     let words = secrets.taken_out_of(&asked.words);
@@ -208,6 +206,44 @@ pub(super) async fn hand_out(
 }
 
 impl WorkConfig {
+    /// The folders of a project as they are now.
+    pub(super) async fn folders_of(&self, project: &ProjectFile) -> Vec<Standing> {
+        let folders = project.folders_at(&self.home);
+        let looking = runtime::task::spawn_blocking(move || look_at(folders)).await;
+        looking.unwrap_or_default()
+    }
+
+    /// The folder that a task of the project works in, when `said` was asked
+    /// for.
+    pub(super) async fn folder_for(
+        &self,
+        project: &ProjectFile,
+        said: Option<PathBuf>,
+    ) -> Result<PathBuf, TaskError> {
+        let folders = project.folders_at(&self.home);
+        let finding = runtime::task::spawn_blocking(move || {
+            let found = look_at(folders);
+            let one = match &said {
+                None => found.first().ok_or(TaskError::NoFolder)?,
+                Some(folder) => meant(&found, folder).ok_or_else(|| {
+                    let folder = folder.clone();
+                    TaskError::NotItsFolder { folder }
+                })?,
+            };
+            one.usable().map_err(TaskError::FolderUnusable)
+        });
+        finding.await.unwrap_or(Err(TaskError::NoFolder))
+    }
+
+    /// The first folder of the project that can be looked at, where its
+    /// coordinator is.
+    async fn first_folder(&self, project: &ProjectFile) -> Result<PathBuf, TaskError> {
+        let found = self.folders_of(project).await;
+        let first = found.first().ok_or(TaskError::NoFolder)?;
+        let one = found.iter().find(|one| one.is_usable()).unwrap_or(first);
+        one.usable().map_err(TaskError::FolderUnusable)
+    }
+
     /// Whether the limits on a task hold with `provider`: somebody counts,
     /// and what it costs is known where dollars are all that is counted.
     ///
@@ -239,7 +275,7 @@ impl WorkConfig {
         &self,
         files: &ActorHandle,
         mut worktrees: HashMap<PathBuf, ActorHandle>,
-        folder: Option<PathBuf>,
+        project: Option<&ProjectFile>,
         work: &ActorHandle,
     ) -> Result<Found, TaskError> {
         let not_read = |error: &dyn std::fmt::Display| TaskError::ChatNotOpened {
@@ -248,7 +284,13 @@ impl WorkConfig {
         let list = files.ask(ReadTasks).await;
         let mut list = list.map_err(|error| no_answer(&error))?.result?;
         let open = list.tasks.iter().filter(|task| !task.stage.is_over());
-        for folder in open.map(|task| task.folder.clone()).chain(folder) {
+        let folders = match project {
+            Some(project) => self.folders_of(project).await,
+            None => Vec::new(),
+        };
+        let usable = folders.iter().filter(|folder| folder.is_usable());
+        let usable = usable.map(|folder| folder.path.clone());
+        for folder in open.map(|task| task.folder.clone()).chain(usable) {
             if worktrees.contains_key(&folder) {
                 continue;
             }
@@ -312,6 +354,7 @@ impl WorkConfig {
         }
         Ok(Found {
             list,
+            folders,
             elsewhere,
             without_chat,
         })

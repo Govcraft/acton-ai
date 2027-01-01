@@ -223,17 +223,21 @@ pub fn git(at: &Path, arguments: &[&str]) -> String {
     String::from_utf8_lossy(&ran.stdout).trim().to_string()
 }
 
+/// Makes a repository of what is in `folder`.
+pub fn first_commit(folder: &Path) {
+    git(folder, &["init", "--quiet", "--initial-branch=main"]);
+    git(folder, &["config", "user.name", "A Person"]);
+    git(folder, &["config", "user.email", "person@example.invalid"]);
+    git(folder, &["config", "core.autocrlf", "false"]);
+    git(folder, &["add", "."]);
+    git(folder, &["commit", "--quiet", "-m", "first"]);
+}
+
 impl Machine {
     /// With a repository of one commit in `shop`.
     pub fn new() -> Self {
         let this = Self::without_git();
-        let shop = this.shop();
-        git(&shop, &["init", "--quiet", "--initial-branch=main"]);
-        git(&shop, &["config", "user.name", "A Person"]);
-        git(&shop, &["config", "user.email", "person@example.invalid"]);
-        git(&shop, &["config", "core.autocrlf", "false"]);
-        git(&shop, &["add", "."]);
-        git(&shop, &["commit", "--quiet", "-m", "first"]);
+        first_commit(&this.shop());
         this
     }
 
@@ -363,6 +367,19 @@ impl App {
             agent: agent.map(str::to_string),
             words: words.to_string(),
             writes: true,
+            folder: None,
+            budget: None,
+        };
+        self.work.ask(asked).await.expect("it answers").result
+    }
+
+    /// Hands out something to be done in one of the project's folders.
+    pub async fn hand_out_in(&self, folder: &Path, words: &str) -> Result<Task, TaskError> {
+        let asked = HandOut {
+            agent: None,
+            words: words.to_string(),
+            writes: true,
+            folder: Some(folder.to_path_buf()),
             budget: None,
         };
         self.work.ask(asked).await.expect("it answers").result

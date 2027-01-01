@@ -231,7 +231,9 @@ impl Screen {
         let agent = agent.map_or_else(|| "an agent without a role".to_string(), make_safe);
         let provider = make_safe(&start.provider);
         let has_worktrees = view.project.as_ref().is_some_and(|it| it.project.worktrees)
-            && view.no_worktrees.is_none();
+            && view
+                .folder(Some(&start.folder))
+                .is_none_or(|folder| folder.no_worktrees.is_none());
         let does = match (start.writes, has_worktrees) {
             (true, true) => "may change files, in a worktree of its own",
             (true, false) => "may change the files in your folder",
@@ -600,6 +602,7 @@ mod tests {
             provider: "hosted".to_string(),
             words: "Test the empty list.".to_string(),
             writes: false,
+            folder: "/code/shop".into(),
             why,
         }
     }

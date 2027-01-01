@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use super::file::{ProjectFile, ProjectFileError};
+use super::folders::{overlap, FolderUnusable};
 use super::work::{has_tasks, unless_unfinished, UnfinishedTasks};
 use crate::agreements::FileShown;
 use crate::instructions::{read_inside, LeftOutReason, MAX_INSTRUCTION_FILE_BYTES};
@@ -160,6 +161,8 @@ pub enum ProjectChangeError {
     /// The project has tasks that something is still to become of. Without
     /// its file, nobody could reach them.
     HasTasks(UnfinishedTasks),
+    /// Two of its folders are the same, or one lies in the other.
+    Overlap(FolderUnusable),
     /// It could not be written or taken away.
     Failed {
         /// Which file or folder.
@@ -181,6 +184,7 @@ impl fmt::Display for ProjectChangeError {
                 let tasks = if count == 1 { "task" } else { "tasks" };
                 write!(f, "the project has {count} unfinished {tasks}")
             }
+            Self::Overlap(folder) => folder.fmt(f),
             Self::Failed { path, reason } => write!(f, "{}: {reason}", path.display()),
         }
     }
@@ -270,6 +274,11 @@ impl ProjectFolder {
         };
         let project = ProjectFile::parse(text, &called);
         let project = project.map_err(ProjectChangeError::NotAProject)?;
+        // Where there is no home folder, `~` stands for the same in all.
+        let home = dirs::home_dir().unwrap_or_default();
+        if let Some(folder) = overlap(project.folders_at(&home)) {
+            return Err(ProjectChangeError::Overlap(folder));
+        }
         match to {
             SaveProjectTo::New => self.save_new(&project.name, text),
             SaveProjectTo::Over(shown) => {

@@ -36,6 +36,7 @@
 
 mod file;
 mod folder;
+mod folders;
 mod keeper;
 pub mod work;
 
@@ -44,6 +45,7 @@ pub use folder::{
     own_folder, FoundProject, ProjectChangeError, ProjectList, ProjectProblem, SaveProjectTo,
     WhyNoProject,
 };
+pub use folders::{FolderTrouble, FolderUnusable};
 pub use keeper::{
     LookAtProjects, ProjectKeeper, ProjectRemoved, ProjectSaved, ProjectsChanged, ProjectsLooked,
     RemoveProject, SaveProject,

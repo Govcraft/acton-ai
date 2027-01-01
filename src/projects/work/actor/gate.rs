@@ -26,7 +26,7 @@ pub(super) struct Lead {
     /// The tasks that the person stopped since then.
     hands_off: HashSet<u32>,
     /// What the person said no to since then.
-    noes: Vec<(Option<u32>, String)>,
+    noes: Vec<Named>,
     /// What waits for the person, oldest first.
     asks: Vec<OpenAsk>,
     /// Who waits until everything has stopped.
@@ -43,6 +43,9 @@ struct OpenAsk {
     /// Waits until then.
     _watching: BackgroundTurn,
 }
+
+/// What a no is remembered by: the task or the folder, and the words.
+type Named = (Option<u32>, Option<PathBuf>, String);
 
 /// Something that can start, but for the person's word.
 #[derive(Clone, Debug)]
@@ -207,6 +210,7 @@ impl ProjectWork {
                 AskedStart {
                     id,
                     task: None,
+                    folder: asked.folder.clone()?,
                     agent: asked.agent.clone(),
                     provider: doer.provider.clone(),
                     words: asked.words.clone(),
@@ -219,6 +223,7 @@ impl ProjectWork {
                 AskedStart {
                     id,
                     task: Some(*number),
+                    folder: task.folder.clone(),
                     agent: task.agent.clone(),
                     provider: task.provider.clone(),
                     words: words.clone(),
@@ -231,11 +236,10 @@ impl ProjectWork {
 }
 
 impl Ready {
-    /// What a no is remembered by.
-    fn named(&self) -> (Option<u32>, String) {
+    fn named(&self) -> Named {
         match self {
-            Self::Start(start) => (None, start.0.words.clone()),
-            Self::Tell { number, words } => (Some(*number), words.clone()),
+            Self::Start(start) => (None, start.0.folder.clone(), start.0.words.clone()),
+            Self::Tell { number, words } => (Some(*number), None, words.clone()),
         }
     }
 }
@@ -247,12 +251,13 @@ pub(super) fn handlers(work: &mut ManagedActor<Idle, ProjectWork, Supervising>) 
         if let Some(why) = actor.model.refuses(None) {
             return handed(actor, asker, Err(why));
         }
-        let (agent, words, writes) = match what {
+        let (agent, words, writes, folder) = match what {
             Wished::Start {
                 agent,
                 words,
                 writes,
-            } => (agent, words, writes),
+                folder,
+            } => (agent, words, writes, folder),
             Wished::Tell { number, words } => {
                 return looks_at(actor, Ready::Tell { number, words }, asker, leash);
             }
@@ -261,6 +266,7 @@ pub(super) fn handlers(work: &mut ManagedActor<Idle, ProjectWork, Supervising>) 
             agent,
             words,
             writes,
+            folder,
             budget: None,
         };
         finds_who(actor, asked, None, asker, leash);
@@ -412,10 +418,10 @@ fn handed(actor: &Work, asker: OutboundEnvelope, result: Result<Task, TaskError>
     answer(actor, asker, HandedOut { result });
 }
 
-/// Finds who would do a task, beside the mailbox.
+/// Finds who would do a task and where, beside the mailbox.
 fn finds_who(
     actor: &Work,
-    asked: HandOut,
+    mut asked: HandOut,
     agreed_on: Option<String>,
     asker: OutboundEnvelope,
     leash: watch::Receiver<()>,
@@ -426,7 +432,14 @@ fn finds_who(
     let stops = actor.model.stops;
     let me = actor.handle().clone();
     actor.handle().tracker().spawn(async move {
-        let doer = who_does(&how, &project.project, &asked).await;
+        let project = &project.project;
+        let doer = match how.folder_for(project, asked.folder.take()).await {
+            Ok(folder) => {
+                asked.folder = Some(folder);
+                who_does(&how, project, &asked).await
+            }
+            Err(why) => Err(why),
+        };
         let known = DoerKnown {
             asked,
             doer,

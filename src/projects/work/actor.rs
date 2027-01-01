@@ -25,13 +25,13 @@ use super::runs::{
 use super::steps::{change, hand_out, who_does, Doer};
 use super::task::{title_of, Task, TaskStage, COORDINATOR};
 use super::{
+    FolderView, HandedOutBy, ProjectView, QueuedFor, Settle, Spending, TaskError, TaskNow,
+    TaskRuns, TaskView, WorkConfig,
+};
+use super::{
     FollowUp, FollowedUp, HandOut, HandedOut, LeaveProject, LookAtTask, LookAtTasks, OpenTask,
     ProjectLeft, ReadTaskDiff, RenameTask, SetTaskBudget, SettleTask, StartTask, StopTask,
     TaskChangeLooked, TaskDiffRead, TaskOpened, TaskSaid, TasksLooked, WatchTasks, WatchingTasks,
-};
-use super::{
-    HandedOutBy, ProjectView, QueuedFor, Settle, Spending, TaskError, TaskNow, TaskRuns, TaskView,
-    WorkConfig,
 };
 use crate::accounting::allowances::{
     AllowanceOpened, ChangeAllowance, CloseAllowance, OpenAllowance, Used,
@@ -39,7 +39,8 @@ use crate::accounting::allowances::{
 use crate::accounting::{Allowance, SpendCarried};
 use crate::agents::ChosenAgent;
 use crate::config::conversation::OpensOn;
-use crate::projects::{FoundProject, ProjectsChanged};
+use crate::projects::folders::Standing;
+use crate::projects::{FolderTrouble, FoundProject, ProjectsChanged};
 use crate::prompt::BackgroundTurn;
 use crate::providers::ProviderLocation;
 use crate::tell;
@@ -69,6 +70,8 @@ struct Looked {
 #[derive(Clone, Debug)]
 pub(super) struct Found {
     pub(super) list: Arc<TaskList>,
+    /// The project's folders.
+    pub(super) folders: Vec<Standing>,
     /// Those that another program has open, by number.
     pub(super) elsewhere: Vec<u32>,
     /// Those whose chat is gone.
@@ -88,6 +91,12 @@ struct Settled {
 pub(super) struct HasWorktrees {
     pub(super) folder: PathBuf,
     pub(super) worktrees: ActorHandle,
+}
+
+/// To itself: how the project's folders are, after its file was changed.
+#[acton_message]
+struct FoldersLooked {
+    folders: Vec<Standing>,
 }
 
 /// To itself: the tasks used something.
@@ -115,6 +124,7 @@ struct SpentElsewhere(Arc<TaskList>);
 ///         agent: Some("builder".to_string()),
 ///         words: "Add streaming percentiles.".to_string(),
 ///         writes: true,
+///         folder: None,
 ///         budget: None,
 ///     })
 ///     .await?
@@ -144,6 +154,8 @@ pub struct ProjectWork {
     coming: HashSet<PathBuf>,
     /// The folders where none can be made.
     without: HashMap<PathBuf, NotMade>,
+    /// The folders of the project where nothing begins.
+    troubled: HashMap<PathBuf, FolderTrouble>,
     /// How many runs of tasks there were.
     runs: usize,
     /// How many tasks are being handed out.
@@ -420,9 +432,24 @@ impl ProjectWork {
         work
     }
 
-    fn folder(&self) -> Option<PathBuf> {
-        let (how, project) = (self.how.as_ref()?, self.project.as_ref()?);
-        project.project.folders_at(&how.home).into_iter().next()
+    fn folders(&self) -> Arc<[FolderView]> {
+        let (Some(how), Some(project)) = (&self.how, &self.project) else {
+            return Arc::default();
+        };
+        let folders = project.project.folders_at(&how.home).into_iter();
+        let folders = folders.map(|path| FolderView {
+            trouble: self.troubled.get(&path).cloned(),
+            no_worktrees: self.without.get(&path).cloned(),
+            path,
+        });
+        folders.collect()
+    }
+
+    /// Takes over what was found out about the project's folders.
+    fn stand(&mut self, folders: &[Standing]) {
+        let troubled = folders.iter();
+        let troubled = troubled.filter_map(|one| Some((one.path.clone(), one.trouble.clone()?)));
+        self.troubled = troubled.collect();
     }
 
     fn view(&self) -> ProjectView {
@@ -438,9 +465,7 @@ impl ProjectWork {
             project: self.project.clone(),
             tasks: tasks.collect(),
             unreadable: Arc::clone(&self.unreadable),
-            no_worktrees: self
-                .folder()
-                .and_then(|folder| self.without.get(&folder).cloned()),
+            folders: self.folders(),
             spending: Spending::new(&self.all_used(), project_may.unwrap_or_default()),
             asks: self.lead.asked(),
             coordinator: self.coordinator_view(),
@@ -911,15 +936,32 @@ fn from_itself(work: &mut ManagedActor<Idle, ProjectWork, Supervising>) {
         }
         go_on(actor);
     });
+    work.mutate_on_sync::<FoldersLooked>(|actor, ctx| {
+        actor.model.stand(&ctx.message().folders);
+        actor.model.publish();
+    });
     work.mutate_on_sync::<ProjectsChanged>(|actor, ctx| {
         let key = actor.model.project.as_ref().map(|project| &project.key);
         let now = key.and_then(|key| ctx.message().now.get(key));
         // One whose file is gone goes on as it was until the person leaves.
         if let Some(now) = now.cloned() {
+            looks_at_folders(actor, &now);
             actor.model.project = Some(Arc::new(now));
             gate::has_a_budget(actor);
             go_on(actor);
         }
+    });
+}
+
+/// Finds out how the folders of `project` are, beside the mailbox.
+fn looks_at_folders(actor: &Work, project: &FoundProject) {
+    let Some(how) = actor.model.how.clone() else {
+        return;
+    };
+    let (me, project) = (actor.handle().clone(), project.project.clone());
+    actor.handle().tracker().spawn(async move {
+        let folders = how.folders_of(&project).await;
+        tell::while_running(&me, FoldersLooked { folders }).await;
     });
 }
 
@@ -931,7 +973,6 @@ fn keep(
     doer: Option<Doer>,
     asker: OutboundEnvelope,
 ) {
-    let folder = actor.model.folder();
     let model = &actor.model;
     let (Some(how), Some(files), Some(project)) = (&model.how, &model.files, &model.project) else {
         return;
@@ -947,7 +988,7 @@ fn keep(
                 Some(doer) => doer,
                 None => who_does(&how, &project.project, &asked).await?,
             };
-            hand_out(&how, &files, &project, folder, (asked, by), doer).await
+            hand_out(&how, &files, &project, (asked, by), doer).await
         };
         let added = Added {
             result: result.await,
@@ -1374,10 +1415,11 @@ fn look(actor: &mut Work, asker: OutboundEnvelope) {
         return;
     };
     let known = model.worktrees.clone();
-    let folder = model.folder();
+    let project = model.project.clone();
     let me = actor.handle().clone();
     actor.handle().tracker().spawn(async move {
-        let result = how.look(&files, known, folder, &me).await;
+        let project = project.as_ref().map(|project| &project.project);
+        let result = how.look(&files, known, project, &me).await;
         tell::while_running(&me, Looked { result, asker }).await;
     });
 }
@@ -1414,6 +1456,7 @@ fn take_in(model: &mut ProjectWork, found: &Found) {
         }
     }
     model.unreadable = found.list.unreadable.clone().into();
+    model.stand(&found.folders);
 }
 
 #[cfg(test)]

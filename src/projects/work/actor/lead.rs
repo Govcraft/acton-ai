@@ -297,7 +297,6 @@ fn opens(actor: &mut Work, agreed: bool, asker: OutboundEnvelope) {
             return;
         }
     }
-    let folder = model.folder();
     let (Some(how), Some(files), Some(project)) = (
         model.how.clone(),
         model.files.clone(),
@@ -308,7 +307,7 @@ fn opens(actor: &mut Work, agreed: bool, asker: OutboundEnvelope) {
     let me = actor.handle().clone();
     actor.handle().tracker().spawn(async move {
         let found = CoordinatorFound {
-            result: coordinator(&how, &files, &project, folder).await,
+            result: coordinator(&how, &files, &project).await,
             agreed,
             asker,
         };
