@@ -707,7 +707,7 @@ acton-ai task merge 3                   # one commit on the branch you are on
 
 The project is the one about the folder you are in. `--project KEY`, before the command, names another. Other applications built on acton-ai have the same tasks.
 
-`task new`, `task say` and `task start` wait for the answer and write it to standard output, and what they say beside it to standard error. With `--json` the answer is one line, with the files that changed. Run several at once in terminals of their own. Ctrl+C stops the agent. What it did so far is kept, and `task say` has it go on.
+`task new`, `task say` and `task start` wait for the answer and write it to standard output, and what they say beside it to standard error. With `--json` the answer is one line, with the files that changed. Run several at once in terminals of their own. Ctrl+C stops the agent. What it did so far is kept, and `task start` has it go on.
 
 **Nobody is asked meanwhile**, except in `task open`. An agent edits files in its own worktree. A shell command, and any other call that needs your OK, is refused, and the agent is told so. `--approval auto` lets them all run, and `[tool_policy] allow` those you name. The project's `AGENTS.md` files are used as they are, as in `chat -m`.
 
@@ -716,7 +716,7 @@ The project is the one about the folder you are in. `--project KEY`, before the 
 | Command | What it does |
 |---|---|
 | `task new "WORDS"` | Hands out work. `--agent NAME` says to whom, `--read-only` gives it no tool that changes files, `--in FOLDER` says in which [folder of the project](#work-in-several-folders) it works, `--from N` has it [begin with what task N changed](#have-one-task-check-another), and `--budget-usd` or `--budget-tokens` limits it in place of what the project gives each task. The one you don't name stays what the project gives |
-| `task start N` | Begins one that could not begin, as when the project's limit was used up |
+| `task start N` | Begins one that could not begin, as when the project's limit was used up. One that was stopped, failed or [broke off](#when-the-program-ends-while-agents-work) goes on where it was |
 | `task say N "WORDS"` | Tells the agent more. When its provider is another one by now, that is refused unless you add `--elsewhere` |
 | `task open N` | Shows its chat in this terminal, for you to stay in |
 | `task merge N` | Commits the change on the branch you are on, with the task's title and what was asked below it, or with `--message`. `--as-edits` puts it in your files and leaves the commit to you |
@@ -747,6 +747,21 @@ acton-ai task new "Add the tests that are missing." --from 1
 - Task 1 must not be at work, and both work in the same folder, wherever you are.
 
 A project's coordinator can do the same. While a change is not merged, it has to say whether a new task in that folder begins with it or with the project's files. Where you are asked before it starts a task, the question says so.
+
+### When the program ends while agents work
+
+A task whose program was killed or crashed says `broken off`. Nothing is lost: its files, its chat and every call are kept. An agent that goes on takes up what it was asked last. It hears that the call it was at may have run in part, and no call is run again by itself.
+
+When you open `project chat`, a task goes on by itself where you would not be asked before it starts either: the project has a limit, or the agent's model runs on this machine, and the coordinator doesn't ask each time. The chat says so in a line. For all the others there is one question, which names each with the reason:
+
+- you left while its agent worked,
+- it went on by itself before, and the program ended again,
+- the project has no limit, or its coordinator asks each time,
+- it can't go on as it was, as when its agent has another model by now.
+
+`y` has them go on, `n` leaves them as they are, and Esc asks again the next time. A task whose limit is used up waits until you raise that.
+
+What you allowed in the program that ended doesn't count any more, so an agent asks again. A task that you stopped yourself stays stopped. Nothing goes on by itself with `task list`, `task show` or `project chat -m`. `task start N` has one go on from a shell.
 
 ### Work in several folders
 
@@ -796,7 +811,7 @@ What an agent in a task needs your OK for is asked in this chat too, with the nu
 | `/task` | Lists the tasks. Behind it goes whatever `acton-ai task` takes: `/task show 3`, `/task diff 3`, `/task merge 3`. It doesn't wait for an agent, and the coordinator hears what you did |
 | `/stop` | Stops the coordinator and every agent. Nothing starts until you write again. `/stop 3` stops only task 3 |
 | `/limit` | Says what all tasks together used and may use. `/limit 10` lets them cost $10, and `/limit 2,000,000 tokens` sets a limit in tokens, which a model without a price needs. The other limit stays as it is |
-| Ctrl+D | Leaves, and stops them too. While agents work you have to press it twice. The next `project chat` goes on where you left |
+| Ctrl+D | Leaves, and stops them too. While agents work you have to press it twice. The next `project chat` goes on where you left, and [asks](#when-the-program-ends-while-agents-work) whether those agents go on |
 
 - The coordinator reads the project's files and has the tools for tasks. It can't change a file, run a command, use the web, stop a task, change a limit, or merge. That is yours.
 - What you change in the project elsewhere, such as its limit, counts here from your next message.

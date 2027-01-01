@@ -405,6 +405,11 @@ enum About {
         /// As with a [call](Self::Call).
         each_time: bool,
     },
+    /// Whether a project's tasks go on that broke off.
+    GoOn {
+        /// How many.
+        tasks: usize,
+    },
     /// A project's instruction file.
     File {
         /// Whether an answer about it stands already.
@@ -1668,6 +1673,10 @@ impl Screen {
                 self.answer_about_file(asking.ticket, choice, done, now);
                 return;
             }
+            (choice, About::GoOn { .. }) => {
+                self.answered_going_on(&asking, choice, now);
+                return;
+            }
             (Choice::Answer(answer), _) => answer,
             // Only a question about a file takes it.
             (Choice::Later, _) => Answer::No,
@@ -1917,7 +1926,8 @@ impl Screen {
             }
             // A no with words. It is sent with Enter, so it needs no wait of
             // its own.
-            if key.code == KeyCode::Tab && !matches!(asking.about, About::File { .. }) {
+            let takes_words = !matches!(asking.about, About::File { .. } | About::GoOn { .. });
+            if key.code == KeyCode::Tab && takes_words {
                 asking.turn_over(&mut self.composer);
                 return;
             }
@@ -1937,9 +1947,10 @@ impl Screen {
             }
             let answer = match key.code {
                 // A file can be left for another time. It stays out until
-                // then, so nothing hangs on it.
+                // then, so nothing hangs on it. Tasks that broke off can
+                // wait as well.
                 KeyCode::Esc | KeyCode::Char('c' | 'd')
-                    if matches!(asking.about, About::File { .. })
+                    if matches!(asking.about, About::File { .. } | About::GoOn { .. })
                         && (control || key.code == KeyCode::Esc) =>
                 {
                     asking.chosen = Some((Choice::Later, 0));
@@ -1963,6 +1974,7 @@ impl Screen {
                         each_time: true, ..
                     }
                     | About::Start { .. }
+                    | About::GoOn { .. }
                     | About::Setting { can_save: false }
                     | About::File { .. } => None,
                 },
@@ -2651,9 +2663,12 @@ impl Screen {
         let front = self.asking.front();
         if let Some(asking) = front.filter(|asking| matches!(asking.about, About::File { .. })) {
             rows.push(file_row(asking, room));
-        } else if let Some(asking) = front
-            .filter(|asking| matches!(asking.about, About::Start { .. } | About::OfTask { .. }))
-        {
+        } else if let Some(asking) = front.filter(|asking| {
+            matches!(
+                asking.about,
+                About::Start { .. } | About::OfTask { .. } | About::GoOn { .. }
+            )
+        }) {
             rows.push(project::row(asking, room));
         } else if let Some(asking) = front.filter(|asking| asking.about == About::Plan) {
             let chosen = asking.chosen.map(|(choice, _)| choice);
@@ -2886,6 +2901,7 @@ impl Screen {
                         each_time: true, ..
                     }
                     | About::Start { .. }
+                    | About::GoOn { .. }
                     | About::File { .. }
                     | About::Setting { can_save: false } => "y or n",
                     About::Call { each_time: false }

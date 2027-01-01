@@ -34,7 +34,8 @@ use crate::cli::ConfigSource;
 use crate::config::conversation::Finds;
 use crate::projects::work::coordinator::OpenCoordinator;
 use crate::projects::work::{
-    LeaveProject, ProjectView, TaskError, TaskRuns, TaskView, WatchTasks, WOULD_BE_ASKED,
+    EnterProject, LeaveProject, ProjectView, TaskError, TaskRuns, TaskView, WatchTasks,
+    WOULD_BE_ASKED,
 };
 use crate::session::chat::Submit;
 use crate::session::note::{Returned, Tool};
@@ -127,6 +128,9 @@ impl Command<'_> {
             opened => opened,
         };
         let runs = runs.map_err(|why| self.refused(&why))?;
+        // Tasks go on that broke off when a program ended. The screen says
+        // which, and asks about the others.
+        self.desk.ask(EnterProject).await?;
         let view = self.desk.look().await?;
 
         let theme = Theme::resolve();

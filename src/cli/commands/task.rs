@@ -136,7 +136,10 @@ pub enum TaskCommand {
         #[command(flatten)]
         budget: Budget,
     },
-    /// Begin a task that was handed out and could not begin.
+    /// Begin a task that could not begin, or have one go on.
+    ///
+    /// One that was stopped, failed, or broke off when its program ended goes
+    /// on where it was: its agent takes up what it was asked last.
     Start {
         /// Its number, as `list` gives it.
         task: u32,
@@ -690,8 +693,8 @@ impl Command<'_> {
         }
         let program = program_name();
         self.aside(&format!(
-            "Stopped. What task {number} did so far is kept, and `{program} task say {number} \
-             \"Go on.\"` has it go on."
+            "Stopped. What task {number} did so far is kept, and `{program} task start {number}` \
+             has it go on."
         ))?;
         Err(ended.map_or_else(|| ActonAIError::turn_cancelled().into(), RunsEnded::error))
     }

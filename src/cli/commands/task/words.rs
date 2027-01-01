@@ -9,7 +9,9 @@ use crate::cli::chat_ui::{grouped, usd};
 use crate::cli::program_name;
 use crate::cli::projects::{folder_in, limit};
 use crate::cli::settings::tilde;
-use crate::projects::work::{ProjectView, Spending, Task, TaskError, TaskNow, TaskStage, TaskView};
+use crate::projects::work::{
+    EndedBy, ProjectView, Spending, Task, TaskError, TaskNow, TaskStage, TaskView,
+};
 use crate::projects::FoundProject;
 use crate::worktrees::{Change, ChangedFile, HowChanged, LeftOut, MergeAs, NotKept, NotMerged};
 
@@ -134,6 +136,8 @@ pub(super) fn shown(view: &TaskView) -> Vec<String> {
     }
     if view.chat_is_gone {
         lines.push("Its chat was deleted, so it can't go on.".to_string());
+    } else if let Some(goes_on) = goes_on(view) {
+        lines.push(goes_on);
     }
     lines.push(String::new());
     lines.push(make_safe(task.words.trim()));
@@ -143,6 +147,23 @@ pub(super) fn shown(view: &TaskView) -> Vec<String> {
         lines.push(make_safe(said.trim()));
     }
     lines
+}
+
+/// How a task that broke off goes on.
+fn goes_on(view: &TaskView) -> Option<String> {
+    let task = &view.task;
+    let rests = view.now == TaskNow::AtRest;
+    if !rests || task.conversation.is_none() || task.stage != TaskStage::BrokenOff {
+        return None;
+    }
+    let (program, number) = (program_name(), task.number);
+    let when = match task.ended_by {
+        Some(EndedBy::ThePersonLeft) => "You left while its agent worked.",
+        _ => "The program ended while its agent worked.",
+    };
+    Some(format!(
+        "{when} `{program} task start {number}` has it go on where it was."
+    ))
 }
 
 /// The files that differ, after a line that counts them.
