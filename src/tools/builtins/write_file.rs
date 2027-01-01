@@ -2,6 +2,7 @@
 //!
 //! Writes content to a file, creating parent directories if needed.
 
+use super::edit_feedback::{garbled_end, numbered_as_read};
 use crate::known_files::{hash_of, How, Knows, Seen};
 use crate::tools::security::{PathValidator, Spot};
 use crate::tools::{MayChange, ToolConfig, ToolError, ToolExecutionFuture, ToolExecutorTrait};
@@ -54,15 +55,18 @@ impl WriteFileArgs {
     }
 
     /// Whether the call ran its arguments together, and would put its own
-    /// syntax at the end of the file. A file can really end that way, so it
-    /// is refused once: sent again, it is written. Only where the turn
+    /// syntax at the end of the file, or has the line numbers that
+    /// `read_file` shows. A file can really be like that, so it is refused
+    /// once: sent again, it is written. Only where the turn
     /// counts the calls: one nobody counted would be refused every time, so
     /// it is written as it is.
     fn garbled(&self) -> Option<ToolError> {
-        let ends = super::edit_feedback::garbled_end;
-        let first = self.sent_before == Some(0);
-        let why = first.then(|| ends("content", &self.content, &["path", "content"]));
-        Some(ToolError::execution_failed("write_file", why.flatten()?))
+        if self.sent_before != Some(0) {
+            return None;
+        }
+        let why = garbled_end("content", &self.content, &["path", "content"])
+            .or_else(|| numbered_as_read("content", &self.content))?;
+        Some(ToolError::execution_failed("write_file", why))
     }
 
     /// Why the file is not replaced, which holds `now`. Nothing is lost when
@@ -345,6 +349,16 @@ mod tests {
             std::fs::read_to_string(&uncounted).unwrap(),
             "see also, path:"
         );
+
+        // So are the numbers of a reading, which a file can have too.
+        let numbered = json!({
+            "path": uncounted.to_str().unwrap(),
+            "content": "   1\ta\n   2\tb\n"
+        });
+        let error = tool.execute(first(numbered.clone())).await.unwrap_err();
+        assert!(error.to_string().contains("read_file"), "{error}");
+        let again = super::super::edit_file::with_sent_before(numbered, Some(1));
+        tool.execute(again).await.expect("written the second time");
 
         // A file about the tool's arguments is written as it is.
         let content = "fields:\n  - path: where to write\n  - content: what to write\npath:\n";

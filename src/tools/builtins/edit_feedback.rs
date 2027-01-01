@@ -35,6 +35,9 @@ const MAX_LINE_CHARS: usize = 160;
 /// The most places one answer names.
 const MAX_PLACES: usize = 5;
 
+/// The letters that `read_file` gives the number of a line at least.
+pub(super) const NUMBER_WIDTH: usize = 4;
+
 /// The most characters of one word quoted from the file.
 const MAX_WORD_CHARS: usize = 40;
 
@@ -325,6 +328,38 @@ pub(super) fn garbled_end(argument: &str, text: &str, fields: &[&str]) -> Option
          and `{field}` as an argument of its own. If the file really must end the text \
          with `{tail}`, send this same call again and it will be applied."
     ))
+}
+
+/// Why a text must not be written to a file as it stands: each of its lines
+/// begins with its number, as `read_file` shows it. `None` for every other
+/// text.
+///
+/// The numbers rise by one, and are set to the right as they are there. So a
+/// table with a column of numbers is text like any other. The first line can
+/// have lost its spaces, which a model leaves out at the start of a text.
+pub(super) fn numbered_as_read(argument: &str, text: &str) -> Option<String> {
+    let text = text.strip_suffix('\n').unwrap_or(text);
+    let mut before: Option<usize> = None;
+    let mut lines = 0;
+    for line in text.split('\n') {
+        let (number, _) = line.split_once('\t')?;
+        let count: usize = number.trim_start_matches(' ').parse().ok()?;
+        let is_first = before.is_none();
+        let follows = before.is_none_or(|before| before.checked_add(1) == Some(count));
+        if !follows || !(is_first || number.len() >= NUMBER_WIDTH) {
+            return None;
+        }
+        before = Some(count);
+        lines += 1;
+    }
+    (lines > 1).then(|| {
+        format!(
+            "every line of {argument} begins with a number and a tab, which is how read_file \
+             shows a file. They are not in the file itself, so nothing was changed. Send the \
+             call again without them. If the file really must have them, send this same call \
+             again and it will be applied."
+        )
+    })
 }
 
 /// The answer when the old and the new text are the same.
@@ -1496,6 +1531,26 @@ if a {
         let long = format!("{}\n", "a line of the file\n".repeat(40));
         let answer = identical_again(&long, &long, 1);
         assert!(answer.lines().count() <= MAX_SHOWN_LINES + 2, "{answer}");
+    }
+
+    #[test]
+    fn a_text_with_the_line_numbers_of_a_reading_is_refused() {
+        let numbered = |text: &str| numbered_as_read("content", text);
+        let read = "   1\tdef a():\n   2\t    return 1\n   3\t\n";
+        let why = numbered(read).expect("it is refused");
+        assert!(why.contains("every line of content") && why.contains("this same call again"));
+        assert!(numbered(read.trim_start()).is_some());
+        assert!(numbered(" 999\ta\n1000\tb").is_some());
+        for text in [
+            "1\tAnn\n2\tBob\n",
+            "   1\tone line",
+            "   1\ta\n   3\tb",
+            "   1\ta\nb",
+            "   1. a\n   2. b",
+            "",
+        ] {
+            assert_eq!(numbered(text), None, "{text:?}");
+        }
     }
 
     #[test]

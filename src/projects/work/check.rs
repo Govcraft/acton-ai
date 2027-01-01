@@ -712,7 +712,12 @@ impl Checks {
                 return Ok(());
             }
         }
-        let ran = match ran? {
+        let ran = match ran {
+            // That it failed is known, and stays so.
+            Err(Stopped) => Err("it was stopped".to_string()),
+            Ok(ran) => ran,
+        };
+        let ran = match ran {
             Ok(ran) => ran,
             Err(why) => {
                 check.outcome = not_known(why);
