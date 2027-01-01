@@ -255,7 +255,7 @@ async fn a_task_goes_on_after_its_program_ended() {
         .expect("told");
     let task = app.answered(1).await;
     assert_eq!(task.worktree, worktree);
-    assert_eq!(task.commit_message(), "wait\n\nwrite milk.txt fresh");
+    assert_eq!(task.commit_message(), "wait");
     let change = app.change(1).await.expect("read");
     assert_eq!(change.files.len(), 1);
     // Whoever has not seen the change doesn't throw it away.

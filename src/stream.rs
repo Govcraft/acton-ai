@@ -223,6 +223,14 @@ pub struct ExecutedToolCall {
 }
 
 impl ExecutedToolCall {
+    /// Whether the call was refused because it needed a yes and there was
+    /// nobody to give one.
+    #[must_use]
+    pub fn had_nobody_to_ask(&self) -> bool {
+        let told = self.result.as_ref().err();
+        told.is_some_and(|told| crate::approval::refusal::is_for_want_of_a_yes(told))
+    }
+
     /// Creates a new executed tool call record with a successful result.
     #[must_use]
     pub fn success(

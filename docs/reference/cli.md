@@ -709,7 +709,7 @@ The project is the one about the folder you are in. `--project KEY`, before the 
 
 `task new`, `task say` and `task start` wait for the answer and write it to standard output, and what they say beside it to standard error. With `--json` the answer is one line, with the files that changed. Run several at once in terminals of their own. Ctrl+C stops the agent. What it did so far is kept, and `task start` has it go on.
 
-**Nobody is asked meanwhile**, except in `task open`. An agent edits files in its own worktree. A shell command, and any other call that needs your OK, is refused, and the agent is told so. `--approval auto` lets them all run, and `[tool_policy] allow` those you name. The project's `AGENTS.md` files are used as they are, as in `chat -m`.
+**Nobody is asked meanwhile**, except in `task open`. An agent edits files in its own worktree. A shell command, and any other call that needs your OK, is refused, and the agent is told so. After the answer there is a line that says how many calls that were, and with `--json` it is `refused`. `--approval auto` lets them all run, and `[tool_policy] allow` those you name. The project's `AGENTS.md` files are used as they are, as in `chat -m`.
 
 `task open N` shows the task's chat as `acton-ai chat` shows yours. You watch the agent there, answer what it asks, stop it with Esc and tell it more, and your own `!` commands run in its worktree. The project's `AGENTS.md` files are shown to you before they are used. Ctrl+D leaves the chat and stops the agent, and `/exit` leaves once it has answered. A task has no `/sessions`, `/new`, `/back`, `/settings`, `/model` and `/agent`, and its turns are not recorded, so `/receipt`, `/case`, `/context` and `/again` are not there either.
 
@@ -719,7 +719,7 @@ The project is the one about the folder you are in. `--project KEY`, before the 
 | `task start N` | Begins one that could not begin, as when the project's limit was used up. One that was stopped, failed or [broke off](#when-the-program-ends-while-agents-work) goes on where it was |
 | `task say N "WORDS"` | Tells the agent more. When its provider is another one by now, that is refused unless you add `--elsewhere` |
 | `task open N` | Shows its chat in this terminal, for you to stay in |
-| `task merge N` | Commits the change on the branch you are on, with the task's title and what was asked below it, or with `--message`. `--as-edits` puts it in your files and leaves the commit to you |
+| `task merge N` | Commits the change on the branch you are on, with the task's title, and below it what you asked for where that says more, or with `--message`. `--as-edits` puts it in your files and leaves the commit to you |
 | `task keep N BRANCH` | Keeps the change as a branch |
 | `task throw-away N --force` | Deletes the change. Nothing brings it back |
 | `task close N` | Is done with a task that changed nothing |
@@ -814,7 +814,7 @@ What an agent in a task needs your OK for is asked in this chat too, with the nu
 | Ctrl+D | Leaves, and stops them too. While agents work you have to press it twice. The next `project chat` goes on where you left, and [asks](#when-the-program-ends-while-agents-work) whether those agents go on |
 
 - The coordinator reads the project's files and has the tools for tasks. It can't change a file, run a command, use the web, stop a task, change a limit, or merge. That is yours.
-- What you change in the project elsewhere, such as its limit, counts here from your next message.
+- What you change in the project elsewhere, such as its limit or how many tasks may work at the same time, counts here from your next message. What a `task` command in another terminal does to its tasks shows here within a few seconds.
 - It is the agent that `--coordinator` names, with that agent's model and instructions. Without one it is an agent without a role on your default provider.
 - What it costs itself counts for the project's limit.
 - When that limit is used up, no task goes on and the coordinator can't answer. The chat says so, and with which `/limit` they go on. The coordinator hears that you raised it, and the same of the limit of a task.

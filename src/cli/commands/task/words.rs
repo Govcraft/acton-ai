@@ -260,6 +260,25 @@ pub(super) fn after(number: u32, change: &Change) -> Option<String> {
     })
 }
 
+/// What an agent went without, because these calls needed a yes and nobody
+/// could be asked.
+pub(super) fn nobody_allowed(number: u32, refused: &[&str]) -> Option<String> {
+    let calls = match refused.len() {
+        0 => return None,
+        1 => "1 call was".to_string(),
+        many => format!("{many} calls were"),
+    };
+    let mut tools: Vec<_> = refused.iter().map(|tool| line_of(tool)).collect();
+    tools.sort();
+    tools.dedup();
+    let program = program_name();
+    Some(format!(
+        "{calls} refused, because nobody could be asked here: {}. The answer does without. \
+         `{program} task open {number}` asks you, and `--approval auto` before `task` lets them run.",
+        tools.join(", ")
+    ))
+}
+
 /// Why a change can't be committed on the branch as it is, and what can be
 /// done.
 pub(super) fn not_fitting(number: u32, change: &Change) -> String {

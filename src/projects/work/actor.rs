@@ -8,6 +8,7 @@
 mod again;
 mod gate;
 mod lead;
+mod others;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::{Deref, DerefMut};
@@ -66,7 +67,8 @@ struct Added {
 #[acton_message]
 struct Looked {
     result: Result<Found, TaskError>,
-    asker: OutboundEnvelope,
+    /// Who asked for it, unless it was the actor itself.
+    asker: Option<OutboundEnvelope>,
 }
 
 #[derive(Clone, Debug)]
@@ -170,6 +172,8 @@ pub struct ProjectWork {
     /// Whether the person works in the project, so that what broke off may go
     /// on.
     entered: bool,
+    /// How the tasks' files were when they were last looked at.
+    seen: Arc<super::files::Stamps>,
     lead: gate::Lead,
     hears: lead::Hears,
     spend: Spend,
@@ -424,6 +428,7 @@ impl ProjectWork {
         gate::handlers(&mut work);
         lead::handlers(&mut work);
         again::handlers(&mut work);
+        others::handlers(&mut work);
         work.after_start(|actor| {
             let me = actor.handle().clone();
             Reply::pending(async move {
@@ -608,7 +613,7 @@ impl ProjectWork {
 }
 
 fn from_the_person(work: &mut ManagedActor<Idle, ProjectWork, Supervising>) {
-    work.mutate_on_sync::<LookAtTasks>(|actor, ctx| look(actor, ctx.reply_envelope()));
+    work.mutate_on_sync::<LookAtTasks>(|actor, ctx| look(actor, Some(ctx.reply_envelope())));
     work.act_on::<WatchTasks>(|actor, ctx| {
         let view = actor.model.view.subscribe();
         let asker = ctx.reply_envelope();
@@ -941,7 +946,11 @@ fn from_itself(work: &mut ManagedActor<Idle, ProjectWork, Supervising>) {
             go_on(actor);
             actor.model.view()
         });
-        answer(actor, asker, TasksLooked { result });
+        match (asker, result) {
+            (Some(asker), result) => answer(actor, asker, TasksLooked { result }),
+            (None, Err(error)) => tracing::warn!(%error, "a project's tasks can't be read"),
+            (None, Ok(_)) => {}
+        }
     });
     work.mutate_on_sync::<Settled>(|actor, ctx| {
         let Settled {
@@ -1480,7 +1489,7 @@ fn settle(actor: &mut Work, number: u32, how: Settle, asker: OutboundEnvelope) {
 
 /// Reads which tasks there are, and puts in order what a program left that
 /// ended while it worked on them.
-fn look(actor: &mut Work, asker: OutboundEnvelope) {
+fn look(actor: &Work, asker: Option<OutboundEnvelope>) {
     let model = &actor.model;
     let (Some(how), Some(files)) = (model.how.clone(), model.files.clone()) else {
         return;

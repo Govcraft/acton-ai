@@ -212,7 +212,11 @@ impl Task {
 
     /// What the commit of its change says, unless the person writes something
     /// else: its title in a line of a commit's usual length, and below that
-    /// what was asked, where that says more, and what was asked later.
+    /// what they asked for, where that says more.
+    ///
+    /// What the coordinator told an agent is not in it, and neither is what
+    /// anybody said later: that speaks to the agent about an earlier version,
+    /// which no reader of the commit knows. The task keeps all of it.
     #[must_use]
     pub fn commit_message(&self) -> String {
         let asked = self.words.trim();
@@ -224,12 +228,12 @@ impl Task {
         let subject = subject_of(title);
         let subject = subject.as_str();
         let rest = match asked.split_once('\n') {
+            _ if !self.by.is_the_person() => "",
             Some((first, rest)) if first.trim_end() == subject => rest.trim(),
             None if asked == subject => "",
             _ => asked,
         };
-        let later = self.later.iter().map(|later| later.trim());
-        let parts = [subject, rest].into_iter().chain(later);
+        let parts = [subject, rest].into_iter();
         let parts: Vec<&str> = parts.filter(|part| !part.is_empty()).collect();
         parts.join("\n\n")
     }
@@ -361,15 +365,12 @@ mod tests {
         );
         assert_eq!(body, long);
 
-        // What was asked later is in the change too.
+        // What was said later was about an earlier version.
         let later = Task {
             later: vec!["Mind the price.\n".to_string(), "And add tea.".to_string()],
             ..task("Add milk")
         };
-        assert_eq!(
-            later.commit_message(),
-            "Add milk\n\nMind the price.\n\nAnd add tea."
-        );
+        assert_eq!(later.commit_message(), "Add milk");
 
         // The person's own name for it leads, and what was asked is there.
         let renamed = Task {
@@ -377,6 +378,13 @@ mod tests {
             ..task("Add milk")
         };
         assert_eq!(renamed.commit_message(), "Percentiles\n\nAdd milk");
+
+        // A model's order to an agent is nobody's reason for the change.
+        let handed_out = Task {
+            by: HandedOutBy::TheCoordinator,
+            ..renamed
+        };
+        assert_eq!(handed_out.commit_message(), "Percentiles");
     }
 
     #[test]

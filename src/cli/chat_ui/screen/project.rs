@@ -137,11 +137,15 @@ fn standing(view: &ProjectView) -> Vec<(Tone, String)> {
         ),
         (
             Tone::Dim,
-            count(&|one| {
-                rests(one) && matches!(one.task.stage, TaskStage::Stopped | TaskStage::BrokenOff)
-            }),
+            count(&|one| rests(one) && one.task.stage == TaskStage::Stopped),
             "stopped",
             "stopped",
+        ),
+        (
+            Tone::Dim,
+            count(&|one| rests(one) && one.task.stage == TaskStage::BrokenOff),
+            "broken off",
+            "broken off",
         ),
     ];
     let parts = parts.into_iter().filter(|(_, count, ..)| *count > 0);
