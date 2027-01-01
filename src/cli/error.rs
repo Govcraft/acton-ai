@@ -736,8 +736,16 @@ mod tests {
 
     #[test]
     fn a_failure_with_no_advice_leaves_the_hint_out() {
-        let error: CliError = ActonAIError::tool_rounds_exceeded(3).into();
+        let error: CliError = ActonAIError::prompt_failed("no idea").into();
 
         assert_eq!(error.to_json()["error"].get("hint"), None);
+    }
+
+    #[test]
+    fn too_many_rounds_name_the_setting_that_allows_more() {
+        let error: CliError = ActonAIError::tool_rounds_exceeded(3).into();
+
+        let hint = "`max_tool_rounds` under [defaults] in acton-ai.toml sets the limit";
+        assert_eq!(error.to_json()["error"]["hint"], hint);
     }
 }
