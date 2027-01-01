@@ -722,7 +722,7 @@ fn said_at_the_end(answer: &Answer) -> String {
     let line = begins.clone().find(|(_, letter)| *letter == '\n');
     let word = || begins.clone().find(|(_, letter)| letter.is_whitespace());
     let whole = line.or_else(word).map_or(0, |(at, _)| at);
-    format!("…\n{}", end[whole..].trim_start())
+    format!("… {}", end[whole..].trim_start())
 }
 
 /// A check of the task's work, which is an errand in its chat: nothing else
@@ -2400,10 +2400,9 @@ mod tests {
     fn a_long_answer_is_cut_where_a_line_or_a_word_begins() {
         let end = "é".repeat(MOST_SAID - 20);
         let lines = format!("{}cut off\n{end}", "x".repeat(MOST_SAID));
-        assert_eq!(said_at_the_end(&answer(&lines, 0)), format!("…\n{end}"));
+        assert_eq!(said_at_the_end(&answer(&lines, 0)), format!("… {end}"));
         let words = format!("{}cut off {end}", "x".repeat(MOST_SAID));
-        let said = said_at_the_end(&answer(&words, 0));
-        assert!(said == format!("…\noff {end}") || said == format!("…\n{end}"));
+        assert_eq!(said_at_the_end(&answer(&words, 0)), format!("… off {end}"));
         let one = "x".repeat(MOST_SAID + 5);
         let said = said_at_the_end(&answer(&one, 0));
         assert_eq!(said.chars().count(), MOST_SAID + 2);
