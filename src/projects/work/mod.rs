@@ -16,14 +16,15 @@
 //! | have one check what another did, or go on with it | [`HandOut::from_task`] |
 //! | read a task's chat, and write in it | [`OpenTask`], then use its [`Session`] |
 //! | say more to an agent, whether its task is open or not | [`FollowUp`] |
-//! | begin one that waits from an earlier run | [`StartTask`] |
+//! | begin one that waits from an earlier run, or have one go on | [`StartTask`] |
 //! | stop one | [`StopTask`] |
 //! | see what it changed | [`LookAtTask`], [`ReadTaskDiff`] |
 //! | merge it, keep it, throw it away or close it | [`SettleTask`] |
 //! | call it something else | [`RenameTask`] |
 //! | let it use more | [`SetTaskBudget`] |
 //! | know what other programs did meanwhile | [`LookAtTasks`] |
-//! | leave the project | [`LeaveProject`] |
+//! | work in the project | [`EnterProject`], and at the end [`LeaveProject`] |
+//! | leave what broke off as it is | [`PutOffTasks`] |
 //!
 //! Everything here is the person's to say. No tool of a model sends any of
 //! these messages, and a task's agent has none that merges or starts
@@ -85,6 +86,19 @@
 //! be deleted by a program that knows nothing of tasks. Its task then
 //! [says so](TaskView::chat_is_gone), and its change can still be merged.
 //!
+//! # When a program ends
+//!
+//! A task is then [broken off](TaskStage::BrokenOff), and [`Task::ended_by`]
+//! says whether the program died or the person left. Its chat has the message
+//! and every call that had begun. An agent that goes on takes the message up
+//! from there. No call is made again by the program: the agent is told which
+//! ones have no result.
+//!
+//! When the person [comes back](EnterProject), a task whose program died goes
+//! on by itself, once, where it could have been started without a question. A
+//! task that they left, or that can't go on as it was, waits for their word.
+//! [`ProjectView::waiting_to_go_on`] has those.
+//!
 //! [`Session`]: crate::session::sessions::Session
 
 mod actor;
@@ -108,13 +122,14 @@ pub(super) use files::{has_tasks, unless_unfinished};
 pub use files::{UnfinishedTasks, UnreadableTask};
 pub use from_task::NotFromTask;
 pub use messages::{
-    FollowUp, FollowedUp, HandOut, HandedOut, LeaveProject, LookAtTask, LookAtTasks, OpenTask,
-    ProjectLeft, ReadTaskDiff, RenameTask, SetTaskBudget, SettleTask, StartTask, StopTask,
-    TaskChangeLooked, TaskDiffRead, TaskOpened, TaskSaid, TasksLooked, WatchTasks, WatchingTasks,
+    EnterProject, FollowUp, FollowedUp, HandOut, HandedOut, LeaveProject, LookAtTask, LookAtTasks,
+    OpenTask, ProjectEntered, ProjectLeft, PutOffTasks, ReadTaskDiff, RenameTask, SetTaskBudget,
+    SettleTask, StartTask, StopTask, TaskChangeLooked, TaskDiffRead, TaskOpened, TaskSaid,
+    TasksLooked, TasksPutOff, WatchTasks, WatchingTasks,
 };
 pub use reports::{ReportedLimit, ReportedState, TaskReport, TasksReported};
 pub use runs::{RuntimeHeld, TaskInstructions, TaskRuns, WorkConfig};
-pub use task::{HandedOutBy, Task, TaskStage};
+pub use task::{EndedBy, HandedOutBy, Task, TaskStage};
 
 use super::folder::FoundProject;
 use super::folders::{FolderTrouble, FolderUnusable};
@@ -244,6 +259,29 @@ impl ProjectView {
         })
     }
 
+    /// The tasks that broke off and wait for the person's word, each with
+    /// why it did not go on by itself. Ask about all of them in one question.
+    pub fn waiting_to_go_on(&self) -> impl Iterator<Item = (&TaskView, &WhyNot)> {
+        let tasks = self.tasks.iter().filter(|one| {
+            let task = &one.task;
+            one.now == TaskNow::AtRest
+                && task.stage == TaskStage::BrokenOff
+                // One of an older version doesn't say, and is an old story.
+                && (task.ended_by.is_some() || one.was_tried())
+                && !task.put_off
+        });
+        tasks.filter_map(|one| Some((one, one.why_not.as_ref()?)))
+    }
+
+    /// The tasks that went on by themselves after their program died, and are
+    /// still at it. Say so in a line.
+    pub fn went_on(&self) -> impl Iterator<Item = &TaskView> {
+        self.tasks.iter().filter(|one| {
+            let is_busy = one.now.is_at_work() || one.task.stage == TaskStage::Working;
+            one.task.went_on && is_busy && one.now != TaskNow::Elsewhere
+        })
+    }
+
     /// The folder at `path` as the project names it, or its first one. `None`
     /// for one that the project has no more.
     #[must_use]
@@ -309,6 +347,51 @@ pub struct TaskView {
     pub chat_is_gone: bool,
     /// What it used, and what it may.
     pub spending: Spending,
+    /// Why it doesn't go on by itself, for one that broke off, and why it
+    /// didn't when the person [said](StartTask) that it should.
+    pub why_not: Option<WhyNot>,
+}
+
+impl TaskView {
+    /// Whether it was to go on and could not.
+    fn was_tried(&self) -> bool {
+        matches!(self.why_not, Some(WhyNot::Trouble(_)))
+    }
+}
+
+/// Why a task that broke off doesn't go on by itself.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum WhyNot {
+    /// The person left while it was at work.
+    TheyLeft,
+    /// It went on by itself before, and its program died again.
+    WentOnBefore,
+    /// The project says that its coordinator asks each time.
+    EachTime,
+    /// The project has no budget, and the agent's model is not on this
+    /// machine.
+    NoBudget,
+    /// The budget of the task or of the project is used up. The person raises
+    /// it first.
+    UsedUp,
+    /// It can't go on as it was.
+    Trouble(Box<TaskError>),
+}
+
+impl fmt::Display for WhyNot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::TheyLeft => f.write_str("the user left while it was at work"),
+            Self::WentOnBefore => {
+                f.write_str("it went on by itself before, and the program ended again")
+            }
+            Self::EachTime => f.write_str("the project's settings say to ask each time"),
+            Self::NoBudget => f.write_str("the project has no budget"),
+            Self::UsedUp => f.write_str("the budget is used up"),
+            Self::Trouble(why) => why.fmt(f),
+        }
+    }
 }
 
 /// What a task does at this moment.
@@ -497,9 +580,17 @@ pub enum TaskError {
     /// To the coordinator: the person [stopped
     /// everything](coordinator::StopAll) and has not written since.
     AllStopped,
-    /// To the coordinator: the budget of the task or of the project is used
-    /// up.
+    /// The budget of the task or of the project is used up.
     UsedUp,
+    /// It doesn't go on by itself: somebody took its worktree's files away.
+    LostFiles,
+    /// It doesn't go on by itself: another model would answer.
+    OtherModel {
+        /// The one it was at work on.
+        was: String,
+        /// The one that would answer now.
+        now: String,
+    },
     /// To the coordinator: the person stopped this task and has not written
     /// since.
     PersonStoppedIt,
@@ -576,6 +667,12 @@ impl fmt::Display for TaskError {
                  write again",
             ),
             Self::UsedUp => f.write_str("the budget is used up, and only the user can raise it"),
+            Self::LostFiles => f.write_str(
+                "the files of its worktree were taken away, and are as they were last seen",
+            ),
+            Self::OtherModel { was, now } => {
+                write!(f, "it worked on {was}, and now {now} would answer")
+            }
             Self::PersonStoppedIt => f.write_str(
                 "the user stopped this task, and it stays stopped until they write again",
             ),

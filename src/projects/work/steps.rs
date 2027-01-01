@@ -16,7 +16,7 @@ use super::earlier::READ_EARLIER_CHANGE_TOOL;
 use super::files::{AddTask, ChangeTask, Changed, KeepCoordinator, ReadTasks, TaskKept};
 use super::from_task::Source;
 use super::runs::{release, GIT_LIMIT};
-use super::task::{title_of, Task, TaskStage, COORDINATOR};
+use super::task::{title_of, EndedBy, Task, TaskStage, COORDINATOR};
 use super::{HandOut, HandedOutBy, Settle, TaskError, WorkConfig};
 use crate::accounting::{Allowance, SpendCarried};
 use crate::agents::{AgentsLooked, ChosenAgent, LookAtAgents};
@@ -164,6 +164,10 @@ pub(super) async fn coordinator(
         made_at: u64::try_from(how.time.now().as_utc().timestamp()).unwrap_or(0),
         stage: TaskStage::Waiting,
         ends_as: None,
+        ended_by: None,
+        went_on: false,
+        worked_with: None,
+        put_off: false,
         knows: BTreeMap::new(),
         later: Vec::new(),
         revision: 0,
@@ -213,6 +217,10 @@ pub(super) async fn hand_out(
         later: Vec::new(),
         stage: TaskStage::Waiting,
         ends_as: None,
+        ended_by: None,
+        went_on: false,
+        worked_with: None,
+        put_off: false,
         revision: 0,
     };
     let kept: Result<TaskKept, _> = files.ask(AddTask(task)).await;
@@ -398,8 +406,8 @@ impl WorkConfig {
         task: &Task,
     ) -> Result<(), TaskError> {
         self.claim(&task.chat).await?;
-        let stage = Changed::StageIfWorking(TaskStage::BrokenOff);
-        let result = change(files, task.number, stage).await;
+        let died = Changed::BreaksOff(EndedBy::Died);
+        let result = change(files, task.number, died).await;
         if let (Some(worktrees), Some(worktree)) = (worktrees, task.worktree.clone()) {
             let rest = RestWorktree { worktree };
             if let Err(error) = worktrees.ask_with_timeout(rest, GIT_LIMIT).await {

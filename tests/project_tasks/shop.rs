@@ -27,13 +27,13 @@ use acton_ai::projects::{LookAtProjects, ProjectFile, ProjectKeeper, SaveProject
 use acton_ai::worktrees::Change;
 use serde_json::json;
 use tokio::sync::Semaphore;
-use tokio::time::timeout;
+use tokio::time::{sleep, timeout};
 
 /// Long enough for anything that is going to happen.
 pub const PATIENCE: Duration = Duration::from_secs(30);
 
 /// Does what the last thing it was told says: `write FILE TEXT`,
-/// `run COMMAND`, `count ROUNDS`, `spend TOKENS`, `wait`, `call TOOL {ARGUMENTS}`, `held WORDS`,
+/// `run COMMAND`, `thrice COMMAND`, `count ROUNDS`, `spend TOKENS`, `wait`, `call TOOL {ARGUMENTS}`, `held WORDS`,
 /// or anything to say yes to.
 #[derive(Debug)]
 pub struct Model {
@@ -57,6 +57,19 @@ impl Default for Model {
 
 impl Model {
     /// The last request that has `part` in it.
+    /// Returns once it was sent this many requests.
+    pub async fn hears(&self, requests: usize) {
+        while self.heard.lock().expect("a lock").len() < requests {
+            sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// Answers all that it was asked. The requests of a program that is gone
+    /// wait on in this process.
+    pub fn lets_go_on(&self) {
+        self.gate.add_permits(100);
+    }
+
     pub fn heard_last(&self, part: &str) -> Option<String> {
         let heard = self.heard.lock().expect("a lock");
         heard.iter().rfind(|said| said.contains(part)).cloned()
@@ -95,6 +108,10 @@ impl LLMClient for Model {
         let last = called.find_map(|calls| calls.first()?.arguments["expression"].as_str());
         let last = last.and_then(|sum| sum.split(' ').next()?.parse().ok());
         let rounds = last.map_or(0, |last: usize| last + 1);
+        let results = came
+            .clone()
+            .filter(|message| message.role == MessageRole::Tool);
+        let results = results.count();
         let came = came.rfind(|message| message.role == MessageRole::Tool);
         let calls = |name: &str, arguments| {
             let call = ToolCall {
@@ -111,6 +128,17 @@ impl LLMClient for Model {
             // Another one each time, so that it doesn't repeat itself.
             let sum = json!({ "expression": format!("{rounds} + 1") });
             return Ok(calls("calculate", sum));
+        }
+        if let Some(command) = words.strip_prefix("thrice ").filter(|_| results < 3) {
+            if results == 2 {
+                // Before the last time it waits for a permit.
+                self.gate.acquire().await.expect("it stays open").forget();
+            }
+            let usage = Usage {
+                output_tokens: 10,
+                ..Usage::default()
+            };
+            return Ok(calls("bash", json!({ "command": command })).with_usage(usage));
         }
         if let Some(came) = came {
             let said = format!("It said: {}", came.text());
@@ -156,6 +184,8 @@ pub struct Machine {
     pub slow: Option<Arc<Slow>>,
     /// The person's own `max_tool_rounds`.
     pub rounds: Option<usize>,
+    /// The model on this machine.
+    pub near: &'static str,
 }
 
 /// How long a look for the agents takes.
@@ -247,6 +277,7 @@ impl Machine {
             model: Arc::default(),
             slow: None,
             rounds: None,
+            near: "near-model",
         };
         std::fs::create_dir(this.shop()).expect("made");
         std::fs::write(this.shop().join("shop.txt"), "tea\n").expect("written");
@@ -272,12 +303,12 @@ impl Machine {
     ) -> App {
         let root = self.root();
         let adds = {
-            let model = Arc::clone(&self.model);
+            let (model, near) = (Arc::clone(&self.model), self.near);
             move |builder: ActonAIBuilder| {
                 // Nothing is sent there: the client answers.
                 let mine = ProviderConfig::custom("scripted-model");
                 let mine = mine.with_base_url("http://203.0.113.1:1");
-                let near = ProviderConfig::custom("near-model");
+                let near = ProviderConfig::custom(near);
                 let near = near.with_base_url("http://127.0.0.1:1");
                 builder
                     .provider_client("mine", mine, model.clone())

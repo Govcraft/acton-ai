@@ -86,11 +86,56 @@ impl Request for HandOut {
 }
 
 /// Begins a task that waits since an earlier run, or that could not begin.
-/// No task of an earlier run begins by itself.
+/// Has one that was stopped, failed or broke off go on where it was. Its agent
+/// takes up what it was asked last, with the work that is there.
+///
+/// The task waits for its place like any other. When it can't go on,
+/// [`TaskView::why_not`](super::TaskView::why_not) says so.
 #[acton_message]
 pub struct StartTask {
     /// Its number.
     pub number: u32,
+}
+
+/// Says that the person comes to work in the project, as when they open its
+/// page or its chat. Don't send it for who only looks at a list.
+///
+/// A task that [broke off](super::TaskStage::BrokenOff) because its program
+/// died goes on by itself from now on, where nobody would be asked before it
+/// was started either: the project has a budget, or the agent's model is on
+/// this machine, and the coordinator doesn't ask each time. It does so once.
+/// The view says of each other one [why not](super::TaskView::why_not). Ask
+/// the person about all of these together, and send [`StartTask`] or
+/// [`PutOffTasks`] for what they say.
+///
+/// What they allowed in the program that died is forgotten, so a call that
+/// needs their word asks again.
+#[acton_message]
+pub struct EnterProject;
+
+/// Reply to [`EnterProject`]. The [`ProjectView`](super::ProjectView) has what
+/// came of it.
+#[acton_message]
+pub struct ProjectEntered;
+
+impl Request for EnterProject {
+    type Response = ProjectEntered;
+}
+
+/// Leaves tasks that broke off as they are. The person isn't asked about them
+/// again, and [`StartTask`] still has one go on.
+#[acton_message]
+pub struct PutOffTasks {
+    /// Their numbers.
+    pub tasks: Vec<u32>,
+}
+
+/// Reply to [`PutOffTasks`], once it is kept.
+#[acton_message]
+pub struct TasksPutOff;
+
+impl Request for PutOffTasks {
+    type Response = TasksPutOff;
 }
 
 /// Opens a task's chat, for the person to read and to write in.

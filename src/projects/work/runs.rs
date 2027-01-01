@@ -14,7 +14,7 @@ use super::earlier::{self, EarlierChange};
 use super::files::{ChangeTask, Changed, TaskKept};
 use super::from_task::{self, Source};
 use super::steps::Doer;
-use super::task::{Task, TaskStage, COORDINATOR};
+use super::task::{EndedBy, Task, TaskStage, COORDINATOR};
 use super::{TaskError, TaskNow};
 use crate::accounting::allowances::{
     AllowanceEnded, AllowanceOpened, CloseAllowance, OpenAllowance, Used,
@@ -38,12 +38,12 @@ use crate::prompt::{BackgroundTurn, CHAT_MAX_TOOL_ROUNDS};
 use crate::record::{KeepConversation, RecordsConfig, TurnRecords};
 use crate::safe_defaults::SafeStart;
 use crate::session::asked::Presence;
-use crate::session::chat::{Submit, CLOSE_LIMIT};
-use crate::session::note::Ending;
+use crate::session::chat::{Submit, TryAgain, CLOSE_LIMIT};
+use crate::session::note::{AnsweredBy, Ending};
 use crate::session::open::{OpenChat, OpenError, OpenErrorKind, OpenedChat};
-use crate::session::row::{Question, RowId, What};
+use crate::session::row::{Question, Row, RowId, What};
 use crate::session::sessions::{OpenSession, Session, Sessions};
-use crate::session::view::View;
+use crate::session::view::{Retry, View};
 use crate::shell::ShellOptions;
 use crate::tell;
 use crate::tools::builtins::BuiltinTools;
@@ -67,6 +67,9 @@ const CHANGES_FILES: [&str; 3] = ["write_file", "edit_file", "bash"];
 
 /// How long a task that stops waits for those who hold its runtime.
 const HELD_FOR: Duration = Duration::from_secs(10);
+
+/// How long a chat may need to take up what its agent did not finish.
+const TAKES_UP_LIMIT: Duration = Duration::from_secs(10);
 
 /// How long a worktree's step may take: a merge waits for the ones before.
 pub(super) const GIT_LIMIT: Duration = Duration::from_secs(30 * 60);
@@ -324,6 +327,14 @@ pub struct TaskInstructions {
     pub view: watch::Receiver<InstructionsView>,
 }
 
+/// On whose word an agent goes on with a task where it stopped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum GoesOn {
+    /// Nobody's: its program died.
+    ByItself,
+    ThePerson,
+}
+
 /// What one run of a task is given.
 #[derive(Debug)]
 pub(super) struct Setup {
@@ -341,6 +352,8 @@ pub(super) struct Setup {
     pub(super) coordinates: Option<Doer>,
     /// What it is told as soon as it is open.
     pub(super) words: Option<String>,
+    /// Whether its agent takes up what it was asked last, and on whose word.
+    pub(super) goes_on: Option<GoesOn>,
     /// Whether its chat was not begun when it was sent on its way.
     pub(super) is_first: bool,
     /// Whether the person agreed to where the chat goes.
@@ -577,8 +590,8 @@ impl TaskWork {
             let is_open = result.is_ok();
             if let Ok(runs) = &result {
                 setup.runs.send_replace(Some(runs.clone()));
-                let has_words = setup.words.is_some();
-                watch_chat(actor, has_words.then_some(Pulse::Works));
+                let works = setup.has_work(task.as_ref());
+                watch_chat(actor, works.then_some(Pulse::Works));
             } else {
                 actor.model.lets_go = true;
             }
@@ -635,10 +648,10 @@ impl TaskWork {
                     Some(change) => setup.keep(change).await.ok(),
                     None => None,
                 };
-                let is_a_task = task.is_some() && !setup.is_the_coordinator();
-                if let Some(view) = view.filter(|_| is_a_task) {
-                    let later = setup.said_later(&view).await;
-                    if task.as_ref().is_some_and(|task| task.later != later) {
+                let of_a_task = task.clone().filter(|_| !setup.is_the_coordinator());
+                if let (Some(view), Some(known)) = (view, of_a_task) {
+                    let later = setup.said_later(&known.words, &view).await;
+                    if known.later != later {
                         task = setup.keep(Changed::Later(later)).await.ok().or(task);
                     }
                 }
@@ -703,7 +716,11 @@ impl TaskWork {
             actor.model.counting = None;
             Reply::pending(async move {
                 // While the chat is still this program's.
-                let mut task = setup.keep(Changed::StageIfWorking(stage)).await.ok();
+                let ends = match stage {
+                    TaskStage::BrokenOff => Changed::BreaksOff(EndedBy::ThePersonLeft),
+                    stage => Changed::StageIfWorking(stage),
+                };
+                let mut task = setup.keep(ends).await.ok();
                 if task.is_none() {
                     task = setup.keep(Changed::Nothing).await.ok();
                 }
@@ -755,6 +772,12 @@ fn watch_spend(actor: &mut Running, setup: &Setup) {
     actor.model.counting = Some(BackgroundTurn::start(actor.handle(), changed));
 }
 
+/// What an agent is told when its program ended before its chat had what the
+/// task asks.
+fn both_of(task: &str, then: &str) -> String {
+    format!("{}\n\n{then}", task.trim())
+}
+
 async fn say(session: &Session, words: &str) -> Result<(), TaskError> {
     let chat = session.running().await.ok_or(TaskError::Stopping)?;
     let said = chat.ask(Submit::new(Question::new(words))).await;
@@ -781,14 +804,96 @@ pub(super) async fn release(store: &ActorHandle, chat: &str) {
 }
 
 impl Setup {
-    /// What the chat was told after what was asked first.
-    async fn said_later(&self, view: &View) -> Vec<String> {
+    /// Whether an agent is at work once the task is open.
+    pub(super) fn has_work(&self, task: Option<&Task>) -> bool {
+        let went_on =
+            self.goes_on.is_some() && task.is_some_and(|task| task.stage == TaskStage::Working);
+        self.words.is_some() || went_on
+    }
+
+    /// Why a task that would go on by itself has to wait for the person, now
+    /// that it is known what it finds.
+    fn is_as_it_was(
+        &self,
+        task: &Task,
+        rows: &[Row],
+        now: Option<&AnsweredBy>,
+        lost_files: bool,
+    ) -> Result<(), TaskError> {
+        if self.goes_on != Some(GoesOn::ByItself) {
+            return Ok(());
+        }
+        if lost_files {
+            return Err(TaskError::LostFiles);
+        }
+        let mut answers = rows.iter().rev().filter_map(|row| match &row.what {
+            What::Answer(answer) => answer.answered_by.as_deref(),
+            _ => None,
+        });
+        // The person can have chosen another one in the chat since it began.
+        let answered = answers.next();
+        let (Some(was), Some(now)) = (task.worked_with.as_ref().or(answered), now) else {
+            return Ok(());
+        };
+        let is_now = |by: &AnsweredBy| (&by.provider, &by.model) == (&now.provider, &now.model);
+        if is_now(was) || answered.is_some_and(is_now) {
+            return Ok(());
+        }
+        let named = |by: &AnsweredBy| format!("{} ({})", by.model, by.provider);
+        Err(TaskError::OtherModel {
+            was: named(was),
+            now: named(now),
+        })
+    }
+
+    /// Has the agent take up what it was asked last, where that got no whole
+    /// answer.
+    async fn takes_up(&self, session: &Session, task: &mut Task) -> Result<(), TaskError> {
+        let Some(goes_on) = self.goes_on else {
+            return Ok(());
+        };
+        let by_itself = goes_on == GoesOn::ByItself;
+        let works = Changed::GoesOn { by_itself };
+        let mut view = session.watch();
+        let rested = Pulse::of(&session.view());
+        match Retry::of(&session.view().rows) {
+            Some(Retry::TryAgain) => {
+                *task = self.keep(works).await?;
+                let chat = session.running().await.ok_or(TaskError::Stopping)?;
+                chat.send(TryAgain).await;
+                // Before that it still looks like a chat that broke off.
+                let begins = view.wait_for(|view| Pulse::of(view) != rested);
+                if runtime::time::timeout(TAKES_UP_LIMIT, begins)
+                    .await
+                    .is_err()
+                {
+                    return Err(not_started("its chat did not take it up"));
+                }
+            }
+            // It was answered, and the program ended before that was noted.
+            Some(_) => {}
+            // The program ended before the chat had the message.
+            None => {
+                *task = self.keep(works).await?;
+                say(session, &task.words).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// What the chat was told after `first`, which was asked first.
+    async fn said_later(&self, first: &str, view: &View) -> Vec<String> {
         let secrets = self.how.ai.secrets().await;
-        let asked = view.rows.iter().filter_map(|row| match &row.what {
+        let mut asked = view.rows.iter().filter_map(|row| match &row.what {
             What::Question(question) => Some(question.text.trim()),
             _ => None,
         });
-        let later = asked.skip(1).filter(|text| !text.is_empty());
+        // The first one can have both, see `both_of`.
+        let with_first = asked
+            .next()
+            .and_then(|text| text.strip_prefix(first.trim()));
+        let later = with_first.map(str::trim).into_iter().chain(asked);
+        let later = later.filter(|text| !text.is_empty());
         let later = later.take(MOST_LATER).map(|text| {
             let cleaned = secrets.taken_out_of(text);
             cleaned.unwrap_or_else(|| text.to_string())
@@ -1066,7 +1171,8 @@ impl Setup {
         }
         let mut settings = opened.settings.clone();
         let finds = Finds::new(&providers);
-        if let Some(provider) = finds.answering(&settings.opens_on(&finds)) {
+        let answering = finds.answering(&settings.opens_on(&finds));
+        if let Some(provider) = answering.clone() {
             if !self.project.may_be_seen_by(&provider.name) {
                 let provider = provider.name;
                 return Err(TaskError::MayNotSee { provider });
@@ -1085,6 +1191,12 @@ impl Setup {
         let mut system = self.system(task, has_own_folder, &others);
         if let Some(from) = task.from_task {
             system.push_str(&from_task::told(from, &began_with, task.writes));
+        }
+        if self.goes_on.is_some() && !has_own_folder {
+            system.push_str(
+                "\n\nThe program ended while you worked on this, and you go on now. The user may \
+                 have changed files since: look at them again before you rely on what you read.",
+            );
         }
         let mut sources = Vec::new();
         if matches!(self.how.instructions, Instructs::Unasked) {
@@ -1115,6 +1227,12 @@ impl Setup {
         }
         let conversation = conversation.build().await;
         let rows = opened.rows(&self.how.store).await.map_err(not_opened)?;
+        let is_question = |row: &Row| matches!(row.what, What::Question(_));
+        let knows_the_task = task.conversation.is_none()
+            || self.is_the_coordinator()
+            || rows.iter().any(is_question);
+        let model = answering.as_ref().map(AnsweredBy::of);
+        self.is_as_it_was(task, &rows, model.as_ref(), lost_files)?;
         let mut session = OpenSession::new(&ai, &conversation)
             .saved_as(&opened, &self.how.store)
             .with_rows(rows)
@@ -1161,6 +1279,12 @@ impl Setup {
                 *task = self.keep(Changed::Begins(own.clone())).await?;
             }
         }
+        let works = self.words.is_some() || self.goes_on.is_some();
+        if let Some(model) = model.filter(|_| works && !self.is_the_coordinator()) {
+            if task.worked_with.as_ref() != Some(&model) {
+                *task = self.keep(Changed::WorksWith(model)).await?;
+            }
+        }
         if let Some(words) = &self.words {
             if task.conversation.is_none() {
                 let begins = Changed::Begins(conversation.id().clone());
@@ -1168,10 +1292,17 @@ impl Setup {
             } else {
                 *task = self.keep(Changed::Stage(TaskStage::Working)).await?;
             }
-            if let Err(why) = say(&session, words).await {
+            let words = match knows_the_task {
+                true => words.clone(),
+                false => both_of(&task.words, words),
+            };
+            if let Err(why) = say(&session, &words).await {
                 session.close(CLOSE_LIMIT).await;
                 return Err(why);
             }
+        } else if let Err(why) = self.takes_up(&session, task).await {
+            session.close(CLOSE_LIMIT).await;
+            return Err(why);
         }
         Ok(TaskRuns {
             ai,

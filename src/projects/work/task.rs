@@ -7,6 +7,7 @@ use std::time::{Duration, SystemTime};
 use serde::{Deserialize, Serialize};
 
 use crate::accounting::{Allowance, SpendCarried};
+use crate::session::note::AnsweredBy;
 use crate::types::{ConversationId, ProjectTaskId, WorktreeId};
 
 /// The most characters of a title that is made of what was asked.
@@ -82,6 +83,23 @@ pub struct Task {
     pub(super) made_at: u64,
     /// How far it is.
     pub stage: TaskStage,
+    /// How it came that it [broke off](TaskStage::BrokenOff). `None` for one
+    /// that did not, and where that isn't known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_by: Option<EndedBy>,
+    /// Whether it [went on by itself](super::EnterProject) after its program
+    /// died, and has not ended since. It does so once. After that the person
+    /// is asked.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub went_on: bool,
+    /// The model that took it up last. `None` before one did, and in the file
+    /// of an earlier version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worked_with: Option<AnsweredBy>,
+    /// Whether the person said that it stays broken off. They are not asked
+    /// about it again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub put_off: bool,
     /// How far it is once its worktree is gone. The person's decision is
     /// noted here before it is carried out, because the program can be killed
     /// between that and the note that it was.
@@ -93,6 +111,17 @@ pub struct Task {
     pub(super) knows: BTreeMap<u32, String>,
     /// How often its file was changed.
     pub(super) revision: u32,
+}
+
+/// How the program ended that worked on a task.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum EndedBy {
+    /// It was killed, it crashed, or the machine went down.
+    Died,
+    /// The person [left the project](super::LeaveProject).
+    ThePersonLeft,
 }
 
 /// Who handed a task out.
@@ -205,6 +234,13 @@ impl Task {
 }
 
 impl TaskStage {
+    /// Whether an agent had begun on the task and can take it up where it
+    /// stopped.
+    #[must_use]
+    pub const fn can_go_on(&self) -> bool {
+        matches!(self, Self::Stopped | Self::BrokenOff | Self::Failed { .. })
+    }
+
     /// Whether the person is done with the task. Nothing changes it any
     /// more.
     #[must_use]

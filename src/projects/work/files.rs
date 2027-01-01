@@ -14,10 +14,11 @@ use std::sync::Arc;
 
 use acton_reactive::prelude::*;
 
-use super::task::{Task, TaskStage, COORDINATOR};
+use super::task::{EndedBy, Task, TaskStage, COORDINATOR};
 use super::TaskError;
 use crate::accounting::{Allowance, SpendCarried};
 use crate::owner_only;
+use crate::session::note::AnsweredBy;
 use crate::tell;
 use crate::types::{ConversationId, WorktreeId};
 use crate::worktrees::write_whole;
@@ -148,6 +149,18 @@ pub(super) enum Changed {
     EndsAs(Option<TaskStage>),
     /// What it is only when an agent worked on it until now.
     StageIfWorking(TaskStage),
+    /// The program that worked on it, or was about to go on with it, ended
+    /// like this.
+    BreaksOff(EndedBy),
+    /// An agent takes it up where it stopped, by itself or because somebody
+    /// said so.
+    GoesOn {
+        by_itself: bool,
+    },
+    /// This model takes it up.
+    WorksWith(AnsweredBy),
+    /// It stays broken off.
+    PutOff,
     Worktree(WorktreeId),
     /// Its chat begins.
     Begins(ConversationId),
@@ -385,6 +398,13 @@ fn save(folder: &Path, task: &Task) -> io::Result<()> {
     )
 }
 
+/// Notes how far a task is. What is known of how it broke off is over.
+fn is_at(task: &mut Task, stage: TaskStage) {
+    task.stage = stage;
+    task.ended_by = None;
+    task.put_off = false;
+}
+
 fn make_change(folder: &Path, number: u32, change: Changed) -> Result<Task, TaskError> {
     let _held = lock(folder).map_err(|error| not_kept(&error))?;
     let was = read(&file_of(folder, number))?;
@@ -396,13 +416,27 @@ fn make_change(folder: &Path, number: u32, change: Changed) -> Result<Task, Task
         Changed::Spent(more) => task.spent.add(&more),
         _ if task.stage.is_over() => return Err(TaskError::IsOver),
         Changed::Stage(stage) => {
-            task.stage = stage;
+            let still_works = task.stage == stage && stage == TaskStage::Working;
+            task.went_on &= still_works;
+            is_at(&mut task, stage);
             task.ends_as = None;
         }
+        Changed::BreaksOff(how) => {
+            if matches!(task.stage, TaskStage::Working | TaskStage::BrokenOff) {
+                is_at(&mut task, TaskStage::BrokenOff);
+                task.ended_by = Some(how);
+            }
+        }
+        Changed::GoesOn { by_itself } => {
+            is_at(&mut task, TaskStage::Working);
+            task.went_on = by_itself;
+        }
+        Changed::WorksWith(model) => task.worked_with = Some(model),
+        Changed::PutOff => task.put_off = task.stage == TaskStage::BrokenOff,
         Changed::EndsAs(stage) => task.ends_as = stage,
         Changed::StageIfWorking(stage) => {
             if task.stage == TaskStage::Working {
-                task.stage = stage;
+                is_at(&mut task, stage);
             }
         }
         Changed::Budget(budget) => task.budget = budget,
@@ -414,7 +448,7 @@ fn make_change(folder: &Path, number: u32, change: Changed) -> Result<Task, Task
         Changed::Worktree(worktree) => task.worktree = Some(worktree),
         Changed::Begins(conversation) => {
             task.conversation = Some(conversation);
-            task.stage = TaskStage::Working;
+            is_at(&mut task, TaskStage::Working);
         }
     }
     if task != was {
@@ -452,8 +486,41 @@ pub(super) mod tests {
             made_at: 0,
             stage: TaskStage::Waiting,
             ends_as: None,
+            ended_by: None,
+            went_on: false,
+            worked_with: None,
+            put_off: false,
             revision: 0,
         }
+    }
+
+    #[test]
+    fn a_file_says_how_its_task_broke_off_and_went_on() {
+        let dir = tempfile::tempdir().expect("a folder");
+        let folder = dir.path().join("shop");
+        let number = add(&folder, a_task("One")).expect("kept").number;
+        let change = |what| make_change(&folder, number, what).expect("kept");
+        let said = |task: &Task| (task.ended_by, task.went_on, task.put_off);
+
+        // Nothing is asked about one that never broke off.
+        assert!(!change(Changed::PutOff).put_off);
+        change(Changed::Stage(TaskStage::Working));
+        let broken = change(Changed::BreaksOff(EndedBy::Died));
+        assert_eq!(broken.stage, TaskStage::BrokenOff);
+        assert_eq!(said(&broken), (Some(EndedBy::Died), false, false));
+        assert!(change(Changed::PutOff).put_off);
+
+        let goes_on = change(Changed::GoesOn { by_itself: true });
+        assert_eq!(goes_on.stage, TaskStage::Working);
+        assert_eq!(said(&goes_on), (None, true, false));
+        // It counts until the task has ended, also when that is by dying.
+        assert!(change(Changed::Stage(TaskStage::Working)).went_on);
+        assert!(change(Changed::BreaksOff(EndedBy::Died)).went_on);
+        assert!(!change(Changed::GoesOn { by_itself: false }).went_on);
+        change(Changed::GoesOn { by_itself: true });
+        let said_so = "Done.".to_string();
+        let answered = change(Changed::Stage(TaskStage::Answered { said: said_so }));
+        assert_eq!(said(&answered), (None, false, false));
     }
 
     #[test]
