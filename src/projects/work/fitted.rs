@@ -1,11 +1,11 @@
 //! What an agent is told whose change clashes with the person's branch.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use crate::memory::note::{self, Noted};
 use crate::messages::Message;
 use crate::session::row::{Row, What};
-use crate::worktrees::Fitted;
+use crate::worktrees::{Fitted, NotMarked, SideDid};
 
 /// How a message begins that has an agent put a clash right.
 pub(crate) const BRANCH_MOVED: &str = "[The user's branch changed in the same places.]";
@@ -21,19 +21,41 @@ const SIDE: &str = "What the branch has is commit ";
 const MOST_NAMED: usize = 50;
 
 fn names(files: &[PathBuf]) -> String {
-    let shown = files.iter().take(MOST_NAMED).map(|file| file.as_path());
-    let named = shown.map(|file: &Path| format!("- {}\n", file.display()));
-    let mut names: String = named.collect();
-    if files.len() > MOST_NAMED {
-        names.push_str(&format!("- and {} more\n", files.len() - MOST_NAMED));
+    list(files, |file| file.display().to_string())
+}
+
+fn list<T>(all: &[T], says: impl Fn(&T) -> String) -> String {
+    let shown = all.iter().take(MOST_NAMED);
+    let mut list: String = shown.map(|one| format!("- {}\n", says(one))).collect();
+    if all.len() > MOST_NAMED {
+        list.push_str(&format!("- and {} more\n", all.len() - MOST_NAMED));
     }
-    names
+    list
+}
+
+/// What each side did to a file that git could not mark, and whose is there.
+fn whose(file: &NotMarked) -> String {
+    let at = file.path.display();
+    let (theirs, yours) = (&file.on_branch, &file.in_change);
+    if (theirs, yours) == (&SideDid::Nothing, &SideDid::Nothing) {
+        return format!("{at}: git could not put it together. Read what is there.");
+    }
+    let there = match (theirs.has_it(), yours.has_it()) {
+        (false, true) => "Yours is there now. To keep it deleted, delete it again",
+        (true, false) => "The branch's is there now. To have it deleted, delete it again",
+        (true, true) => "The branch's is there now, and yours is not",
+        (false, false) => "Neither is there by this name",
+    };
+    format!("{at}: the branch {theirs}, and you {yours}. {there}.")
 }
 
 /// What the agent is told when its change was fitted to the branch.
 pub(super) fn told(fitted: &Fitted) -> String {
     let marked = fitted.clashed.iter();
-    let marked = marked.filter(|file| !fitted.not_marked.contains(file));
+    let marked = marked.filter(|file| {
+        let mut others = fitted.not_marked.iter();
+        !others.any(|other| other.path == **file)
+    });
     let marked: Vec<PathBuf> = marked.cloned().collect();
     let mut says = format!(
         "{BRANCH_MOVED} Other work was merged since you began. Your copy of the files now has \
@@ -49,9 +71,12 @@ pub(super) fn told(fitted: &Fitted) -> String {
     }
     if !fitted.not_marked.is_empty() {
         says.push_str(&format!(
-            "\n\nThese clash too, and nothing in them shows it, because one side deleted or \
-             renamed the file, or it isn't text. What is there is mostly yours:\n\n{}",
-            names(&fitted.not_marked)
+            "\n\nThese clash too, and nothing in them shows it. Each was left as one side has \
+             it:\n\n{}\nWhat you had is in commit {}, for `git show COMMIT:PATH`. A file that one side deleted was mostly deleted on purpose, \
+             so find out why before you keep it. Name each of these files in your answer, and say \
+             what you did with it: the user can't see it in the files.",
+            list(&fitted.not_marked, whose),
+            fitted.agents_side
         ));
     }
     if !fitted.commits.is_empty() {
@@ -138,11 +163,40 @@ mod tests {
     fn clash(side: &str) -> Fitted {
         Fitted {
             side: side.to_string(),
+            agents_side: "c3".to_string(),
             clashed: vec!["tea.txt".into()],
-            not_marked: vec!["tea.txt".into()],
+            not_marked: vec![NotMarked {
+                path: "tea.txt".into(),
+                on_branch: SideDid::Deleted,
+                in_change: SideDid::Changed,
+            }],
             commits: Vec::new(),
             has_answer: false,
         }
+    }
+
+    #[test]
+    fn an_agent_hears_whose_file_is_there() {
+        let mut fitted = clash("a1");
+        let yours = told(&fitted);
+        let deleted = "- tea.txt: the branch deleted it, and you changed it. Yours is there now.";
+        assert!(yours.contains(deleted), "{yours}");
+        assert!(!yours.contains("git's marks"), "{yours}");
+        assert!(yours.contains("What you had is in commit c3"), "{yours}");
+        let mut says = |on_branch, in_change| {
+            let path = "tea.txt".into();
+            fitted.not_marked = vec![NotMarked {
+                path,
+                on_branch,
+                in_change,
+            }];
+            told(&fitted)
+        };
+        let renamed = says(SideDid::Changed, SideDid::RenamedTo("chai.txt".into()));
+        let whose = "changed it, and you renamed it to chai.txt. The branch's is there now.";
+        assert!(renamed.contains(whose), "{renamed}");
+        let both = says(SideDid::Changed, SideDid::Changed);
+        assert!(both.contains("The branch's is there now, and yours is not."));
     }
 
     #[test]

@@ -2,7 +2,7 @@
 
 use super::aside::{is_same, program_at, said_by_git, seen};
 use super::*;
-use crate::worktrees::{Fitted, NotFitted};
+use crate::worktrees::{Fitted, MadeOf, NotFitted, NotMarked, SideDid};
 
 /// What the person's branch has of `short.txt` by then.
 const THEIRS: &str = "by the person\n";
@@ -86,7 +86,7 @@ async fn a_change_that_clashes_is_fitted_and_put_right_and_merged() {
 
     let fitted = running.fit(&tree).await.expect("fitted");
     assert_eq!(fitted.clashed, [Path::new("short.txt")]);
-    assert_eq!(fitted.not_marked, [] as [PathBuf; 0]);
+    assert!(fitted.not_marked.is_empty(), "{:?}", fitted.not_marked);
     let marked = text(&tree, "short.txt");
     for part in ["<<<<<<<", THEIRS, "|||||||", "short\n", "by the agent\n"] {
         assert!(marked.contains(part), "{part}: {marked}");
@@ -159,7 +159,12 @@ async fn a_clash_without_marks_is_named() {
     shop.commit("it goes");
     let fitted = running.fit(&tree).await.expect("fitted");
     assert_eq!(fitted.clashed, [Path::new("short.txt")]);
-    assert_eq!(fitted.not_marked, fitted.clashed);
+    let gone = NotMarked {
+        path: "short.txt".into(),
+        on_branch: SideDid::Deleted,
+        in_change: SideDid::Changed,
+    };
+    assert_eq!(fitted.not_marked, [gone]);
     assert_eq!(text(&tree, "short.txt"), "by the agent\n");
     let clashes = Err(NotMerged::StillClashes(fitted.clashed.clone()));
     let now = running.look(&tree).await.expect("looked at");
@@ -176,6 +181,55 @@ async fn a_clash_without_marks_is_named() {
     assert!(forth.expect("it clashed").has_answer);
     let now = running.look(&tree).await.expect("looked at");
     assert!(now.fits.is_ok(), "{:?}", now.fits);
+}
+
+#[tokio::test]
+async fn whose_file_is_there_is_said_where_git_marks_nothing() {
+    let shop = Repository::new();
+    shop.write("sign.png", "\0old");
+    shop.write("moved.txt", &lines(1..=9));
+    shop.commit("a sign");
+    let running = Running::over(shop.config()).await;
+    let tree = running.make().await.expect("made");
+    std::fs::remove_file(tree.top.join("short.txt")).expect("removed");
+    write(&tree.top, "sign.png", "\0by the agent");
+    let moves = |top: &Path, to: &str| std::fs::rename(top.join("moved.txt"), top.join(to));
+    moves(&tree.top, "agents.txt").expect("moved");
+    shop.write("short.txt", THEIRS);
+    shop.write("sign.png", "\0by the person");
+    moves(&shop.top(), "persons.txt").expect("moved");
+    shop.commit("the person's");
+
+    let fitted = running.fit(&tree).await.expect("fitted");
+    let of = |name: &str| {
+        let mut files = fitted.not_marked.iter();
+        let found = files.find(|file| file.path == Path::new(name));
+        found.cloned().expect("it is named")
+    };
+    let did = |name: &str| (of(name).on_branch, of(name).in_change);
+    assert_eq!(did("short.txt"), (SideDid::Changed, SideDid::Deleted));
+    assert_eq!(text(&tree, "short.txt"), THEIRS, "the branch's is there");
+    assert_eq!(did("sign.png"), (SideDid::Changed, SideDid::Changed));
+    assert_eq!(text(&tree, "sign.png"), "\0by the person");
+    let agents = format!("{}:sign.png", fitted.agents_side);
+    let agents = git_in(&tree.top, &["show", &agents]);
+    assert!(agents.contains("by the agent"), "{agents}");
+    let to = |name: &str| SideDid::RenamedTo(name.into());
+    assert_eq!(did("moved.txt"), (to("persons.txt"), to("agents.txt")));
+
+    // What the agent makes of them is told against the branch.
+    let now = running.look(&tree).await.expect("looked at");
+    let made = |now: &Change, name: &str| now.made_of(&of(name));
+    assert_eq!(made(&now, "short.txt"), MadeOf::AsOnBranch);
+    assert_eq!(made(&now, "sign.png"), MadeOf::AsOnBranch);
+    assert_eq!(made(&now, "moved.txt"), MadeOf::StaysAway);
+    std::fs::remove_file(tree.top.join("short.txt")).expect("removed");
+    write(&tree.top, "sign.png", "\0by both");
+    write(&tree.top, "moved.txt", "here again\n");
+    let now = running.look(&tree).await.expect("looked at");
+    assert_eq!(made(&now, "short.txt"), MadeOf::Deleted);
+    assert_eq!(made(&now, "sign.png"), MadeOf::Another);
+    assert_eq!(made(&now, "moved.txt"), MadeOf::ComesBack);
 }
 
 #[tokio::test]
