@@ -17,6 +17,7 @@
 //! | say that nobody works in it, or somebody again | [`RestWorktree`], [`UseWorktree`] |
 //! | see what changed, and whether it could be merged | [`LookAtChange`], [`ReadDiff`] |
 //! | see what it began with from another one | [`ReadStart`] |
+//! | run a command once without the change | [`TakeChangeOut`], [`PutChangeBack`] |
 //! | bring the change to their folder | [`MergeChange`] |
 //! | keep it for later | [`KeepAsBranch`] |
 //! | be rid of it | [`ThrowAway`] |
@@ -39,6 +40,23 @@
 //! [`WorktreeError::CutOffMerge`]. Until it does, git's lock on the index can
 //! keep the person from committing. It is held only while files are written,
 //! and nobody but its owner takes it away.
+//!
+//! # Running a command without the change
+//!
+//! A check that fails may have failed before the agent began. To find out,
+//! [`TakeChangeOut`] puts the files back to how they were at the start, in
+//! the same folder, so that installed packages and what was built are there.
+//! [`PutChangeBack`] brings the change in again. Meanwhile git has the
+//! agent's files, and a mark says so that was written before the first one
+//! went. It goes when the files are back and compared with what git has. A
+//! program can be killed at any point of this: the next [`Worktrees`] for the
+//! folder puts the change back first. Where it can't, nothing else is done
+//! with the worktree, and [`WorktreeError::NotPutBack`] names the commit.
+//!
+//! What the command writes is taken away with that, except in files that git
+//! ignores and in what is [left out](Change::left_out): those stay as the
+//! command leaves them. A command that outlives a killed program goes on
+//! writing in the folder, so end it with the program.
 //!
 //! # What is no part of it
 //!
@@ -73,6 +91,7 @@
 //! It takes git 2.38 or newer.
 
 mod actor;
+mod aside;
 mod change;
 mod from;
 mod git;
@@ -85,10 +104,11 @@ mod tests;
 pub(crate) use kept::write_whole;
 
 pub use actor::{
-    BranchKept, ChangeLooked, ChangeMerged, DiffRead, KeepAsBranch, ListWorktrees, LookAtChange,
-    MakeWorktree, MakeWorktreeFrom, MergeChange, MergeSettled, ReadDiff, ReadStart, RestWorktree,
-    StartRead, ThrowAway, ThrownAway, UseWorktree, WorktreeInUse, WorktreeMade, WorktreeRests,
-    Worktrees, WorktreesChanged, WorktreesConfig, WorktreesListed,
+    BranchKept, ChangeLooked, ChangeMerged, ChangePutBack, ChangeTakenOut, DiffRead, KeepAsBranch,
+    ListWorktrees, LookAtChange, MakeWorktree, MakeWorktreeFrom, MergeChange, MergeSettled,
+    PutChangeBack, ReadDiff, ReadStart, RestWorktree, StartRead, TakeChangeOut, ThrowAway,
+    ThrownAway, UseWorktree, WorktreeInUse, WorktreeMade, WorktreeRests, Worktrees,
+    WorktreesChanged, WorktreesConfig, WorktreesListed,
 };
 pub use change::{
     BeganWith, Brought, Change, ChangedFile, ComesAfter, FileDiff, HowChanged, LeftOut, MergeAs,

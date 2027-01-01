@@ -86,7 +86,7 @@ impl Checkout {
         ];
         let mut git = plain(folder);
         git.args(asked);
-        let said = finish(git, "rev-parse", None).await?;
+        let said = finish(git, "rev-parse", Input::None).await?;
         if said.code != Some(0) {
             return Ok(None);
         }
@@ -160,7 +160,7 @@ impl Checkout {
         Call {
             git,
             name,
-            input: None,
+            input: Input::None,
         }
     }
 }
@@ -169,7 +169,15 @@ impl Checkout {
 pub(super) struct Call {
     git: Command,
     name: String,
-    input: Option<Vec<u8>>,
+    input: Input,
+}
+
+/// What a git command finds at its standard input.
+enum Input {
+    None,
+    Text(Vec<u8>),
+    /// A file that it has open for as long as it runs, and doesn't read.
+    Held(Stdio),
 }
 
 /// What a git command that ran to its end left.
@@ -203,7 +211,14 @@ impl Call {
 
     /// Gives the command `input` to read.
     pub(super) fn input(mut self, input: impl Into<Vec<u8>>) -> Self {
-        self.input = Some(input.into());
+        self.input = Input::Text(input.into());
+        self
+    }
+
+    /// Has the command hold `file` open for as long as it runs. For one that
+    /// reads no input.
+    pub(super) fn holding(mut self, file: Stdio) -> Self {
+        self.input = Input::Held(file);
         self
     }
 
@@ -250,7 +265,7 @@ impl Said {
 pub(super) async fn is_too_old(at: &Path) -> Result<Option<String>, GitFailed> {
     let mut git = plain(at);
     git.arg("version");
-    let said = finish(git, "version", None).await?;
+    let said = finish(git, "version", Input::None).await?;
     let said = String::from_utf8_lossy(&said.out).trim().to_string();
     let version = said.trim_start_matches("git version ").to_string();
     let mut numbers = version.split('.').map(|part| part.parse::<u32>().ok());
@@ -304,17 +319,19 @@ fn without_relative(path: &OsStr) -> Option<OsString> {
     std::env::join_paths(absolute).ok()
 }
 
-async fn finish(mut git: Command, name: &str, input: Option<Vec<u8>>) -> Result<Said, GitFailed> {
+async fn finish(mut git: Command, name: &str, input: Input) -> Result<Said, GitFailed> {
     let failed = |why: String| GitFailed {
         command: name.to_string(),
         why,
     };
-    git.stdin(match input {
-        Some(_) => Stdio::piped(),
-        None => Stdio::null(),
-    })
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped());
+    let (stdin, input) = match input {
+        Input::None => (Stdio::null(), None),
+        Input::Text(text) => (Stdio::piped(), Some(text)),
+        Input::Held(file) => (file, None),
+    };
+    git.stdin(stdin)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     let running = async {
         let mut child = git.spawn()?;
         let given = child.stdin.take().zip(input);

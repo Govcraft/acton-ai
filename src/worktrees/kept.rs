@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use mti::prelude::*;
 use serde::{Deserialize, Serialize};
 
+use super::aside::Aside;
 use super::change::Brought;
 use crate::owner_only;
 use crate::types::WorktreeId;
@@ -79,6 +80,17 @@ pub(super) struct About {
     /// Whether it is on its way out.
     #[serde(default)]
     pub(super) goes: bool,
+    /// That its change is out of it for the moment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) aside: Option<Aside>,
+}
+
+/// What is known of a worktree while its change is out of it, in a form that
+/// a program from before this can't read. It leaves such a worktree alone.
+/// Otherwise it would take the files there for what the agent made.
+#[derive(Serialize, Deserialize)]
+struct ChangeIsOut<A> {
+    change_is_out: A,
 }
 
 /// What a worktree has of others, because it began with a change that was not
@@ -154,6 +166,24 @@ impl Place {
         self.of_one(id).join(MERGE)
     }
 
+    /// The file whose lock whoever took the change out holds.
+    pub(super) fn aside_lock(&self, id: &WorktreeId) -> PathBuf {
+        self.of_one(id).join("aside.lock")
+    }
+
+    /// Where what git has no place for lies while the change is out.
+    pub(super) fn aside(&self, id: &WorktreeId) -> PathBuf {
+        self.of_one(id).join("aside")
+    }
+
+    /// The same with nothing in it.
+    pub(super) fn fresh_aside(&self, id: &WorktreeId) -> io::Result<PathBuf> {
+        let folder = self.aside(id);
+        remove_all(&folder)?;
+        owner_only::create_dir_all(&folder)?;
+        Ok(folder)
+    }
+
     /// A folder for what one step needs only while it runs.
     pub(super) fn scratch(&self) -> io::Result<tempfile::TempDir> {
         tempfile::Builder::new()
@@ -177,12 +207,21 @@ impl Place {
     pub(super) fn save(&self, about: &About) -> io::Result<()> {
         let folder = self.of_one(&about.id);
         owner_only::create_dir_all(&folder)?;
-        write_whole(&folder.join(ABOUT), &serde_json::to_vec_pretty(about)?)
+        let text = match about.aside {
+            Some(_) => serde_json::to_vec_pretty(&ChangeIsOut {
+                change_is_out: about,
+            })?,
+            None => serde_json::to_vec_pretty(about)?,
+        };
+        write_whole(&folder.join(ABOUT), &text)
     }
 
     pub(super) fn read(&self, id: &WorktreeId) -> io::Result<About> {
         let text = std::fs::read(self.of_one(id).join(ABOUT))?;
-        Ok(serde_json::from_slice(&text)?)
+        match serde_json::from_slice(&text) {
+            Ok(ChangeIsOut { change_is_out }) => Ok(change_is_out),
+            Err(_) => Ok(serde_json::from_slice(&text)?),
+        }
     }
 
     pub(super) fn save_began(&self, id: &WorktreeId, began: &Began) -> io::Result<()> {

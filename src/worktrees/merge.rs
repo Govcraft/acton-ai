@@ -149,7 +149,7 @@ impl Steps {
         }
         // Both come from the commit the worktree started with, so git takes
         // that for what they have in common, whatever the branch looks like.
-        let ours = commit(&self.theirs, files, start, "What is there").await?;
+        let ours = commit(&self.theirs, files, &[start], "What is there").await?;
         let asked = [
             "merge-tree",
             "--write-tree",

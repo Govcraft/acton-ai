@@ -1,5 +1,6 @@
 //! The git steps, on real repositories.
 
+pub(super) mod aside;
 mod from;
 
 use std::path::{Path, PathBuf};
