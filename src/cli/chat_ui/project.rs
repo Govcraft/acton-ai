@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use futures::future::BoxFuture;
 
+use crate::accounting::Allowance;
 use crate::approval::desk::Answer;
 use crate::cli::tasks::TaskDesk;
 use crate::projects::work::coordinator::StartAnswer;
@@ -69,7 +70,7 @@ pub(crate) struct CallOfTask {
 }
 
 /// What the person does about the project from the chat.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ForProject {
     /// They answered whether something starts.
     AnswerStart {
@@ -85,8 +86,9 @@ pub(crate) enum ForProject {
         /// What they wrote with a no.
         words: Option<String>,
     },
-    /// All tasks together may cost so many dollars from now on.
-    Limit(f64),
+    /// All tasks together may use so much from now on. What isn't named stays
+    /// as it is.
+    Limit(Allowance),
     /// Stop everything, or this task only.
     Stop(Option<u32>),
     /// Do what the `task` command does with these words.

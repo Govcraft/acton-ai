@@ -9,6 +9,7 @@ use std::sync::Arc;
 use acton_reactive::prelude::*;
 
 use super::actor::no_answer;
+use super::earlier::READ_EARLIER_CHANGE_TOOL;
 use super::files::ReadTasks;
 use super::runs::GIT_LIMIT;
 use super::task::{Task, TaskStage};
@@ -197,11 +198,13 @@ pub(super) fn told(from: u32, with: &[PathBuf], writes: bool) -> String {
             says.push_str(&format!("- and {more} more\n"));
         }
     }
+    if !with.is_empty() {
+        says.push_str(&format!(
+            "\n`{READ_EARLIER_CHANGE_TOOL}` shows its change line by line."
+        ));
+    }
     if writes {
-        says.push_str(
-            "\n`git show HEAD` shows its change line by line. Yours is kept apart from it, and is \
-             merged after it.",
-        );
+        says.push_str(" Your change is kept apart from it, and is merged after it.");
     }
     says
 }

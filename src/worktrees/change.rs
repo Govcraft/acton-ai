@@ -501,8 +501,18 @@ impl From<std::io::Error> for NotMerged {
     }
 }
 
+/// What a worktree began with from [another one](super::MakeWorktreeFrom).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct BeganWith {
+    /// The files that differed there, in the order of their names.
+    pub files: Vec<ChangedFile>,
+    /// What differed in them.
+    pub diff: FileDiff,
+}
+
 /// The part of a file's difference that is shown, as git writes it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct FileDiff {
     /// The text, from its `diff --git` line on.

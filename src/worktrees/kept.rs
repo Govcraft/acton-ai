@@ -92,6 +92,9 @@ pub(super) struct Began {
     pub(super) only_reads: bool,
     /// The files that differed in the other then.
     pub(super) with: Vec<PathBuf>,
+    /// What the other had changed then. It stays when that one is gone.
+    #[serde(default)]
+    pub(super) had: Option<Had>,
     /// Whose work comes with its change.
     #[serde(default)]
     pub(super) brings: Vec<Brought>,
@@ -99,6 +102,13 @@ pub(super) struct Began {
     /// them before the person makes one.
     #[serde(default)]
     pub(super) edits: Vec<PathBuf>,
+}
+
+/// A change, by the commits before and after it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct Had {
+    pub(super) start: String,
+    pub(super) change: String,
 }
 
 /// The worktree that another one began from.

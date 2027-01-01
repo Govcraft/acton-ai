@@ -7,11 +7,12 @@ use super::{
     push_say_why, saying_row, truncate, About, Answer, Asking, Block, Choice, Composer, Effect,
     Line, Screen, Tone, NOTICE, TYPING,
 };
+use crate::accounting::Allowance;
 use crate::approval::make_safe;
 use crate::cli::chat_ui::project::{safety, CallOfTask, ForProject, ProjectNow};
 use crate::cli::chat_ui::slash::{self, Place, SlashAction};
 use crate::cli::chat_ui::{question, usd};
-use crate::cli::projects::{folder_in, parse_dollars};
+use crate::cli::projects::{folder_in, parse_limit, used_up_in_the_chat};
 use crate::projects::work::coordinator::{AskedStart, StartAnswer, WhyAsked};
 use crate::projects::work::{ProjectView, TaskNow, TaskStage, TaskView};
 use crate::types::StartQuestionId;
@@ -33,6 +34,8 @@ pub(super) struct Project {
     asks: Vec<(u64, Asks)>,
     /// How many there have been.
     asked: u64,
+    /// The limit that the person heard is used up.
+    used_up: Option<Allowance>,
     /// When the person was told that agents stop when they leave.
     warned: Option<Instant>,
 }
@@ -195,8 +198,21 @@ impl Screen {
             self.facts.safety = safety.to_string();
             self.facts.safety_short = short.to_string();
         }
+        self.says_what_is_used_up(&now.view);
         self.project.now = Some(now);
         new
+    }
+
+    /// Says it in the chat when nothing is left of the project's limit. What
+    /// stops for that says nothing by itself.
+    fn says_what_is_used_up(&mut self, view: &ProjectView) {
+        let Some(said) = used_up_in_the_chat(&view.spending) else {
+            self.project.used_up = None;
+            return;
+        };
+        if self.project.used_up.replace(view.spending.budget) != Some(view.spending.budget) {
+            self.say(vec![Line::plain("  ").with(Tone::Busy, said)]);
+        }
     }
 
     /// What a question is called here that was not asked before.
@@ -405,18 +421,14 @@ impl Screen {
     /// the project has it: that answers it.
     pub(super) fn sets_limit(&mut self, at: Instant) {
         let typed = self.composer.text().trim().to_string();
-        match parse_dollars(&typed) {
-            Ok(dollars) => {
+        match parse_limit(&typed) {
+            Ok(most) => {
                 self.composer.clear();
                 self.say_nothing(at);
                 self.notice = Some(("Saving the limit".to_string(), at + NOTICE));
-                self.effects
-                    .push(Effect::Project(ForProject::Limit(dollars)));
+                self.effects.push(Effect::Project(ForProject::Limit(most)));
             }
-            Err(_) => {
-                let why = "The limit is an amount in dollars, such as 5 or 2.50.";
-                self.notice = Some((why.to_string(), at + NOTICE));
-            }
+            Err(why) => self.notice = Some((why, at + NOTICE)),
         }
     }
 
@@ -428,6 +440,23 @@ impl Screen {
         }
         let wanted = match slash::parse(text.trim()) {
             SlashAction::Tasks(words) => ForProject::Task(words.to_string()),
+            SlashAction::Limit("") => {
+                let now = self.project.now.as_ref();
+                let used = now.and_then(|now| spent(&now.view));
+                let used = used.unwrap_or_else(|| "nothing, no limit".to_string());
+                self.show_message(text);
+                self.say(vec![Line::dim(format!(
+                    "  All tasks together used {used}. /limit 10 lets them cost $10."
+                ))]);
+                return true;
+            }
+            SlashAction::Limit(most) => match parse_limit(most) {
+                Ok(most) => ForProject::Limit(most),
+                Err(why) => {
+                    self.notice = Some((why, at + NOTICE));
+                    return true;
+                }
+            },
             SlashAction::Stop("" | "all") => ForProject::Stop(None),
             SlashAction::Stop(number) => match number.parse() {
                 Ok(number) => ForProject::Stop(Some(number)),
@@ -695,11 +724,56 @@ mod tests {
         );
         chat.key(KeyCode::Char('l'));
         chat.enters("2.50");
-        assert_eq!(chat.wants().0, [ForProject::Limit(2.5)]);
+        let most = Allowance {
+            microusd: Some(2_500_000),
+            tokens: None,
+        };
+        assert_eq!(chat.wants().0, [ForProject::Limit(most)]);
         // The project answers it.
         chat.is(&[], &[]);
         assert!(!chat.shows().contains("Start this task?"));
         assert!(!chat.shows().contains("Limit of all"), "{}", chat.shows());
+    }
+
+    #[test]
+    fn the_chat_says_when_the_limit_is_used_up_and_raises_it() {
+        let mut chat = Chat::new();
+        let mut view = ProjectView::default();
+        let is = |chat: &mut Chat, view: &ProjectView| {
+            let now = ProjectNow {
+                view: view.clone(),
+                calls: Vec::new(),
+            };
+            chat.screen.project_is(now, chat.now);
+            chat.wants().1.matches("is used up").count()
+        };
+        view.spending.tokens = 900;
+        view.spending.budget.tokens = Some(1_000);
+        assert_eq!(is(&mut chat, &view), 0);
+        view.spending.tokens = 1_100;
+        // It is said once, and again when another limit isn't enough.
+        assert_eq!(is(&mut chat, &view), 1);
+        assert_eq!(is(&mut chat, &view), 0);
+        view.spending.budget.tokens = Some(1_050);
+        assert_eq!(is(&mut chat, &view), 1);
+
+        chat.enters("/limit 2,000 tokens");
+        let most = Allowance {
+            microusd: None,
+            tokens: Some(2_000),
+        };
+        assert_eq!(chat.wants().0, [ForProject::Limit(most)]);
+        chat.enters("/limit");
+        let (wants, said) = chat.wants();
+        assert!(
+            wants.is_empty() && said.contains("used 1.1k of 1.0k tokens"),
+            "{said}"
+        );
+        type_text(&mut chat.screen, "/limit much", chat.now);
+        chat.now += Duration::from_secs(1);
+        chat.screen.key(press(KeyCode::Enter), chat.now);
+        assert!(chat.shows().contains("an amount in dollars"));
+        assert!(chat.wants().0.is_empty());
     }
 
     #[test]

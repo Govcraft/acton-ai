@@ -15,7 +15,8 @@ use std::time::{Duration, Instant};
 use acton_reactive::prelude::*;
 
 use super::change::{
-    Change, FileDiff, MergeAs, Merged, NotKept, NotMade, NotMerged, Worktree, WorktreeError,
+    BeganWith, Change, FileDiff, MergeAs, Merged, NotKept, NotMade, NotMerged, Worktree,
+    WorktreeError,
 };
 use super::from::Gone;
 use super::kept::{bytes_in, About};
@@ -233,6 +234,28 @@ impl Request for ReadDiff {
     type Response = DiffRead;
 }
 
+/// Asks what a worktree began with from [another one](MakeWorktreeFrom). It
+/// stays what it was when the other changes or goes.
+#[acton_message]
+pub struct ReadStart {
+    /// The worktree.
+    pub worktree: WorktreeId,
+    /// Only this file, as the answer for all of them names it.
+    pub path: Option<PathBuf>,
+}
+
+/// Reply to [`ReadStart`].
+#[acton_message]
+pub struct StartRead {
+    /// What it began with. Nothing for a worktree that began with the
+    /// person's files, and for a file that didn't differ.
+    pub result: Result<BeganWith, WorktreeError>,
+}
+
+impl Request for ReadStart {
+    type Response = StartRead;
+}
+
 /// Brings a change to the person's folder, for the person. The worktree goes
 /// with it.
 ///
@@ -390,6 +413,7 @@ enum Asked {
     Rest(RestWorktree),
     Look(LookAtChange),
     Diff(ReadDiff),
+    Start(ReadStart),
     Merge(MergeChange),
     Keep(KeepAsBranch),
     Throw(ThrowAway),
@@ -405,6 +429,7 @@ enum Said {
     Rests(WorktreeRests),
     Looked(ChangeLooked),
     Diff(DiffRead),
+    Start(StartRead),
     Merged(ChangeMerged),
     Kept(BranchKept),
     Thrown(ThrownAway),
@@ -472,6 +497,10 @@ impl Worktrees {
                 let asked = Asked::Diff(ctx.message().clone());
                 take(actor, asked, Some(ctx.reply_envelope()));
             })
+            .mutate_on_sync::<ReadStart>(|actor, ctx| {
+                let asked = Asked::Start(ctx.message().clone());
+                take(actor, asked, Some(ctx.reply_envelope()));
+            })
             .mutate_on_sync::<MergeChange>(|actor, ctx| {
                 let asked = Asked::Merge(ctx.message().clone());
                 take(actor, asked, Some(ctx.reply_envelope()));
@@ -531,6 +560,7 @@ async fn tell_asker(asker: &OutboundEnvelope, said: Said) {
         Said::Rests(rests) => tell::the_asker(asker, rests).await,
         Said::Looked(looked) => tell::the_asker(asker, looked).await,
         Said::Diff(read) => tell::the_asker(asker, read).await,
+        Said::Start(read) => tell::the_asker(asker, read).await,
         Said::Merged(merged) => tell::the_asker(asker, merged).await,
         Said::Kept(kept) => tell::the_asker(asker, kept).await,
         Said::Thrown(thrown) => tell::the_asker(asker, thrown).await,
@@ -598,6 +628,9 @@ impl Asked {
                 result: Err(why.into()),
             }),
             Self::Diff(_) => Said::Diff(DiffRead {
+                result: Err(why.into()),
+            }),
+            Self::Start(_) => Said::Start(StartRead {
                 result: Err(why.into()),
             }),
             Self::Merge(_) => Said::Merged(ChangeMerged {
@@ -681,6 +714,9 @@ impl WorktreesConfig {
                     Ok(looked) => steps.diff_of(&looked, &read.path).await,
                     Err(error) => Err(error),
                 },
+            }),
+            Asked::Start(read) => Said::Start(StartRead {
+                result: steps.start_of(&read.worktree, read.path.as_deref()).await,
             }),
             Asked::Merge(merge) => Said::Merged(ChangeMerged {
                 result: match looked(steps, &merge.worktree, &merge.change).await {

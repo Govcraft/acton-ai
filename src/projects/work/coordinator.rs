@@ -55,7 +55,7 @@ use crate::tools::plan::UPDATE_PLAN_TOOL;
 
 pub use tools::CoordinatorTools;
 
-pub(super) use desk::{Wish, Wished};
+pub(super) use desk::{files_of, Wish, Wished, MOST_OF_A_CHANGE};
 
 use crate::types::StartQuestionId;
 

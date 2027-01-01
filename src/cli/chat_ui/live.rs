@@ -2153,6 +2153,7 @@ impl Chat<'_> {
             | slash::SlashAction::Paste(_)
             | slash::SlashAction::Tasks(_)
             | slash::SlashAction::Stop(_)
+            | slash::SlashAction::Limit(_)
             | slash::SlashAction::New => Vec::new(),
         };
         if !lines.is_empty() {

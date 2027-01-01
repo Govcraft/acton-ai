@@ -10,6 +10,7 @@ use acton_reactive::prelude::*;
 use runtime::sync::watch;
 
 use super::coordinator::{self, CoordinatorTools};
+use super::earlier::{self, EarlierChange};
 use super::files::{ChangeTask, Changed, TaskKept};
 use super::from_task::{self, Source};
 use super::steps::Doer;
@@ -57,6 +58,9 @@ const MOST_SAID: usize = 4000;
 /// How often what a task uses is written down while it works. A program that
 /// is killed forgets what was used since.
 const KEPT_EVERY: Duration = Duration::from_secs(10);
+
+/// The most messages after the first that are kept with a task.
+const MOST_LATER: usize = 50;
 
 /// The built-in tools that a task that only looks goes without.
 const CHANGES_FILES: [&str; 3] = ["write_file", "edit_file", "bash"];
@@ -615,13 +619,29 @@ impl TaskWork {
             if was.as_ref() == Some(&pulse) {
                 return Reply::ready();
             }
+            let has_just_opened = was.is_none();
             Reply::pending(async move {
                 let view = setup.runs.borrow().as_ref().map(|runs| runs.session.view());
-                let stage = view.and_then(|view| pulse.stage(&view));
-                let task = match stage {
-                    Some(stage) => setup.keep(Changed::Stage(stage)).await.ok(),
+                let stage = view.as_ref().and_then(|view| pulse.stage(view));
+                let change = stage.map(|stage| match stage {
+                    // The chat can't tell how it came to that, and the task
+                    // says it.
+                    TaskStage::Stopped | TaskStage::BrokenOff if has_just_opened => {
+                        Changed::StageIfWorking(stage)
+                    }
+                    stage => Changed::Stage(stage),
+                });
+                let mut task = match change {
+                    Some(change) => setup.keep(change).await.ok(),
                     None => None,
                 };
+                let is_a_task = task.is_some() && !setup.is_the_coordinator();
+                if let Some(view) = view.filter(|_| is_a_task) {
+                    let later = setup.said_later(&view).await;
+                    if task.as_ref().is_some_and(|task| task.later != later) {
+                        task = setup.keep(Changed::Later(later)).await.ok().or(task);
+                    }
+                }
                 let is = TaskIs {
                     number: setup.number,
                     run: setup.run,
@@ -761,6 +781,21 @@ pub(super) async fn release(store: &ActorHandle, chat: &str) {
 }
 
 impl Setup {
+    /// What the chat was told after what was asked first.
+    async fn said_later(&self, view: &View) -> Vec<String> {
+        let secrets = self.how.ai.secrets().await;
+        let asked = view.rows.iter().filter_map(|row| match &row.what {
+            What::Question(question) => Some(question.text.trim()),
+            _ => None,
+        });
+        let later = asked.skip(1).filter(|text| !text.is_empty());
+        let later = later.take(MOST_LATER).map(|text| {
+            let cleaned = secrets.taken_out_of(text);
+            cleaned.unwrap_or_else(|| text.to_string())
+        });
+        later.collect()
+    }
+
     async fn keep(&self, change: Changed) -> Result<Task, TaskError> {
         let number = self.number;
         let kept: Result<TaskKept, _> = self.files.ask(ChangeTask { number, change }).await;
@@ -991,10 +1026,16 @@ impl Setup {
         let others: Vec<PathBuf> = others.map(|one| one.path.clone()).collect();
         let mut lost_files = false;
         let mut began_with = Vec::new();
+        let mut earlier = None;
         let folder = if has_own_folder {
             let worktree = self.worktree(task).await?;
             lost_files = worktree.lost_files;
             began_with = worktree.began_with;
+            earlier = task.from_task.map(|of| EarlierChange {
+                of,
+                worktree: worktree.id.clone(),
+                worktrees: self.worktrees.clone(),
+            });
             if task.worktree.as_ref() != Some(&worktree.id) {
                 *task = self.keep(Changed::Worktree(worktree.id)).await?;
             }
@@ -1063,6 +1104,11 @@ impl Setup {
         if self.is_the_coordinator() {
             let tools = CoordinatorTools::start_in(&mut runtime, &self.how, &self.work).await;
             conversation = tools.install(conversation).map_err(not_started)?;
+        }
+        if let Some(earlier) = earlier {
+            let tool = EarlierChange::definition();
+            let given = conversation.with_tool_executor(tool, earlier);
+            conversation = given.map_err(not_started)?;
         }
         let conversation = conversation.build().await;
         let rows = opened.rows(&self.how.store).await.map_err(not_opened)?;
@@ -1180,6 +1226,9 @@ impl Setup {
             // The project asks the person where they have to be asked.
             approvals = approvals.that_ask_themselves(coordinator::ASK_THEMSELVES);
         }
+        if task.from_task.is_some() {
+            approvals = approvals.that_ask_themselves(earlier::ASK_THEMSELVES);
+        }
         let start = SafeStart::new(folder);
         let mut start = others.iter().fold(start, SafeStart::also_reads);
         if !task.writes {
@@ -1202,6 +1251,11 @@ impl Setup {
             let mut policy = config.tool_policy.take().unwrap_or_default();
             policy.allow = Some(coordinator::its_tools(policy.allow.as_deref()));
             config.tool_policy = Some(policy);
+        }
+        let policy = config.tool_policy.as_mut();
+        let allow = policy.and_then(|policy| policy.allow.as_mut());
+        if let Some(allow) = allow.filter(|_| task.from_task.is_some()) {
+            allow.push(earlier::READ_EARLIER_CHANGE_TOOL.to_string());
         }
         let config = started_in(config, folder, &task.folder);
         let builder = ActonAI::builder().app_name("acton-ai");

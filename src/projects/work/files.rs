@@ -152,6 +152,8 @@ pub(super) enum Changed {
     /// Its chat begins.
     Begins(ConversationId),
     Title(String),
+    /// This was said to its agent after what was asked first.
+    Later(Vec<String>),
     /// It may use this.
     Budget(Option<Allowance>),
     /// It used this as well.
@@ -390,6 +392,7 @@ fn make_change(folder: &Path, number: u32, change: Changed) -> Result<Task, Task
     match change {
         Changed::Nothing => {}
         Changed::Title(title) => task.title = title,
+        Changed::Later(words) => task.later = words,
         Changed::Spent(more) => task.spent.add(&more),
         _ if task.stage.is_over() => return Err(TaskError::IsOver),
         Changed::Stage(stage) => {
@@ -433,6 +436,7 @@ pub(super) mod tests {
             number: 0,
             title: super::super::task::title_of(words),
             words: words.to_string(),
+            later: Vec::new(),
             agent: None,
             by: HandedOutBy::default(),
             knows: BTreeMap::new(),

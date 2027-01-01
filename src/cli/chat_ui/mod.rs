@@ -859,7 +859,9 @@ pub(crate) async fn run(
                 }
             }
             // A project's chat is on the screen only.
-            action @ (slash::SlashAction::Tasks(_) | slash::SlashAction::Stop(_)) => {
+            action @ (slash::SlashAction::Tasks(_)
+            | slash::SlashAction::Stop(_)
+            | slash::SlashAction::Limit(_)) => {
                 println!("{}", slash::not_here(&action, place).unwrap_or_default());
             }
             slash::SlashAction::Agents => line::ask_about_files_again(&agents, &skills).await,

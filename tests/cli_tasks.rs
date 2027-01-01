@@ -380,7 +380,9 @@ async fn a_task_waits_for_a_limit_that_the_person_raises() {
     place.run(&["task", "new", "What is sold?"]).await;
     let waits = place.refused(&["task", "new", "What else?"]).await;
     assert!(
-        waits.contains("task 2 has not begun") && waits.contains("500 of 300 tokens"),
+        waits.contains("task 2 has not begun")
+            && waits.contains("limit of 300 tokens is used up")
+            && waits.contains("project edit shop --budget-tokens 1000`"),
         "{waits}"
     );
     assert_eq!(place.state("2").await, "not begun");

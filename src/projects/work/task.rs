@@ -15,6 +15,16 @@ const MOST_IN_A_TITLE: usize = 80;
 /// The most characters of the first line of a commit message.
 const MOST_IN_A_SUBJECT: usize = 72;
 
+/// The fewest characters of it, where it ends with a sentence or a clause: an
+/// abbreviation ends none.
+const FEWEST_IN_A_SUBJECT: usize = 20;
+
+/// Words that a line which is cut doesn't end with.
+const LEAVES_HANGING: [&str; 26] = [
+    "a", "an", "and", "are", "as", "at", "by", "for", "from", "in", "into", "is", "its", "of",
+    "on", "or", "so", "than", "that", "the", "their", "to", "when", "where", "which", "with",
+];
+
 /// What the project's coordinator has for a number. It is kept like a task,
 /// and is none: tasks are counted from 1.
 pub(super) const COORDINATOR: u32 = 0;
@@ -34,6 +44,10 @@ pub struct Task {
     pub title: String,
     /// What was asked, without the keys and tokens that were in it.
     pub words: String,
+    /// What was said to its agent after that, in order, without keys and
+    /// tokens either.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub later: Vec<String>,
     /// The agent it was handed to. `None` for one without a role.
     pub agent: Option<String>,
     /// Who handed it out.
@@ -168,22 +182,25 @@ impl Task {
 
     /// What the commit of its change says, unless the person writes something
     /// else: its title in a line of a commit's usual length, and below that
-    /// what was asked, where that says more.
+    /// what was asked, where that says more, and what was asked later.
     #[must_use]
     pub fn commit_message(&self) -> String {
         let asked = self.words.trim();
-        // One that was cut goes on below.
-        let title = self.title.trim_end_matches('…').trim_end();
-        let subject = cut_between_words(title, MOST_IN_A_SUBJECT);
+        let title = if self.title == title_of(asked) {
+            first_line(asked)
+        } else {
+            self.title.trim()
+        };
+        let subject = subject_of(title);
         let rest = match asked.split_once('\n') {
             Some((first, rest)) if first.trim_end() == subject => rest.trim(),
             None if asked == subject => "",
             _ => asked,
         };
-        match rest {
-            "" => subject.to_string(),
-            rest => format!("{subject}\n\n{rest}"),
-        }
+        let later = self.later.iter().map(|later| later.trim());
+        let parts = [subject, rest].into_iter().chain(later);
+        let parts: Vec<&str> = parts.filter(|part| !part.is_empty()).collect();
+        parts.join("\n\n")
     }
 }
 
@@ -205,11 +222,62 @@ impl TaskStage {
 
 /// A title for what was asked: its first line, cut between two words.
 pub(super) fn title_of(words: &str) -> String {
-    let line = words.lines().map(str::trim).find(|line| !line.is_empty());
-    let line = line.unwrap_or_default();
+    let line = first_line(words);
     match cut_between_words(line, MOST_IN_A_TITLE) {
         whole if whole == line => whole.to_string(),
         cut => format!("{cut}…"),
+    }
+}
+
+fn first_line(words: &str) -> &str {
+    let line = words.lines().map(str::trim).find(|line| !line.is_empty());
+    line.unwrap_or_default()
+}
+
+/// The first line of a commit message that is made of `line`. One that is too
+/// long ends where its first sentence does, or else where a clause does, or
+/// else between two words that don't leave it hanging.
+fn subject_of(line: &str) -> &str {
+    if line.chars().count() <= MOST_IN_A_SUBJECT {
+        return line;
+    }
+    let (mut sentence, mut clause) = (None, None);
+    // Nothing ends within brackets and code.
+    let (mut depth, mut is_code) = (0_usize, false);
+    let mut letters = line.char_indices().enumerate().peekable();
+    while let Some((count, (at, letter))) = letters.next() {
+        if count > MOST_IN_A_SUBJECT {
+            break;
+        }
+        let ends = letters.peek().is_some_and(|(_, (_, next))| *next == ' ');
+        let ends = ends && depth == 0 && !is_code && count >= FEWEST_IN_A_SUBJECT;
+        match letter {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth = depth.saturating_sub(1),
+            '`' => is_code = !is_code,
+            '.' | '!' | '?' if ends => sentence = sentence.or(Some(at)),
+            ',' | ';' | ':' if ends => clause = Some(at),
+            _ => {}
+        }
+    }
+    if let Some(end) = sentence.or(clause) {
+        return &line[..end];
+    }
+    let whole = cut_between_words(line, MOST_IN_A_SUBJECT);
+    let mut cut = whole;
+    loop {
+        cut = cut.trim_end_matches([' ', ',', ';', ':', '(', '-', '–', '—']);
+        match cut.rsplit_once(' ') {
+            Some((before, last)) if LEAVES_HANGING.contains(&last.to_lowercase().as_str()) => {
+                cut = before;
+            }
+            _ => break,
+        }
+    }
+    if cut.is_empty() {
+        whole
+    } else {
+        cut
     }
 }
 
@@ -259,9 +327,19 @@ mod tests {
         let (subject, body) = message.split_once("\n\n").expect("there is more");
         assert_eq!(
             subject,
-            "Add a percentile function to the statistics module, with tests for an"
+            "Add a percentile function to the statistics module"
         );
         assert_eq!(body, long);
+
+        // What was asked later is in the change too.
+        let later = Task {
+            later: vec!["Mind the price.\n".to_string(), "And add tea.".to_string()],
+            ..task("Add milk")
+        };
+        assert_eq!(
+            later.commit_message(),
+            "Add milk\n\nMind the price.\n\nAnd add tea."
+        );
 
         // The person's own name for it leads, and what was asked is there.
         let renamed = Task {
@@ -269,5 +347,33 @@ mod tests {
             ..task("Add milk")
         };
         assert_eq!(renamed.commit_message(), "Percentiles\n\nAdd milk");
+    }
+
+    #[test]
+    fn the_first_line_of_a_commit_does_not_break_off() {
+        for (asked, subject) in [
+            (
+                "Add a function `title_of` to books.py that gives the title of the longest book.",
+                "Add a function `title_of` to books.py that gives the title",
+            ),
+            (
+                "Write the functions thinner_than(books, pages), thicker_than(books, pages) and \
+                 their tests.",
+                "Write the functions thinner_than(books, pages)",
+            ),
+            (
+                "Count the books by author. Use a dictionary, and write a test for an empty list.",
+                "Count the books by author",
+            ),
+            (
+                "Use e.g. a dictionary to count all the books that one author wrote in each year \
+                 of their life",
+                "Use e.g. a dictionary to count all the books that one author wrote",
+            ),
+        ] {
+            assert_eq!(subject_of(asked), subject);
+        }
+        let one = "ä".repeat(100);
+        assert_eq!(subject_of(&one).chars().count(), MOST_IN_A_SUBJECT);
     }
 }

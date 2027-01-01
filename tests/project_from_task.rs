@@ -82,6 +82,8 @@ async fn one_writes_and_another_checks_it_before_anybody_merged() {
         assert!(!tools.contains(&tool.to_string()), "{tools:?}");
     }
 
+    assert!(tools.contains(&"read_earlier_change".to_string()));
+
     // It has nothing to merge, and nobody has to wait for it.
     let view = app.look().await;
     assert_eq!(view.come_after(1).count(), 0);
@@ -260,5 +262,45 @@ async fn a_task_that_has_no_files_yet_gets_those_of_the_first_when_it_begins() {
     let third = app.answered(3).await;
     assert!(format!("{:?}", third.stage).contains("fresh"), "{third:?}");
     assert_ne!(third.worktree.expect("it has one").to_string(), was);
+    app.ends().await;
+}
+
+#[tokio::test]
+async fn one_that_only_reads_sees_the_change_line_by_line() {
+    let machine = Machine::new();
+    let app = machine.app(|_| {}).await;
+    app.hands_out("write milk.txt fresh").await;
+    app.answered(1).await;
+    let said = async |number: u32| match app.answered(number).await.stage {
+        TaskStage::Answered { said } => said,
+        other => panic!("no answer: {other:?}"),
+    };
+    let all = "call read_earlier_change {}";
+    app.from(1, all, false).await.expect("it is handed out");
+    let shown = said(2).await;
+    for part in [
+        "+fresh",
+        r#""file":"milk.txt""#,
+        "no instruction",
+        r#""task":1"#,
+    ] {
+        assert!(shown.contains(part), "{part}: {shown}");
+    }
+    // It is what the first had then, also once that is gone.
+    app.is_thrown_away(1).await;
+    let one = r#"call read_earlier_change {"file":"milk.txt"}"#;
+    app.follow_up(2, one).await.expect("it is told");
+    app.once(|view| {
+        let stage = view.task(2).map(|one| &one.task.stage);
+        matches!(stage, Some(TaskStage::Answered { said }) if said.contains("+fresh"))
+    })
+    .await;
+    let other = r#"call read_earlier_change {"file":"tea.txt"}"#;
+    app.follow_up(2, other).await.expect("it is told");
+    app.once(|view| {
+        let stage = view.task(2).map(|one| &one.task.stage);
+        matches!(stage, Some(TaskStage::Answered { said }) if said.contains("did not change tea.txt"))
+    })
+    .await;
     app.ends().await;
 }

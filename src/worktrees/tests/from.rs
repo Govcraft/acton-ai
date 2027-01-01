@@ -1,6 +1,6 @@
 //! Worktrees that begin with what is in another one.
 
-use super::super::change::Brought;
+use super::super::change::{BeganWith, Brought};
 use super::*;
 
 /// `one` changed the first line and added a file. `two` began from that and
@@ -266,4 +266,32 @@ async fn what_became_of_a_first_that_is_gone_without_a_word_is_found_out() {
             }
         }
     }
+}
+
+#[tokio::test]
+async fn what_it_began_with_can_be_read_when_the_first_is_gone() {
+    let Two { shop, one, two } = Two::new().await;
+    shop.throw_away(&one).await;
+    let steps = shop.steps().await;
+    let all = steps.start_of(&two.id, None).await.expect("it is read");
+    let files: Vec<_> = all.files.iter().map(|file| file.path.as_path()).collect();
+    assert_eq!(files, [Path::new("long.txt"), Path::new("new.txt")]);
+    for part in ["+the first", "+by one"] {
+        assert!(all.diff.text.contains(part), "{part}: {}", all.diff.text);
+    }
+    // Neither its own change nor what the person had is in it.
+    for part in ["the last", "mine"] {
+        assert!(!all.diff.text.contains(part), "{part}: {}", all.diff.text);
+    }
+    let new = steps.start_of(&two.id, Some(Path::new("new.txt"))).await;
+    let new = new.expect("it is read");
+    assert_eq!(new.files.len(), 1);
+    assert!(new.diff.text.contains("+by one") && !new.diff.text.contains("the first"));
+    let none = steps.start_of(&two.id, Some(Path::new("short.txt"))).await;
+    assert_eq!(none, Ok(BeganWith::default()));
+    let own = shop.begin().await;
+    assert_eq!(
+        steps.start_of(&own.id, None).await,
+        Ok(BeganWith::default())
+    );
 }

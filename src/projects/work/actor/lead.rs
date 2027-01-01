@@ -12,7 +12,8 @@ use super::super::coordinator::{
     CloseCoordinator, CoordinatorClosed, CoordinatorOpened, CoordinatorView, OpenCoordinator,
 };
 use super::super::reports::{
-    ReportedState, ReportsForTurn, ReportsFound, ReportsTold, TaskReport, TasksReported,
+    ReportedLimit, ReportedState, ReportsForTurn, ReportsFound, ReportsTold, TaskReport,
+    TasksReported,
 };
 use super::super::steps::{coordinator, Coordinates};
 use super::super::task::COORDINATOR;
@@ -24,6 +25,10 @@ use crate::types::ConversationId;
 /// that those which come close together are one turn.
 const GOES_ON_AFTER: Duration = Duration::from_secs(1);
 
+/// The end of what the coordinator knows of a task that had used up its limit
+/// then. Of the project, which has no number, it is all there is to know.
+const USED_UP: &str = ":used up";
+
 /// The coordinator's chat, beside what it may start.
 #[derive(Debug, Default)]
 pub(super) struct Hears {
@@ -31,7 +36,8 @@ pub(super) struct Hears {
     /// somebody deleted the chat.
     told_in: Option<ConversationId>,
     /// What it was told last of each task. One that went to work since isn't
-    /// here.
+    /// here. Under the coordinator's own number is that the project had used
+    /// up its limit.
     knows: BTreeMap<u32, String>,
     /// What its next turn was given of each task, until that is told.
     given: BTreeMap<u32, String>,
@@ -69,8 +75,9 @@ struct News {
 
 impl Entry {
     /// What the coordinator hears of this task. `None` while there is nothing
-    /// to say of it.
-    fn news(&self) -> Option<News> {
+    /// to say of it. `knew` is what it heard last, and `is_used_up` whether
+    /// nothing is left of what the task may use.
+    fn news(&self, knew: Option<&String>, is_used_up: bool) -> Option<News> {
         let own = |text: &String| text.clone();
         let state = match (&self.now, &self.task.stage) {
             (TaskNow::Asks(_), _) => ReportedState::WaitsForTheUser,
@@ -80,7 +87,13 @@ impl Entry {
                 TaskStage::Failed { why } => ReportedState::Failed { why: own(why) },
                 TaskStage::Stopped => ReportedState::StoppedByTheUser,
                 TaskStage::BrokenOff => ReportedState::BrokenOff,
-                TaskStage::Merged { branch, .. } => ReportedState::MergedByTheUser {
+                TaskStage::Merged {
+                    branch,
+                    commit: Some(_),
+                } => ReportedState::MergedByTheUser {
+                    branch: own(branch),
+                },
+                TaskStage::Merged { branch, .. } => ReportedState::TakenByTheUser {
                     branch: own(branch),
                 },
                 TaskStage::Kept { branch } => ReportedState::KeptByTheUser {
@@ -96,16 +109,32 @@ impl Entry {
             ReportedState::Answered { .. } | ReportedState::Failed { .. }
         );
         let whole = serde_json::to_vec(&state).unwrap_or_default();
+        let mut known_by = blake3::hash(&whole).to_hex()[..16].to_string();
+        // What changed can be the limit alone.
+        let knew_it_all = knew.and_then(|knew| knew.strip_suffix(USED_UP)) == Some(&known_by);
+        let is_the_same = knew_it_all || knew == Some(&known_by);
+        let limit = if self.task.stage.is_over() {
+            None
+        } else if is_used_up {
+            Some(ReportedLimit::UsedUp)
+        } else {
+            knew_it_all.then_some(ReportedLimit::Raised)
+        };
+        if limit == Some(ReportedLimit::UsedUp) {
+            known_by.push_str(USED_UP);
+        }
         Some(News {
             report: TaskReport {
                 task: self.task.number,
                 title: self.task.title.clone(),
                 agent: self.task.agent.clone(),
                 not_merged: self.task.is_unmerged(),
+                limit,
                 state,
             },
-            known_by: blake3::hash(&whole).to_hex()[..16].to_string(),
-            wakes: is_over && self.task.by == HandedOutBy::TheCoordinator,
+            known_by,
+            // A limit that the person changed goes with what they say next.
+            wakes: is_over && !is_the_same && self.task.by == HandedOutBy::TheCoordinator,
         })
     }
 }
@@ -114,9 +143,18 @@ impl ProjectWork {
     /// What the coordinator has not been told yet, by the tasks' numbers.
     fn news(&self) -> Vec<News> {
         let knows = &self.hears.knows;
-        let news = self.tasks.values().filter_map(Entry::news);
+        let news = self.tasks.values().filter_map(|entry| {
+            let knew = knows.get(&entry.task.number);
+            entry.news(knew, self.used_by(entry).is_used_up())
+        });
         news.filter(|news| knows.get(&news.report.task) != Some(&news.known_by))
             .collect()
+    }
+
+    /// Whether the person raised the project's limit since the coordinator
+    /// last heard of that.
+    fn limit_is_raised(&self) -> bool {
+        self.hears.knows.contains_key(&COORDINATOR) && !self.is_used_up()
     }
 
     /// What the coordinator goes on for by itself and has not been told yet.
@@ -243,13 +281,18 @@ pub(super) fn handlers(work: &mut ManagedActor<Idle, ProjectWork, Supervising>) 
             .map(|news| (news.report.task, news.known_by.clone()));
         actor.model.hears.given = known_by.collect();
         let reports: Vec<_> = news.into_iter().map(|news| news.report).collect();
-        let news = (!reports.is_empty()).then(|| TasksReported::of(reports, holds));
+        let limit = actor.model.limit_is_raised();
+        let is_news = limit || !reports.is_empty();
+        let news = is_news.then(|| TasksReported::with_limit(reports, limit, holds));
         answer(actor, ctx.reply_envelope(), ReportsFound { news });
     });
     work.mutate_on_sync::<ReportsTold>(|actor, ctx| {
-        let told = &ctx.message().news.reports;
+        let told = &ctx.message().news;
         let hears = &mut actor.model.hears;
-        for report in told.iter() {
+        if told.limit_raised {
+            hears.knows.remove(&COORDINATOR);
+        }
+        for report in told.reports.iter() {
             // One that went on since is news again.
             if let Some(known_by) = hears.given.remove(&report.task) {
                 hears.knows.insert(report.task, known_by);
@@ -360,6 +403,11 @@ pub(super) fn hears(actor: &mut Work) {
         model.hears.given.remove(&number);
         model.hears.woke.remove(&number);
     }
+    let is_news = model.is_used_up() && !model.hears.knows.contains_key(&COORDINATOR);
+    if is_news {
+        let used_up = (COORDINATOR, USED_UP.to_string());
+        model.hears.knows.extend([used_up]);
+    }
     let waits = model.has_to_go_on();
     let (before, waited) = match model.hears.goes_on.take() {
         Some((before, waited)) => (Some(before), waited),
@@ -375,6 +423,9 @@ pub(super) fn hears(actor: &mut Work) {
         before
     };
     actor.model.hears.goes_on = next.map(|next| (next, waits.max(waited)));
+    if is_news {
+        keeps(actor);
+    }
 }
 
 /// Stops the coordinator's answer. Its chat stays open.
