@@ -22,8 +22,11 @@ const TASK_BUDGET_USD: &str = "task_budget_usd";
 const TASK_BUDGET_TOKENS: &str = "task_budget_tokens";
 const COORDINATOR: &str = "coordinator";
 const COORDINATOR_ASKS: &str = "coordinator_asks";
+const CHECK: &str = "check";
+const CHECK_TRIES: &str = "check_tries";
+const CHECK_MINUTES: &str = "check_minutes";
 /// Every setting that is known here, in the order a new file gets them.
-const KNOWN: [&str; 13] = [
+const KNOWN: [&str; 16] = [
     NAME,
     GOAL,
     FOLDERS,
@@ -37,6 +40,9 @@ const KNOWN: [&str; 13] = [
     TASK_BUDGET_TOKENS,
     COORDINATOR,
     COORDINATOR_ASKS,
+    CHECK,
+    CHECK_TRIES,
+    CHECK_MINUTES,
 ];
 
 /// The most characters of a name, which stands in lists.
@@ -47,6 +53,25 @@ const MOST_IN_A_GOAL: usize = 1024;
 const MOST_AT_ONCE: u8 = 16;
 /// The most dollars a budget can have. More is a slip of the keyboard.
 const MOST_DOLLARS: f64 = 1_000_000.0;
+
+/// The most characters of a command.
+const MOST_IN_A_COMMAND: usize = 4096;
+/// The most times that an agent is sent back to work by a failed check.
+const MOST_TRIES: u8 = 5;
+/// The longest that a command may run, in minutes.
+const MOST_MINUTES: u8 = 60;
+
+/// The commands that a task's work is checked with.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum CheckCommands {
+    /// The same one in each folder.
+    One(String),
+    /// One for each folder that has one, by the folder's own name, such as
+    /// `server` for `~/code/server`. Where two have the same name, by all of
+    /// it, as the project writes it.
+    ByFolder(Vec<(String, String)>),
+}
 
 /// What a project is, as its file says.
 ///
@@ -107,6 +132,18 @@ pub struct ProjectFile {
     /// Whether the person is asked about each task that the coordinator
     /// starts. Otherwise it starts them by itself, within the budget.
     pub coordinator_asks: bool,
+    /// The command that says whether a task's work is right: it ends with 0
+    /// when it is. It runs in the task's worktree each time the agent has
+    /// answered and has changed files. `None` for no check by a command.
+    ///
+    /// A file can come from anywhere, so the person agrees to a command
+    /// before it runs.
+    pub check: Option<CheckCommands>,
+    /// How often an agent is sent back to work after a check that failed,
+    /// from 0 to 5. `None` for twice.
+    pub check_tries: Option<u8>,
+    /// How many minutes the command may run, from 1 to 60. `None` for ten.
+    pub check_minutes: Option<u8>,
     /// What everybody who works on it is told.
     pub instructions: String,
     /// The settings in the file that mean nothing here, by name. They stay
@@ -131,6 +168,9 @@ impl ProjectFile {
             task_budget: Allowance::default(),
             coordinator: None,
             coordinator_asks: false,
+            check: None,
+            check_tries: None,
+            check_minutes: None,
             instructions: String::new(),
             unknown: Vec::new(),
         }
@@ -211,6 +251,41 @@ impl ProjectFile {
             .collect()
     }
 
+    /// The command that checks work in `folder`, which is one of the project's
+    /// [`folders`](Self::folders) as they are written.
+    #[must_use]
+    pub fn check_in(&self, folder: &Path) -> Option<&str> {
+        match self.check.as_ref()? {
+            CheckCommands::One(command) => Some(command),
+            CheckCommands::ByFolder(commands) => {
+                let mut commands = commands.iter();
+                let own = commands.find(|(name, _)| self.folder_named(name) == Some(folder));
+                own.map(|(_, command)| command.as_str())
+            }
+        }
+    }
+
+    /// The whole path of each folder whose work is checked, and the command,
+    /// for a person whose home folder is `home`.
+    #[must_use]
+    pub fn checks_at(&self, home: &Path) -> Vec<(PathBuf, &str)> {
+        let folders = self.folders.iter().zip(self.folders_at(home));
+        folders
+            .filter_map(|(folder, whole)| Some((whole, self.check_in(folder)?)))
+            .collect()
+    }
+
+    /// The one folder that `name` stands for. `None` when there is none, or
+    /// more than one.
+    fn folder_named(&self, name: &str) -> Option<&Path> {
+        let folders = || self.folders.iter().map(PathBuf::as_path);
+        if let Some(whole) = folders().find(|folder| *folder == Path::new(name)) {
+            return Some(whole);
+        }
+        let mut named = folders().filter(|folder| folder.file_name() == Some(name.as_ref()));
+        named.next().filter(|_| named.next().is_none())
+    }
+
     /// Whether what is in the project may be sent to `provider`, by its name
     /// in the configuration. A further model of a provider, as
     /// `chatgpt/gpt-6-luna` names one, is that provider's.
@@ -261,6 +336,24 @@ impl ProjectFile {
             TASK_BUDGET_TOKENS => self.task_budget.tokens = Some(value.as_u64()?),
             COORDINATOR => self.coordinator = Some(front_matter::line_in(value)?),
             COORDINATOR_ASKS => self.coordinator_asks = value.as_bool()?,
+            CHECK => {
+                self.check = Some(match value {
+                    Value::Mapping(commands) => CheckCommands::ByFolder(
+                        commands
+                            .iter()
+                            .map(|(name, command)| {
+                                let (name, command) = (name.as_str()?, command.as_str()?);
+                                Some((name.trim().to_string(), command.trim().to_string()))
+                            })
+                            .collect::<Option<_>>()?,
+                    ),
+                    // To YAML a bare `true` is no text. It says nothing of the work.
+                    Value::String(command) => CheckCommands::One(command.trim().to_string()),
+                    _ => return None,
+                });
+            }
+            CHECK_TRIES => self.check_tries = Some(value.as_u64()?.try_into().ok()?),
+            CHECK_MINUTES => self.check_minutes = Some(value.as_u64()?.try_into().ok()?),
             _ => return None,
         }
         Some(())
@@ -286,6 +379,17 @@ impl ProjectFile {
             TASK_BUDGET_TOKENS => self.task_budget.tokens.map(|most| most.to_string()),
             COORDINATOR => self.coordinator.as_deref().map(scalar),
             COORDINATOR_ASKS => self.coordinator_asks.then(|| true.to_string()),
+            CHECK => self.check.as_ref().map(|check| match check {
+                CheckCommands::One(command) => scalar(command),
+                CheckCommands::ByFolder(commands) => {
+                    let commands = commands.iter();
+                    let commands = commands
+                        .map(|(name, command)| format!("{}: {}", scalar(name), scalar(command)));
+                    format!("{{{}}}", commands.collect::<Vec<_>>().join(", "))
+                }
+            }),
+            CHECK_TRIES => self.check_tries.map(|most| most.to_string()),
+            CHECK_MINUTES => self.check_minutes.map(|most| most.to_string()),
             _ => None,
         }
     }
@@ -303,6 +407,23 @@ impl ProjectFile {
         let is_provider = |name: &String| is_text(name, usize::MAX) && !name.contains("://");
         let agents = self.team.iter().flatten();
         let providers = self.providers.iter().flatten();
+        let is_command = |command: &String| is_text(command, MOST_IN_A_COMMAND);
+        let are_commands = |check: &CheckCommands| match check {
+            CheckCommands::One(command) => is_command(command),
+            // A name that fits no folder would be a check that never runs.
+            CheckCommands::ByFolder(commands) => {
+                let folders: Vec<_> = commands
+                    .iter()
+                    .map(|(name, _)| self.folder_named(name))
+                    .collect();
+                let is_one = |(at, folder): (usize, &Option<&Path>)| {
+                    folder.is_some() && !folders[..at].contains(folder)
+                };
+                !commands.is_empty()
+                    && folders.iter().enumerate().all(is_one)
+                    && commands.iter().all(|(_, command)| is_command(command))
+            }
+        };
         // Nothing can be done for nothing, so a zero is a mistake.
         let is_some = |most: Option<u64>| most != Some(0);
         let checks = [
@@ -323,6 +444,15 @@ impl ProjectFile {
             (TASK_BUDGET_USD, is_some(self.task_budget.microusd)),
             (TASK_BUDGET_TOKENS, is_some(self.task_budget.tokens)),
             (COORDINATOR, self.coordinator.as_deref().is_none_or(is_name)),
+            (CHECK, self.check.as_ref().is_none_or(are_commands)),
+            (
+                CHECK_TRIES,
+                self.check_tries.is_none_or(|most| most <= MOST_TRIES),
+            ),
+            (
+                CHECK_MINUTES,
+                (self.check_minutes).is_none_or(|most| (1..=MOST_MINUTES).contains(&most)),
+            ),
         ];
         let wrong = checks.into_iter().find(|(_, is_right)| !is_right);
         wrong.map(|(setting, _)| setting)
@@ -381,6 +511,9 @@ const fn takes(setting: &str) -> ProjectTakes {
         b"tasks_at_once" => ProjectTakes::Number { most: MOST_AT_ONCE },
         b"worktrees" | b"coordinator_asks" => ProjectTakes::YesOrNo,
         b"coordinator" => ProjectTakes::Agent,
+        b"check" => ProjectTakes::Commands,
+        b"check_tries" => ProjectTakes::UpTo { most: MOST_TRIES },
+        b"check_minutes" => ProjectTakes::Number { most: MOST_MINUTES },
         b"budget_usd" | b"task_budget_usd" => ProjectTakes::Dollars,
         b"budget_tokens" | b"task_budget_tokens" => ProjectTakes::Tokens,
         _ => ProjectTakes::Line,
@@ -441,6 +574,14 @@ pub enum ProjectTakes {
         /// The highest.
         most: u8,
     },
+    /// A whole number from 0 on.
+    UpTo {
+        /// The highest.
+        most: u8,
+    },
+    /// A command in one line, or one for each of the project's folders by its
+    /// name.
+    Commands,
     /// `true` or `false`.
     YesOrNo,
     /// An amount in dollars, more than nothing.
@@ -484,6 +625,11 @@ impl fmt::Display for ProjectTakes {
                 f.write_str("a list of your providers by their names, not their addresses")
             }
             Self::Number { most } => write!(f, "a whole number from 1 to {most}"),
+            Self::UpTo { most } => write!(f, "a whole number from 0 to {most}"),
+            Self::Commands => f.write_str(
+                "a command, such as npm test, or one for each folder by its name, such as \
+                 {server: cargo test, client: npm test}",
+            ),
             Self::YesOrNo => f.write_str("true or false"),
             Self::Dollars => f.write_str("an amount in dollars, such as 5 or 2.50"),
             Self::Tokens => f.write_str("a number of tokens, such as 2000000"),
@@ -630,6 +776,44 @@ One change for each pull request.
         }
         let error = ProjectFile::parse("Just text.", "x").expect_err("no settings");
         assert_eq!(error.kind, ProjectFileErrorKind::NoSettings);
+    }
+
+    #[test]
+    fn a_check_is_one_command_or_one_for_each_folder() {
+        let read = |check: &str| {
+            let folders = "folders: [~/code/server, ~/code/client, ~/old/client]";
+            ProjectFile::parse(&format!("---\n{folders}\n{check}\n---\n"), "x")
+        };
+        let server = Path::new("~/code/server");
+        let one = read("check: cargo test  # all of it").expect("read");
+        assert_eq!(one.check_in(server), Some("cargo test"));
+        let each = "check:\n  server: cargo test\n  ~/old/client: 'npm test, twice'";
+        let mut each = read(each).expect("read");
+        assert_eq!(each.check_in(server), Some("cargo test"));
+        assert_eq!(each.check_in(Path::new("~/code/client")), None);
+        let old = Path::new("~/old/client");
+        assert_eq!(each.check_in(old), Some("npm test, twice"));
+        (each.check_tries, each.check_minutes) = (Some(0), Some(60));
+        let text = each.to_text().expect("written");
+        assert!(text.contains("\ncheck_tries: 0\n"), "{text}");
+        assert_eq!(ProjectFile::parse(&text, "x"), Ok(each));
+
+        for wrong in [
+            "check: ''",
+            "check: 12",
+            "check: [cargo, test]",
+            "check: {}",
+            "check: {sever: cargo test}",
+            "check: {client: npm test}",
+            "check: {server: a, ~/code/server: b}",
+            "check_tries: 6",
+            "check_minutes: 0",
+        ] {
+            let error = read(wrong).expect_err(wrong).to_string();
+            let name = wrong.split(':').next().unwrap_or_default();
+            let says = format!("line 3: `{name}` takes");
+            assert!(error.starts_with(&says), "{wrong}: {error}");
+        }
     }
 
     #[test]

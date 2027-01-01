@@ -11,6 +11,9 @@
 //! starts nothing else. [`View::errand`](super::view::View::errand) shows
 //! it to everybody. The session goes on at [`ErrandOver`], or when the front
 //! end's actor has stopped. What the errand is, the session never knows.
+//!
+//! One that works with the files the chat works with is sent
+//! [`alone`](Errand::alone): a command that checks them, for instance.
 
 use super::chat::Submitted;
 use super::row::RowId;
@@ -28,6 +31,7 @@ pub struct Errand {
     pub(super) row: RowId,
     pub(super) text: Arc<str>,
     pub(super) front_end: ActorHandle,
+    pub(super) alone: bool,
 }
 
 impl Errand {
@@ -38,7 +42,19 @@ impl Errand {
             row: RowId::new(),
             text: text.into(),
             front_end: front_end.clone(),
+            alone: false,
         }
+    }
+
+    /// Nothing of the chat goes on beside it, and the person can stop it like
+    /// a turn: [`Stop`](super::chat::Stop) sends the front end
+    /// [`StopErrand`]. Until [`ErrandOver`] the chat is busy, so neither
+    /// [`TryAgain`](super::chat::TryAgain) nor [`Clear`](super::chat::Clear)
+    /// does anything.
+    #[must_use]
+    pub const fn alone(mut self) -> Self {
+        self.alone = true;
+        self
     }
 
     /// One that waits already, in a queue that came from [another
@@ -50,6 +66,7 @@ impl Errand {
             row: waiting.id.clone(),
             text: Arc::clone(&waiting.text),
             front_end: front_end.clone(),
+            alone: waiting.alone,
         }
     }
 
@@ -70,14 +87,23 @@ impl Request for Errand {
 /// Meanwhile the session takes [`Clear`](super::chat::Clear) although
 /// messages wait. They go to the chat that begins then.
 /// [`TryAgain`](super::chat::TryAgain) ends the errand and begins the turn
-/// before anything that waits. When the chat closes, it does not wait for
-/// the errand.
+/// before anything that waits. Neither goes for one that is
+/// [`alone`](Errand::alone). When the chat closes, it does not wait for the
+/// errand.
 #[acton_message]
 pub struct YourTurn {
     /// The errand.
     pub row: RowId,
     /// Its text.
     pub text: Arc<str>,
+}
+
+/// From the session to the front end: the person stopped the errand that is
+/// [`alone`](Errand::alone). The session still waits for [`ErrandOver`].
+#[acton_message]
+pub struct StopErrand {
+    /// The errand.
+    pub row: RowId,
 }
 
 /// To the session: the errand is done, and what waits may go.

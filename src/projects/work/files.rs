@@ -15,6 +15,7 @@ use std::time::SystemTime;
 
 use acton_reactive::prelude::*;
 
+use super::check::TaskCheck;
 use super::task::{EndedBy, Task, TaskStage, COORDINATOR};
 use super::TaskError;
 use crate::accounting::{Allowance, SpendCarried};
@@ -196,6 +197,12 @@ pub(super) enum Changed {
     /// It stays broken off.
     PutOff,
     Worktree(WorktreeId),
+    /// This came of checking its work. `said` is the end of its answer, and
+    /// `None` when the agent goes back to work for it.
+    Checked {
+        check: Box<TaskCheck>,
+        said: Option<String>,
+    },
     /// Its chat begins.
     Begins(ConversationId),
     Title(String),
@@ -500,6 +507,10 @@ fn make_change(folder: &Path, number: u32, change: Changed) -> Result<Task, Task
         Changed::Stage(stage) => {
             let still_works = task.stage == stage && stage == TaskStage::Working;
             task.went_on &= still_works;
+            if matches!(stage, TaskStage::Answered { .. }) {
+                // That was of what it had answered before.
+                task.check = None;
+            }
             is_at(&mut task, stage);
             task.ends_as = None;
         }
@@ -518,6 +529,14 @@ fn make_change(folder: &Path, number: u32, change: Changed) -> Result<Task, Task
                 is_at(&mut task, before.stage);
                 task.ended_by = before.ended_by;
                 task.went_on = before.went_on;
+            }
+        }
+        Changed::Checked { check, said } => {
+            task.check = Some(*check);
+            if let Some(said) = said {
+                task.went_on = false;
+                is_at(&mut task, TaskStage::Answered { said });
+                task.ends_as = None;
             }
         }
         Changed::WorksWith(model) => task.worked_with = Some(model),
@@ -574,6 +593,7 @@ pub(super) mod tests {
             spent: SpendCarried::new(),
             made_at: 0,
             stage: TaskStage::Waiting,
+            check: None,
             ends_as: None,
             ended_by: None,
             went_on: false,

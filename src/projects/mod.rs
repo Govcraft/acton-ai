@@ -40,7 +40,7 @@ mod folders;
 mod keeper;
 pub mod work;
 
-pub use file::{ProjectFile, ProjectFileError, ProjectFileErrorKind, ProjectTakes};
+pub use file::{CheckCommands, ProjectFile, ProjectFileError, ProjectFileErrorKind, ProjectTakes};
 pub use folder::{
     own_folder, FoundProject, ProjectChangeError, ProjectList, ProjectProblem, SaveProjectTo,
     WhyNoProject,

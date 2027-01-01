@@ -79,6 +79,7 @@ pub use earlier::{EarlierResults, EvalFolder};
 pub use error::{EvalError, EvalErrorKind, EvalFile};
 pub use evaluation::{Evaluation, EvaluationUsage};
 pub use failure::TrialFailure;
+pub(crate) use grader::{says, Says};
 pub use grader::{Graded, Grader, GraderFailure, Judgement, COULD_NOT_JUDGE, USUAL_LIMIT};
 pub use lineup::{
     Candidate, CandidateFacts, CandidateOver, CandidateResults, CandidateSoFar, CandidateStarted,

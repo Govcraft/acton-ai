@@ -141,11 +141,12 @@ impl View {
     /// [choice](ChatSettings::choosing) waits or [another
     /// model](super::chat::Pause) is about to take over, and when nothing was
     /// asked. An [errand](super::errand) does not count as something that
-    /// runs.
+    /// runs, unless it is [`alone`](RunningErrand::alone).
     #[must_use]
     pub fn retry(&self) -> Option<Retry> {
+        let alone = self.errand.as_ref().is_some_and(|errand| errand.alone);
         let busy = self.turn.is_some() || self.command.is_some() || self.queue.is_paused();
-        if busy || self.settings.choosing || self.going_back || self.closing {
+        if busy || alone || self.settings.choosing || self.going_back || self.closing {
             return None;
         }
         Retry::of(&self.rows)
@@ -387,6 +388,11 @@ pub struct RunningErrand {
     pub text: Arc<str>,
     /// When it began, on the runtime's clock.
     pub since: EventTime,
+    /// Whether nothing of the chat goes on beside it, and the person can stop
+    /// it. See [`Errand::alone`](super::errand::Errand::alone).
+    pub alone: bool,
+    /// The person asked to stop it, and it has not ended yet.
+    pub stopping: bool,
 }
 
 /// The person's own command that runs.

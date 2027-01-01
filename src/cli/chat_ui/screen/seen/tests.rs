@@ -89,6 +89,7 @@ impl Sitting {
                 Effect::Submit(text) if text.starts_with('/') => Event::ErrandSent {
                     row: RowId::new(),
                     text: text.as_str().into(),
+                    alone: false,
                     at: at(),
                 },
                 Effect::Submit(text) => Event::Submitted {
@@ -535,6 +536,7 @@ fn a_command_of_the_chats_own_is_over_before_what_comes_after_it() {
     let _ = chat.rules.apply(Event::ErrandSent {
         row: RowId::new(),
         text: "/again".into(),
+        alone: false,
         at: at(),
     });
     let did = chat.look();

@@ -39,9 +39,9 @@ const YOU_HEAR: &str = "You are told by yourself when it has answered. Don't loo
 const NOT_FINISHED: &str = "NOT_FINISHED";
 
 /// What that is for a model that reads the whole of such a task.
-const NO_RESULT_YET: &str = "Its agent has not answered yet. What is here is how far it is and no \
-                             result, and a check that it runs has not passed until it says so. \
-                             Don't tell the user that this task is done.";
+const NO_RESULT_YET: &str = "It is not over. What is here is how far it is and no result, and a \
+                             check has not passed until that is said. Don't tell the user that \
+                             this task is done.";
 
 /// What it is told where a change is not merged.
 const NOT_IN_THE_FOLDER: &str = "What it changed is in its own copy of the files. The user has \
@@ -694,7 +694,11 @@ fn in_a_line(view: &TaskView) -> Value {
 const fn is_under_way(now: &TaskNow) -> bool {
     matches!(
         now,
-        TaskNow::Queued(_) | TaskNow::Starting | TaskNow::Working | TaskNow::Asks(_)
+        TaskNow::Queued(_)
+            | TaskNow::Starting
+            | TaskNow::Working
+            | TaskNow::Checking
+            | TaskNow::Asks(_)
     )
 }
 
@@ -708,6 +712,7 @@ fn state(view: &TaskView) -> String {
             "at work, and went on by itself after the program ended"
         }
         TaskNow::Starting | TaskNow::Working => "at work",
+        TaskNow::Checking => "has answered, and the project's check of its work runs",
         TaskNow::Asks(_) => "waits for the user, who was asked something",
         TaskNow::Stopping => "is being stopped",
         TaskNow::Elsewhere => "open in another program",
@@ -718,7 +723,15 @@ fn state(view: &TaskView) -> String {
                 TaskStage::Stopped => "stopped".to_string(),
                 TaskStage::BrokenOff => "broken off when the program ended".to_string(),
                 TaskStage::Failed { why } => format!("failed: {why}"),
-                TaskStage::Answered { .. } => "answered".to_string(),
+                TaskStage::Answered { .. } => match &view.task.check {
+                    Some(check) => {
+                        format!(
+                            "answered. The project's check of its work: {}",
+                            check.outcome
+                        )
+                    }
+                    None => "answered".to_string(),
+                },
                 TaskStage::Merged {
                     branch,
                     commit: Some(_),

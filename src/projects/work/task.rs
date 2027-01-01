@@ -6,6 +6,7 @@ use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
 
+use super::check::TaskCheck;
 use crate::accounting::{Allowance, SpendCarried};
 use crate::session::note::AnsweredBy;
 use crate::types::{ConversationId, ProjectTaskId, WorktreeId};
@@ -101,6 +102,10 @@ pub struct Task {
     /// about it again.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub put_off: bool,
+    /// What came of checking its work last. `None` while it was not checked. A
+    /// version that knows nothing of this leaves the task's file as it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check: Option<TaskCheck>,
     /// How far it is once its worktree is gone. The person's decision is
     /// noted here before it is carried out, because the program can be killed
     /// between that and the note that it was.

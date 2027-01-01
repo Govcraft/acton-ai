@@ -10,6 +10,8 @@ use std::sync::Arc;
 use acton_reactive::prelude::*;
 use serde::{Deserialize, Serialize};
 
+use super::CheckOutcome;
+
 /// How the note begins, which is also what it is known by when it is read
 /// back. A saved note stays known only while this stays as it is.
 const OPENING: &str = "News of the project's tasks.";
@@ -74,6 +76,10 @@ pub struct TaskReport {
     /// that and always was.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<ReportedLimit>,
+    /// What came of the project's check of its work, for one that answered.
+    /// `None` when nothing checked it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check: Option<CheckOutcome>,
     /// How far it is.
     #[serde(flatten)]
     pub state: ReportedState,
@@ -288,6 +294,7 @@ mod tests {
             agent: Some("builder".to_string()),
             not_merged: task == 1,
             limit: None,
+            check: (task == 1).then_some(CheckOutcome::Passed),
             state: ReportedState::Answered {
                 said: said.to_string(),
             },

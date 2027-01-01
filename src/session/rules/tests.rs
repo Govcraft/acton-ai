@@ -378,6 +378,7 @@ fn what_is_sent_after_a_failure_is_not_held_while_the_turn_is_saved() {
     let sent = Event::ErrandSent {
         row: row.clone(),
         text: "/login".into(),
+        alone: false,
         at: at(1),
     };
     assert_eq!(rules.apply(sent), []);
@@ -693,6 +694,7 @@ fn what_was_meant_for_another_model_stays_until_it_is_sent() {
         let sent = Event::ErrandSent {
             row: row.clone(),
             text: text.into(),
+            alone: false,
             at: at(6),
         };
         (row, rules.apply(sent))
@@ -1564,4 +1566,40 @@ fn a_turn_shows_that_its_request_or_its_agents_wait_for_room() {
     assert_eq!(shown(&rules).0, Step::Stopping, "it is being stopped now");
     over(&mut rules, &agent);
     assert_eq!(shown(&rules).1, 0);
+}
+
+#[test]
+fn nothing_goes_on_beside_an_errand_that_is_alone() {
+    let mut rules = Rules::default().unstored();
+    let (turn, ..) = asked(&submit(&mut rules, "one").1);
+    let row = RowId::new();
+    let sent = Event::ErrandSent {
+        row: row.clone(),
+        text: "check".into(),
+        alone: true,
+        at: at(1),
+    };
+    assert_eq!(rules.apply(sent), [], "it waits for the turn");
+    let effects = end(&mut rules, &turn, Outcome::answered("1"));
+    assert!(matches!(&effects[..], [Effect::BeginErrand { row: begun, .. }] if *begun == row));
+    assert!(rules.view().errand.is_some_and(|errand| errand.alone));
+
+    // Another turn would work with the same files.
+    assert_eq!(rules.view().retry(), None);
+    let again = Event::Retried {
+        row: RowId::new(),
+        at: at(2),
+    };
+    assert_eq!(rules.apply(again), []);
+    assert_eq!(rules.apply(Event::ClearRequested), [Effect::NotCleared]);
+    assert_eq!(submit(&mut rules, "two").1, []);
+
+    let stop = || Event::StopRequested { row: row.clone() };
+    let stopped = Effect::StopErrand { row: row.clone() };
+    assert_eq!(rules.apply(stop()), [stopped]);
+    assert_eq!(rules.apply(stop()), [], "it is told once");
+    assert!(rules.view().errand.is_some_and(|errand| errand.stopping));
+
+    let over = rules.apply(Event::ErrandOver { row, at: at(3) });
+    assert_eq!(asked(&over).1, "two");
 }

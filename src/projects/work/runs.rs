@@ -9,6 +9,7 @@ use std::time::Duration;
 use acton_reactive::prelude::*;
 use runtime::sync::watch;
 
+use super::check::{times_sent_back, CheckBy, Checks, TaskCheck};
 use super::coordinator::{self, CoordinatorTools};
 use super::earlier::{self, EarlierChange};
 use super::files::{Broke, ChangeTask, Changed, TaskKept};
@@ -39,9 +40,10 @@ use crate::record::{KeepConversation, RecordsConfig, TurnRecords};
 use crate::safe_defaults::SafeStart;
 use crate::session::asked::Presence;
 use crate::session::chat::{Submit, TryAgain, CLOSE_LIMIT};
+use crate::session::errand::{Errand, ErrandOver, StopErrand, YourTurn};
 use crate::session::note::{AnsweredBy, Ending};
 use crate::session::open::{OpenChat, OpenError, OpenErrorKind, OpenedChat};
-use crate::session::row::{Question, Row, RowId, What};
+use crate::session::row::{AskedBy, Question, Row, RowId, What};
 use crate::session::sessions::{OpenSession, Session, Sessions};
 use crate::session::view::{Retry, View};
 use crate::shell::ShellOptions;
@@ -49,7 +51,8 @@ use crate::tell;
 use crate::tools::builtins::BuiltinTools;
 use crate::types::AllowanceId;
 use crate::worktrees::{
-    ListWorktrees, MakeWorktree, NotMade, RestWorktree, UseWorktree, Worktree, WorktreesConfig,
+    ChangePutBack, ListWorktrees, MakeWorktree, NotMade, PutChangeBack, RestWorktree, UseWorktree,
+    Worktree, WorktreesConfig,
 };
 
 /// The most characters of an answer that are kept with the task.
@@ -98,6 +101,10 @@ pub struct WorkConfig {
     pub(super) tasks: PathBuf,
     worktrees: PathBuf,
     pub(super) home: PathBuf,
+    /// Where it is kept what the person answered about commands.
+    pub(super) agreed: Option<PathBuf>,
+    /// The program in whose process a check runs, where it is not this one.
+    pub(super) worker: Option<PathBuf>,
     system: String,
     records: Option<RecordsConfig>,
     instructions: Instructs,
@@ -145,6 +152,8 @@ impl WorkConfig {
             tasks: tasks.into(),
             worktrees: worktrees.into(),
             home: dirs::home_dir().unwrap_or_default(),
+            agreed: None,
+            worker: None,
             system: DEFAULT_SYSTEM_PROMPT.to_string(),
             records: None,
             instructions: Instructs::Nothing,
@@ -158,6 +167,30 @@ impl WorkConfig {
     /// What stands for `~` in the folders of a project.
     pub fn home(mut self, folder: impl Into<PathBuf>) -> Self {
         self.home = folder.into();
+        self
+    }
+
+    /// Keeps in `file` what the person answers about the commands that
+    /// [check](super::TaskCheck) the tasks' work. Programs that share it, as
+    /// with [`shared_file`](crate::agreements::shared_file), ask once.
+    /// Without this nobody can agree to one, and none runs.
+    pub fn agreed_in(mut self, file: impl Into<PathBuf>) -> Self {
+        self.agreed = Some(file.into());
+        self
+    }
+
+    /// Runs the commands that check the tasks' work from `worker`, a program
+    /// whose `main` begins with [`run_if_sandbox_child`]. That one stops the
+    /// command when this program is killed.
+    ///
+    /// Without this it is a second copy of this program, if its own `main`
+    /// does that. If not, and on other systems than Windows, nobody can see
+    /// to it. A command that failed is then not run again
+    /// [without the agent's change](super::Undecided::NotKnownWithout).
+    ///
+    /// [`run_if_sandbox_child`]: crate::tools::sandbox::process::runner::run_if_sandbox_child
+    pub fn checks_run_by(mut self, worker: impl Into<PathBuf>) -> Self {
+        self.worker = Some(worker.into());
         self
     }
 
@@ -383,6 +416,8 @@ pub(super) struct Setup {
     pub(super) project_may: Option<AllowanceId>,
     /// What this run uses, once somebody counts it.
     pub(super) counted: watch::Sender<Option<Counted>>,
+    /// What checks its work, as the project says it now.
+    pub(super) check_by: tokio::sync::watch::Receiver<Option<CheckBy>>,
 }
 
 /// What a run uses, and how much of that is in the task's file.
@@ -462,6 +497,17 @@ impl Request for Say {
 #[acton_message]
 pub(super) struct End {
     pub(super) stage: TaskStage,
+}
+
+/// To a task: the person wants its work checked again.
+#[acton_message]
+pub(super) struct CheckAgain;
+
+/// To itself: this came of the check `row`.
+#[acton_message]
+struct CheckOver {
+    row: RowId,
+    check: TaskCheck,
 }
 
 /// To itself: it is open, or not.
@@ -553,6 +599,18 @@ fn end_of(text: &str) -> String {
     from.map_or(text, |(from, _)| &text[from..]).to_string()
 }
 
+/// A check of the task's work, which is an errand in its chat: nothing else
+/// goes on there meanwhile, and what somebody writes waits.
+#[derive(Debug)]
+struct CheckAtHand {
+    row: RowId,
+    by: CheckBy,
+    /// Says that it is to stop.
+    stops: tokio::sync::watch::Sender<bool>,
+    /// The check, once its turn has come.
+    runs: Option<BackgroundTurn>,
+}
+
 /// Holds one task while it is open.
 #[acton_actor]
 pub(super) struct TaskWork {
@@ -561,6 +619,7 @@ pub(super) struct TaskWork {
     watching: Option<BackgroundTurn>,
     /// What the chat did when it was last looked at.
     known: Option<Pulse>,
+    checking: Option<CheckAtHand>,
     /// Whether it is to stop, and how far the task is then.
     ends: Option<TaskStage>,
     /// Whether it lets go of everything already.
@@ -588,7 +647,10 @@ impl TaskWork {
                 // It started again, and the chat went on meanwhile.
                 watch_chat(actor, None);
                 let me = actor.handle().clone();
-                return Reply::pending(async move { me.send(UsedMore).await });
+                return Reply::pending(async move {
+                    setup.forgets_its_check().await;
+                    me.send(UsedMore).await;
+                });
             }
             let opening = async move {
                 let (result, task) = setup.open().await;
@@ -649,9 +711,20 @@ impl TaskWork {
                 return Reply::ready();
             }
             let has_just_opened = was.is_none();
+            let view = setup.runs.borrow().as_ref().map(|runs| runs.session.view());
+            let stage = view.as_ref().and_then(|view| pulse.stage(view));
+            let has_answered = matches!(stage, Some(TaskStage::Answered { .. }));
+            if has_answered && matches!(was, Some(Pulse::Works | Pulse::Asks(_))) {
+                let _ = asks_to_check(actor, &setup);
+            }
+            let is_checked = has_answered && actor.model.checking.is_some();
+            // It has answered once that is over.
+            let stage = stage.filter(|_| !is_checked);
+            let now = match is_checked {
+                true => TaskNow::Checking,
+                false => pulse.now(),
+            };
             Reply::pending(async move {
-                let view = setup.runs.borrow().as_ref().map(|runs| runs.session.view());
-                let stage = view.as_ref().and_then(|view| pulse.stage(view));
                 let change = stage.map(|stage| match stage {
                     // The chat can't tell how it came to that, and the task
                     // says it.
@@ -674,10 +747,114 @@ impl TaskWork {
                 let is = TaskIs {
                     number: setup.number,
                     run: setup.run,
-                    now: pulse.now(),
+                    now,
                     task,
                 };
                 tell::while_running(&setup.work, is).await;
+            })
+        })
+        .mutate_on::<CheckAgain>(|actor, _| {
+            let Some(setup) = actor.model.setup.clone() else {
+                return Reply::ready();
+            };
+            let rests = matches!(actor.model.known, None | Some(Pulse::Rests(_)));
+            let now = match rests && asks_to_check(actor, &setup) {
+                true => TaskNow::Checking,
+                false => actor.model.known.as_ref().map_or(TaskNow::Open, Pulse::now),
+            };
+            Reply::pending(async move { setup.is(now, None).await })
+        })
+        .mutate_on::<YourTurn>(|actor, ctx| {
+            let row = ctx.message().row.clone();
+            let setup = actor.model.setup.clone();
+            let runs = setup.clone().and_then(|setup| setup.runs.borrow().clone());
+            let (Some(setup), Some(runs)) = (setup, runs) else {
+                return Reply::ready();
+            };
+            let view = runs.session.view();
+            let stage = Pulse::of(&view).stage(&view);
+            let has_answered = matches!(stage, Some(TaskStage::Answered { .. }));
+            let at_hand = actor.model.checking.take();
+            let at_hand = at_hand.filter(|check| has_answered && check.row == row);
+            let Some(mut at_hand) = at_hand else {
+                // What was asked meanwhile got no answer, and there is
+                // nothing to check.
+                return Reply::pending(async move { is_over(&runs.session, row).await });
+            };
+            let check = Checks {
+                setup,
+                runs,
+                by: at_hand.by.clone(),
+                sent_back: times_sent_back(&view),
+                stops: at_hand.stops.subscribe(),
+            };
+            let check = async move {
+                let check = check.check().await;
+                CheckOver { row, check }
+            };
+            at_hand.runs = Some(BackgroundTurn::start(actor.handle(), check));
+            actor.model.checking = Some(at_hand);
+            Reply::ready()
+        })
+        .mutate_on::<StopErrand>(|actor, ctx| {
+            let at_hand = actor.model.checking.as_ref();
+            if let Some(check) = at_hand.filter(|check| check.row == ctx.message().row) {
+                check.stops.send_replace(true);
+            }
+            Reply::ready()
+        })
+        .mutate_on::<CheckOver>(|actor, ctx| {
+            let CheckOver { row, check } = ctx.message().clone();
+            let ours = |at_hand: &mut CheckAtHand| at_hand.row == row;
+            let (Some(at_hand), Some(setup)) = (
+                actor.model.checking.take_if(ours),
+                actor.model.setup.clone(),
+            ) else {
+                return Reply::ready();
+            };
+            let Some(runs) = setup.runs.borrow().clone() else {
+                return Reply::ready();
+            };
+            let ends = actor.model.ends.take();
+            let may_go_back = ends.is_none() && check.sent_back < at_hand.by.tries;
+            let tells = check.sends_back().filter(|_| may_go_back);
+            let me = actor.handle().clone();
+            Reply::pending(async move {
+                let view = runs.session.view();
+                let mut goes_back = false;
+                if let Some(words) = tells {
+                    let words = Question::of_their_check(words);
+                    goes_back = match send(&runs.session, words).await {
+                        Ok(()) => true,
+                        Err(why) => {
+                            tracing::warn!(%why, "an agent does not hear of a failed check");
+                            false
+                        }
+                    };
+                }
+                let said = match Pulse::of(&view).stage(&view) {
+                    Some(TaskStage::Answered { said }) if !goes_back => Some(said),
+                    _ => None,
+                };
+                // It is checked again when the person comes back.
+                let is_left = ends == Some(TaskStage::BrokenOff);
+                let change = match is_left {
+                    true => Changed::Nothing,
+                    false => Changed::Checked {
+                        check: Box::new(check),
+                        said,
+                    },
+                };
+                let task = setup.keep(change).await.ok();
+                is_over(&runs.session, row).await;
+                let now = match goes_back {
+                    true => TaskNow::Working,
+                    false => TaskNow::Open,
+                };
+                setup.is(now, task).await;
+                if let Some(stage) = ends {
+                    me.send(End { stage }).await;
+                }
             })
         })
         .mutate_on::<UsedMore>(|actor, _| {
@@ -727,6 +904,21 @@ impl TaskWork {
                 actor.model.ends = Some(stage);
                 return Reply::ready();
             };
+            if let Some(check) = &actor.model.checking {
+                // It puts the files back that it took away, and is over then.
+                let waits = check.runs.is_none().then(|| CheckOver {
+                    row: check.row.clone(),
+                    check: TaskCheck::stopped(&check.by.command),
+                });
+                check.stops.send_replace(true);
+                actor.model.ends = Some(stage);
+                let me = actor.handle().clone();
+                return Reply::pending(async move {
+                    if let Some(over) = waits {
+                        me.send(over).await;
+                    }
+                });
+            }
             actor.model.lets_go = true;
             actor.model.watching = None;
             actor.model.counting = None;
@@ -772,6 +964,49 @@ fn watch_chat(actor: &mut Running, known: Option<Pulse>) {
     actor.model.watching = Some(BackgroundTurn::start(actor.handle(), changed));
 }
 
+/// Has the chat leave room for a check of the work, when there is a command
+/// for that and none is at hand. Says whether one is then.
+fn asks_to_check(actor: &mut Running, setup: &Arc<Setup>) -> bool {
+    if actor.model.checking.is_some() {
+        return true;
+    }
+    let by = setup.check_by.borrow().clone();
+    let runs = setup.runs.borrow().clone();
+    let (Some(by), Some(runs)) = (by, runs) else {
+        return false;
+    };
+    let me = actor.handle().clone();
+    let errand = Errand::new(format!("check: {}", by.command), &me).alone();
+    let over = CheckOver {
+        row: errand.row().clone(),
+        check: TaskCheck::stopped(&by.command),
+    };
+    actor.model.checking = Some(CheckAtHand {
+        row: errand.row().clone(),
+        by,
+        stops: tokio::sync::watch::Sender::new(false),
+        runs: None,
+    });
+    actor.handle().tracker().spawn(async move {
+        let sent = match runs.session.running().await {
+            Some(chat) => chat.ask(errand).await.ok(),
+            None => None,
+        };
+        if sent.is_none_or(|sent| sent.refused.is_some()) {
+            // The chat closes.
+            tell::while_running(&me, over).await;
+        }
+    });
+    true
+}
+
+/// Has the chat go on after the errand `row`.
+async fn is_over(session: &Session, row: RowId) {
+    if let Some(chat) = session.running().await {
+        chat.send(ErrandOver { row }).await;
+    }
+}
+
 /// Waits until the task uses something more. What it uses now is told after
 /// this, so nothing is missed in between.
 fn watch_spend(actor: &mut Running, setup: &Setup) {
@@ -795,8 +1030,12 @@ fn both_of(task: &str, then: &str) -> String {
 }
 
 async fn say(session: &Session, words: &str) -> Result<(), TaskError> {
+    send(session, Question::new(words)).await
+}
+
+async fn send(session: &Session, said: Question) -> Result<(), TaskError> {
     let chat = session.running().await.ok_or(TaskError::Stopping)?;
-    let said = chat.ask(Submit::new(Question::new(words))).await;
+    let said = chat.ask(Submit::new(said)).await;
     let not_said = |why: String| TaskError::NotSaid { why };
     let said = said.map_err(|error| not_said(error.to_string()))?;
     match said.refused {
@@ -886,8 +1125,9 @@ impl Setup {
                     return Err(not_started("its chat did not take it up"));
                 }
             }
-            // It was answered, and the program ended before that was noted.
-            Some(_) => {}
+            // It was answered, and the program ended before that was noted,
+            // or before the answer was checked.
+            Some(_) => *task = self.keep(works).await?,
             // The program ended before the chat had the message.
             None => {
                 *task = self.keep(works).await?;
@@ -901,7 +1141,9 @@ impl Setup {
     async fn said_later(&self, first: &str, view: &View) -> Vec<String> {
         let secrets = self.how.ai.secrets().await;
         let mut asked = view.rows.iter().filter_map(|row| match &row.what {
-            What::Question(question) => Some(question.text.trim()),
+            What::Question(question) if question.by == AskedBy::ThePerson => {
+                Some(question.text.trim())
+            }
             _ => None,
         });
         // The first one can have both, see `both_of`.
@@ -915,6 +1157,43 @@ impl Setup {
             cleaned.unwrap_or_else(|| text.to_string())
         });
         later.collect()
+    }
+
+    /// Tells the project's actor what the task does.
+    async fn is(&self, now: TaskNow, task: Option<Task>) {
+        let is = TaskIs {
+            number: self.number,
+            run: self.run,
+            now,
+            task,
+        };
+        tell::while_running(&self.work, is).await;
+    }
+
+    /// The task as its file says.
+    pub(super) async fn task(&self) -> Result<Task, TaskError> {
+        self.keep(Changed::Nothing).await
+    }
+
+    /// After this actor started again: what it checked is not known any more.
+    async fn forgets_its_check(&self) {
+        let runs = self.runs.borrow().clone();
+        let errand = runs.as_ref().and_then(|runs| runs.session.view().errand);
+        let (Some(runs), Some(errand)) = (runs, errand) else {
+            return;
+        };
+        let worktree = self.task().await.ok().and_then(|task| task.worktree);
+        if let Some(worktree) = worktree.filter(|_| !self.in_folder) {
+            let put = PutChangeBack { worktree };
+            match self.worktrees.ask_with_timeout(put, GIT_LIMIT).await {
+                Ok(ChangePutBack { result: Ok(_) }) => {}
+                Ok(ChangePutBack { result: Err(why) }) => {
+                    tracing::warn!(%why, "a task's files are not back in its worktree");
+                }
+                Err(error) => tracing::warn!(%error, "nobody puts a task's files back"),
+            }
+        }
+        is_over(&runs.session, errand.row).await;
     }
 
     async fn keep(&self, change: Changed) -> Result<Task, TaskError> {

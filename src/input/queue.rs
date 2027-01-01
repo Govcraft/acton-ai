@@ -41,6 +41,8 @@ pub struct Waiting<I = MessageId> {
     /// Whether the front end does it, and it is not for the model. See
     /// [`Errand`](crate::session::errand::Errand).
     pub errand: bool,
+    /// Whether nothing of the chat goes on beside that.
+    pub(crate) alone: bool,
 }
 
 impl<I> Waiting<I> {
@@ -55,6 +57,7 @@ impl<I> Waiting<I> {
             skill: None,
             goes: Goes::default(),
             errand: false,
+            alone: false,
         }
     }
 
@@ -81,6 +84,13 @@ impl<I> Waiting<I> {
             goes: Goes::AfterTheTurn,
             ..self
         }
+    }
+
+    /// The same, and nothing of the chat goes on beside it.
+    #[must_use]
+    pub(crate) const fn alone(mut self, alone: bool) -> Self {
+        self.alone = alone;
+        self
     }
 
     /// The same message, going when `goes` says.

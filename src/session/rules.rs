@@ -173,6 +173,8 @@ pub enum Event {
         row: RowId,
         /// What the queue shows.
         text: Arc<str>,
+        /// Whether nothing of the chat goes on beside it.
+        alone: bool,
         /// When.
         at: EventTime,
     },
@@ -469,6 +471,12 @@ pub enum Effect {
         row: RowId,
         /// Its text.
         text: Arc<str>,
+    },
+    /// Tell the front end that the person stopped its errand. Its end follows
+    /// as [`Event::ErrandOver`].
+    StopErrand {
+        /// The errand.
+        row: RowId,
     },
     /// Stop that command. Its end follows as [`Event::CommandEnded`].
     StopCommand {
@@ -1082,7 +1090,12 @@ impl Rules {
             Event::TakenBack { row } => {
                 self.queue.take_back(&row);
             }
-            Event::ErrandSent { row, text, at } => return self.errand_sent(row, text, at),
+            Event::ErrandSent {
+                row,
+                text,
+                alone,
+                at,
+            } => return self.errand_sent(Waiting::new(row, text).as_errand().alone(alone), at),
             Event::ErrandOver { row, at } => {
                 let ours = |running: &mut Running| matches!(running, Running::Errand(errand) if errand.row == row);
                 if self.running.take_if(ours).is_some() {
@@ -1433,7 +1446,8 @@ impl Rules {
     }
 
     /// Takes what a front end wants to do when its turn comes.
-    fn errand_sent(&mut self, row: RowId, text: Arc<str>, at: EventTime) -> Vec<Effect> {
+    fn errand_sent(&mut self, errand: Waiting<RowId>, at: EventTime) -> Vec<Effect> {
+        let row = errand.id.clone();
         let stands = |waiting: &Waiting<RowId>| waiting.errand && waiting.id == row;
         let because = if self.closing != Closing::Open {
             Refusal::Closing
@@ -1444,19 +1458,22 @@ impl Rules {
         } else {
             let behind = self.has_nobody_to_ask() && !self.queue.is_empty();
             if self.is_busy() || self.queue.is_paused() || behind {
-                self.queue.push(Waiting::new(row, text).as_errand());
+                self.queue.push(errand);
                 return Vec::new();
             }
-            return self.begin_errand(row, text, at);
+            return self.begin_errand(errand, at);
         };
         vec![Effect::Refused { row, because }]
     }
 
-    fn begin_errand(&mut self, row: RowId, text: Arc<str>, at: EventTime) -> Vec<Effect> {
+    fn begin_errand(&mut self, errand: Waiting<RowId>, at: EventTime) -> Vec<Effect> {
+        let (row, text) = (errand.id, errand.text);
         self.running = Some(Running::Errand(RunningErrand {
             row: row.clone(),
             text: Arc::clone(&text),
             since: at,
+            alone: errand.alone,
+            stopping: false,
         }));
         vec![Effect::BeginErrand { row, text }]
     }
@@ -1467,9 +1484,10 @@ impl Rules {
     }
 
     /// Whether nothing runs but an errand, which may do more than the person
-    /// can at any time.
+    /// can at any time. One that is alone is no such errand.
     pub(super) const fn is_on_an_errand(&self) -> bool {
-        matches!(self.running, Some(Running::Errand(_))) && self.saving.is_none()
+        matches!(&self.running, Some(Running::Errand(errand)) if !errand.alone)
+            && self.saving.is_none()
     }
 
     /// The command in what the person wrote, when it is one.
@@ -1585,6 +1603,13 @@ impl Rules {
                 vec![Effect::StopCommand {
                     row: command.row.clone(),
                 }]
+            }
+            Some(Running::Errand(errand))
+                if meant(&errand.row) && errand.alone && !errand.stopping =>
+            {
+                errand.stopping = true;
+                let row = errand.row.clone();
+                vec![Effect::StopErrand { row }]
             }
             _ => Vec::new(),
         }
@@ -1717,7 +1742,7 @@ impl Rules {
     fn send_waiting(&mut self, next: Option<Waiting<RowId>>, at: EventTime) -> Vec<Effect> {
         next.map_or_else(Vec::new, |next| {
             if next.errand {
-                return self.begin_errand(next.id, next.text, at);
+                return self.begin_errand(next, at);
             }
             self.send(next.id.clone(), next.into(), at)
         })

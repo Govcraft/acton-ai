@@ -29,6 +29,27 @@ pub const USUAL_LIMIT: Duration = Duration::from_secs(120);
 /// such command.
 const NOT_RUN: [i32; 2] = [126, 127];
 
+/// What a command that judges something says by its exit code.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Says {
+    Passed,
+    Failed,
+    /// The shell could not run it.
+    NotRun,
+    /// It could not judge.
+    CanNotTell,
+}
+
+/// What such a command says with `code`.
+pub(crate) fn says(code: i32) -> Says {
+    match code {
+        0 => Says::Passed,
+        COULD_NOT_JUDGE => Says::CanNotTell,
+        code if NOT_RUN.contains(&code) => Says::NotRun,
+        _ => Says::Failed,
+    }
+}
+
 /// The most characters kept of what a grader's command said.
 const MOST_SAID: usize = 300;
 
@@ -187,7 +208,7 @@ impl GraderFailure {
     /// which it was.
     pub(super) fn if_it_is_broken(&self) -> Option<String> {
         match self {
-            Self::Exited { code, said } if NOT_RUN.contains(code) => Some(match said {
+            Self::Exited { code, said } if says(*code) == Says::NotRun => Some(match said {
                 Some(said) => format!("the grader could not be run: {said}"),
                 None => format!("the grader could not be run: exit code {code}"),
             }),
@@ -401,13 +422,16 @@ fn message_of(panic: &(dyn Any + Send)) -> Option<String> {
 }
 
 fn judgement(status: ExitStatus, said: Option<String>) -> Judgement {
-    match status.code() {
-        Some(0) => Judgement::Passed,
-        Some(COULD_NOT_JUDGE) => Judgement::could_not_judge(
-            said.unwrap_or_else(|| format!("it ended with exit code {COULD_NOT_JUDGE}")),
+    let Some(code) = status.code() else {
+        return Judgement::Failed(GraderFailure::Signalled { said });
+    };
+    match says(code) {
+        Says::Passed => Judgement::Passed,
+        Says::CanNotTell => Judgement::could_not_judge(
+            said.unwrap_or_else(|| format!("it ended with exit code {code}")),
         ),
-        Some(code) => Judgement::Failed(GraderFailure::Exited { code, said }),
-        None => Judgement::Failed(GraderFailure::Signalled { said }),
+        // Whether it is broken shows once it did so for every answer.
+        Says::Failed | Says::NotRun => Judgement::Failed(GraderFailure::Exited { code, said }),
     }
 }
 

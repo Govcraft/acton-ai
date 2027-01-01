@@ -69,7 +69,7 @@
 //! let tools = BuiltinTools::available();
 //! ```
 
-mod bash;
+pub(super) mod bash;
 mod calculate;
 mod edit_feedback;
 mod edit_file;

@@ -34,7 +34,8 @@ pub const PATIENCE: Duration = Duration::from_secs(30);
 
 /// Does what the last thing it was told says: `write FILE TEXT`,
 /// `run COMMAND`, `thrice COMMAND`, `count ROUNDS`, `spend TOKENS`, `wait`, `call TOOL {ARGUMENTS}`, `held WORDS`,
-/// or anything to say yes to.
+/// or anything to say yes to. When a check failed, it does what that printed
+/// after `do: `.
 #[derive(Debug)]
 pub struct Model {
     /// The system prompt and the tools of each request.
@@ -101,7 +102,12 @@ impl LLMClient for Model {
             .rposition(|message| message.role == MessageRole::User);
         let told = told.expect("it is told something");
         let text = messages[told].text();
-        let words = text.lines().last().unwrap_or_default().trim();
+        let mut words = text.lines().last().unwrap_or_default().trim();
+        if text.contains("[The project's check") {
+            // It does what the command printed.
+            let printed = text.lines().find_map(|line| line.strip_prefix("do: "));
+            words = printed.unwrap_or("nothing");
+        }
         let mut came = messages[told..].iter();
         // By its last call: a long turn drops its first ones.
         let mut called = came.clone().rev().filter_map(|one| one.tool_calls.as_ref());
@@ -178,7 +184,9 @@ impl LLMClient for Model {
 
 /// What a person has on their machine, whichever program runs.
 pub struct Machine {
-    pub dir: tempfile::TempDir,
+    dir: PathBuf,
+    /// Takes the folder away at the end, unless another program made it.
+    _made: Option<tempfile::TempDir>,
     pub model: Arc<Model>,
     /// Has who looks for the agents wait.
     pub slow: Option<Arc<Slow>>,
@@ -272,20 +280,28 @@ impl Machine {
     }
 
     pub fn without_git() -> Self {
-        let this = Self {
-            dir: tempfile::tempdir().expect("a folder"),
-            model: Arc::default(),
-            slow: None,
-            rounds: None,
-            near: "near-model",
-        };
+        let made = tempfile::tempdir().expect("a folder");
+        let mut this = Self::over(made.path().to_path_buf());
+        this._made = Some(made);
         std::fs::create_dir(this.shop()).expect("made");
         std::fs::write(this.shop().join("shop.txt"), "tea\n").expect("written");
         this
     }
 
+    /// With what another program has in `dir`.
+    pub fn over(dir: PathBuf) -> Self {
+        Self {
+            dir,
+            _made: None,
+            model: Arc::default(),
+            slow: None,
+            rounds: None,
+            near: "near-model",
+        }
+    }
+
     pub fn root(&self) -> PathBuf {
-        dunce::canonicalize(self.dir.path()).expect("it is there")
+        dunce::canonicalize(&self.dir).expect("it is there")
     }
 
     pub fn shop(&self) -> PathBuf {

@@ -20,7 +20,7 @@ use super::beside::{self, Beside};
 use super::broke_off::Unfinished;
 use super::choices::{self, Choices};
 use super::companions::{About, Companions, FilesAsked, Prepared};
-use super::errand::{Errand, ErrandOver, YourTurn};
+use super::errand::{Errand, ErrandOver, StopErrand, YourTurn};
 use super::ledger::{self, is_missing, Held, Ledger, NotKept, Place};
 use super::next;
 use super::note::{self, AnsweredBy, Receipt, Returned, Sent};
@@ -655,7 +655,7 @@ pub(super) struct Carried {
     /// Whether nothing of the turn that runs does, although its end is not
     /// heard yet.
     settled: bool,
-    /// Who does the errands that wait.
+    /// Who does the errands that wait, and the one at hand.
     errands: HashMap<RowId, ActorHandle>,
     /// Whether the turn that runs is recorded.
     recorded: bool,
@@ -1000,6 +1000,7 @@ fn from_a_front_end(chat: &mut ManagedActor<Idle, ChatSession>) {
         let sent = |at| Event::ErrandSent {
             row: errand.row,
             text: errand.text,
+            alone: errand.alone,
             at,
         };
         let (mut doing, heard) = apply(actor, sent);
@@ -1012,6 +1013,7 @@ fn from_a_front_end(chat: &mut ManagedActor<Idle, ChatSession>) {
     });
     chat.mutate_on::<ErrandOver>(|actor, ctx| {
         let row = ctx.message().row.clone();
+        actor.model.carried.errands.remove(&row);
         apply(actor, |at| Event::ErrandOver { row, at }).0.all()
     });
     chat.mutate_on::<Stop>(|actor, ctx| {
@@ -1631,6 +1633,11 @@ fn carry_out(actor: &mut Chat, effects: Vec<Effect>, doing: &mut Doing) -> Answe
             }
             Effect::RunCommand { row, command } => run(actor, &row, &command, doing),
             Effect::BeginErrand { row, text } => begin_errand(actor, row, text, doing),
+            Effect::StopErrand { row } => {
+                if let Some(front_end) = actor.model.carried.errands.get(&row).cloned() {
+                    doing.then(async move { front_end.send(StopErrand { row }).await });
+                }
+            }
             Effect::StopCommand { .. } => stop_command(&actor.model, doing),
             Effect::Save { row } => save(actor, row),
             Effect::Clear => {
@@ -1874,7 +1881,7 @@ fn records_over(actor: &mut Chat, which: impl Fn(&TurnOver) -> bool, doing: &mut
 /// Has the front end do its errand, and waits for that no longer than its
 /// actor runs.
 fn begin_errand(actor: &mut Chat, row: RowId, text: Arc<str>, doing: &mut Doing) {
-    let front_end = actor.model.carried.errands.remove(&row);
+    let front_end = actor.model.carried.errands.get(&row).cloned();
     let over = ErrandOver { row: row.clone() };
     let watched = front_end.clone();
     let gone = async move {
@@ -2170,6 +2177,7 @@ fn interrupt(actor: &mut Chat) -> Doing {
     } else if let Some(errand) = view.errand {
         // Its front end may have said that it is done, and not be heard.
         let row = errand.row;
+        actor.model.carried.errands.remove(&row);
         doing.extend(apply(actor, |at| Event::ErrandOver { row, at }).0);
     }
     doing

@@ -60,6 +60,7 @@
 //! ```
 
 pub mod builtins;
+pub(crate) mod check;
 pub mod definition;
 pub mod error;
 pub mod output;
