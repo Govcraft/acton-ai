@@ -8,8 +8,8 @@ use std::time::Duration;
 use acton_ai::approval::desk::Answer;
 use acton_ai::prelude::*;
 use acton_ai::projects::work::{
-    EndedBy, EnterProject, LeaveProject, ProjectView, PutOffTasks, QueuedFor, StartTask, Task,
-    TaskError, TaskNow, TaskStage, TaskView, WhyNot,
+    EndedBy, EnterProject, LeaveProject, ProjectView, PutOffTasks, QueuedFor, Settle, StartTask,
+    Task, TaskError, TaskNow, TaskStage, TaskView, WhyNot,
 };
 use acton_ai::session::asked::AnswerCall;
 
@@ -270,14 +270,19 @@ async fn another_model_takes_over_only_on_the_persons_word() {
     };
     assert_eq!(waiting(&view), [(one, WhyNot::Trouble(Box::new(why)))]);
     app.starts(one).await.expect("it goes on");
-    // The question went with the program, and the command did not run.
-    let task = app.answered(one).await;
-    let TaskStage::Answered { said } = &task.stage else {
-        panic!("{:?}", task.stage);
+    // The question went with the program, and the command did not run. What
+    // the model hears depends on how much the chat had noted by then: if
+    // nothing of the call, it makes it once more and the person is asked anew.
+    let went_on = |view: &ProjectView| {
+        let has_answered = |one: &TaskView| matches!(one.task.stage, TaskStage::Answered { .. });
+        asks(view) || view.task(one).is_some_and(has_answered)
     };
-    // That depends on whether the chat had noted the question by then.
-    let may_have_run = said.contains("most likely did not run") || said.contains("partly run");
-    assert!(may_have_run, "{said}");
+    let view = app.once(went_on).await;
+    let task = &view.task(one).expect("it is there").task;
+    if let TaskStage::Answered { said } = &task.stage {
+        let may_have_run = said.contains("most likely did not run") || said.contains("partly run");
+        assert!(may_have_run, "{said}");
+    }
     app.ends().await;
 }
 
@@ -328,5 +333,33 @@ async fn without_a_worktree_the_agent_hears_that_files_may_have_changed() {
     let asked = machine.model.asked.lock().expect("a lock").clone();
     let says = |at: usize| asked[at].0.contains("may have changed files since");
     assert_eq!((says(0), says(asked.len() - 1)), (false, true));
+    app.ends().await;
+}
+
+#[tokio::test]
+async fn what_another_program_did_is_seen_without_a_look() {
+    let machine = Machine::new();
+    let app = machine.app(|_| {}).await;
+    app.hands_out("write milk.txt fresh").await;
+    app.answered(1).await;
+    app.stop(1).await.expect("it is at rest");
+    app.enters().await;
+
+    let other = machine.app(|_| {}).await;
+    other.hands_out("hello").await;
+    other.answered(2).await;
+    let change = other.change(1).await.expect("read").id.clone();
+    let change = Some(change);
+    let thrown = other.settle(1, Settle::ThrowAway { change }).await;
+    thrown.expect("it is gone");
+    // Nobody asks the first one to look again.
+    let view = app
+        .once(|view| {
+            let gone = view.task(1).map(|one| &one.task.stage) == Some(&TaskStage::ThrownAway);
+            gone && view.task(2).is_some()
+        })
+        .await;
+    assert_eq!(view.task(2).expect("there").task.title, "hello");
+    other.ends().await;
     app.ends().await;
 }

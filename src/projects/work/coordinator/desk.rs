@@ -6,6 +6,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use acton_reactive::prelude::*;
 use futures::future::join_all;
@@ -33,10 +34,26 @@ pub(in crate::projects::work) const MOST_OF_A_CHANGE: usize = 24_000;
 const YOU_HEAR: &str = "You are told by yourself when it has answered. Don't look for it until \
                         then: do something else, or end your turn.";
 
+/// What stands first in what is said of a task that has not answered. Keys are
+/// written in the order of their letters, and capitals come before the rest.
+const NOT_FINISHED: &str = "NOT_FINISHED";
+
+/// What that is for a model that reads the whole of such a task.
+const NO_RESULT_YET: &str = "Its agent has not answered yet. What is here is how far it is and no \
+                             result, and a check that it runs has not passed until it says so. \
+                             Don't tell the user that this task is done.";
+
 /// What it is told where a change is not merged.
 const NOT_IN_THE_FOLDER: &str = "What it changed is in its own copy of the files. The user has \
                                  not merged it, so it is not in the project's folder: \
                                  `read_file` doesn't show it there, and no other task sees it.";
+
+/// What `can_merge` says of a change, for a model that would call it ready.
+const CAN_MERGE_MEANS: &str = "Whether the user could merge the task's change as their branch is \
+                               now. Don't call one ready where this is not true: tell them why.";
+
+/// How long a list waits for the looks at the changes in it.
+const LIST_LIMIT: Duration = Duration::from_secs(10);
 
 /// What the coordinator can have done.
 #[derive(Clone, Debug)]
@@ -169,7 +186,12 @@ impl Way {
                         says["folder"] = json!(task.task.folder);
                     }
                 }
+                self.say_what_can_be_merged(&view, &mut tasks).await;
+                let has_changes = tasks.iter().any(|says| says.get("can_merge").is_some());
                 let mut says = json!({ "tasks": tasks, "spent": spent(&view.spending) });
+                if has_changes {
+                    says["can_merge_means"] = json!(CAN_MERGE_MEANS);
+                }
                 if view.tasks.iter().any(|one| one.task.is_unmerged()) {
                     says["not_merged_means"] = json!(
                         "The task works in a copy of the files. What it changed there is not in \
@@ -221,6 +243,27 @@ impl Way {
         let view = watching.map_err(|error| error.to_string())?.view;
         let view = view.borrow().clone();
         Ok(view)
+    }
+
+    /// Adds to what is said of each task that has answered whether its change
+    /// can be merged. `tasks` are those of `view`, in the same order.
+    async fn say_what_can_be_merged(&self, view: &ProjectView, tasks: &mut [Value]) {
+        let looks = view.tasks.iter().zip(tasks).map(|(one, says)| async move {
+            let has_answered = matches!(one.task.stage, TaskStage::Answered { .. })
+                && matches!(one.now, TaskNow::AtRest | TaskNow::Open);
+            if !has_answered || !one.task.is_unmerged() {
+                return;
+            }
+            let number = one.task.number;
+            let look = self
+                .work
+                .ask_with_timeout(LookAtTask { number }, LIST_LIMIT);
+            match look.await.map(|looked| looked.result) {
+                Ok(Ok(change)) => say_if_it_merges(&change, says),
+                Ok(Err(_)) | Err(_) => says["can_merge"] = json!("not known"),
+            }
+        });
+        join_all(looks).await;
     }
 
     /// What it is told in place of a start that did not say which files the
@@ -452,7 +495,9 @@ impl Way {
             TaskStage::Failed { why } => says["failed"] = json!(why),
             _ => {}
         }
-        if is_under_way(&task.now) {
+        let is_under_way = is_under_way(&task.now);
+        if is_under_way {
+            says[NOT_FINISHED] = json!(format!("{}. {NO_RESULT_YET}", state(task)));
             says["news"] = json!(YOU_HEAR);
         }
         let has_files = task.task.worktree.is_some() && !task.task.stage.is_over();
@@ -476,14 +521,20 @@ impl Way {
         if !task.task.writes {
             return Ok(says);
         }
+        let (files, text) = match is_under_way {
+            true => ("files_so_far", "change_so_far"),
+            false => {
+                say_if_it_merges(&change, &mut says);
+                ("files", "change")
+            }
+        };
         if change.files.is_empty() {
-            says["not_merged"] = json!(false);
-            says["change"] = json!("It has changed no files.");
+            says[text] = json!("It has changed no files.");
             return Ok(says);
         }
         says["where"] = json!(NOT_IN_THE_FOLDER);
-        says["files"] = files_of(&change.files);
-        says["change"] = json!(self.text_of(number, &change).await);
+        says[files] = files_of(&change.files);
+        says[text] = json!(self.text_of(number, &change).await);
         Ok(says)
     }
 
@@ -522,6 +573,18 @@ impl Way {
             }
         }
         text
+    }
+}
+
+/// Says whether the user could merge a change now, and if not, why.
+fn say_if_it_merges(change: &Change, says: &mut Value) {
+    if change.files.is_empty() {
+        says["not_merged"] = json!(false);
+        return;
+    }
+    says["can_merge"] = json!(change.fits.is_ok());
+    if let Err(why) = &change.fits {
+        says["can_not_merge_because"] = json!(why.to_string());
     }
 }
 
@@ -620,6 +683,9 @@ fn in_a_line(view: &TaskView) -> Value {
     });
     if let Some(from) = view.task.from_task {
         says["from_task"] = json!(from);
+    }
+    if is_under_way(&view.now) {
+        says[NOT_FINISHED] = says["state"].clone();
     }
     says
 }

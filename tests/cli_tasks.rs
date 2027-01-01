@@ -159,6 +159,13 @@ async fn work_is_handed_out_told_more_and_merged() {
     // Nobody is there to say yes to a command.
     let more = place.run(&["task", "say", "1", "Test it."]).await;
     assert!(more.contains("I could not run it."), "{more}");
+    for said in [
+        "1 call was refused, because nobody could be asked here: bash.",
+        "task open 1` asks you",
+        "--approval auto",
+    ] {
+        assert!(more.contains(said), "{said}: {more}");
+    }
     let requests = server.requests();
     let told = mock_llm::tool_results(&requests[3]);
     assert!(

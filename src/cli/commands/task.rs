@@ -17,8 +17,8 @@ use serde_json::{json, Value};
 
 pub(super) use self::typed::does;
 use self::words::{
-    after, amount, began, changed, diff_line, kept_by, left, listed, not_done, not_fitting, row,
-    settled, shown,
+    after, amount, began, changed, diff_line, kept_by, left, listed, nobody_allowed, not_done,
+    not_fitting, row, settled, shown,
 };
 use super::chat::{answer_in, until_answered, Arriving};
 use crate::accounting::{dollars_to_microusd, Allowance};
@@ -750,12 +750,18 @@ impl Command<'_> {
             true => self.desk.ask(LookAtTask { number }).await?.result.ok(),
             false => None,
         };
+        let refused = response.tool_calls.iter();
+        let refused: Vec<_> = refused
+            .filter(|call| call.had_nobody_to_ask())
+            .map(|call| call.name.as_str())
+            .collect();
         if self.output.mode() == OutputMode::Json {
             self.output.write_json(&Answered {
                 metadata: ResponseMetadata::from(response),
                 project: &self.desk.project.key,
                 task: number,
                 text: &response.text,
+                refused: refused.len(),
                 change: change.as_deref().map(told_change),
             })?;
             return Ok(());
@@ -766,6 +772,9 @@ impl Command<'_> {
                 self.output.say_if_cut_off(response)?;
             }
             _ => self.output.write_answer(response)?,
+        }
+        if let Some(said) = nobody_allowed(number, &refused) {
+            self.aside(&said)?;
         }
         if let Some(change) = change {
             self.about_the_change(number, &change)?;
@@ -830,8 +839,16 @@ struct Answered<'a> {
     project: &'a str,
     task: u32,
     text: &'a str,
+    /// How many calls were refused because nobody could be asked.
+    #[serde(skip_serializing_if = "is_none")]
+    refused: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     change: Option<Value>,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde passes it so
+const fn is_none(count: &usize) -> bool {
+    *count == 0
 }
 
 /// A task as `--json` prints it.

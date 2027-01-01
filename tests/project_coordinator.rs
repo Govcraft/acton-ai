@@ -207,10 +207,7 @@ async fn it_starts_a_task_and_reads_it_and_can_do_nothing_more() {
     let task = app.answered(2).await;
     assert_eq!((task.budget, task.by), (None, HandedOutBy::TheCoordinator));
     assert_eq!(task.title, "Add green tea.");
-    assert_eq!(
-        task.commit_message(),
-        "Add green tea.\n\nwrite tea.txt green"
-    );
+    assert_eq!(task.commit_message(), "Add green tea.");
 
     // Once the person has merged it, it is in the folder.
     let change = app.change(1).await.expect("it is read");
@@ -224,6 +221,80 @@ async fn it_starts_a_task_and_reads_it_and_can_do_nothing_more() {
     let read = lead.calls("read_task", json!({ "task": 1 })).await;
     for part in ["merged into main", r#""not_merged":false"#] {
         assert!(read.contains(part), "{part}: {read}");
+    }
+    app.ends().await;
+}
+
+/// A model took what an agent had so far for its result, and told the person
+/// that the task was done.
+#[tokio::test]
+async fn it_reads_first_that_a_task_is_still_at_work() {
+    let machine = Machine::new();
+    let app = machine
+        .app(|project| project.budget = tokens(1_000_000))
+        .await;
+    let lead = Lead::of(&app).await;
+    lead.starts("builder", "write milk.txt fresh").await;
+    app.answered(1).await;
+    app.follow_up(1, "held sugar").await.expect("told");
+    app.once(|view| view.task(1).is_some_and(|one| one.now == TaskNow::Working))
+        .await;
+    let read = lead.calls("read_task", json!({ "task": 1 })).await;
+    assert!(
+        read.contains(r#"{"NOT_FINISHED":"at work. Its agent has not answered yet."#),
+        "{read}"
+    );
+    for part in [r#""files_so_far":["#, r#""change_so_far":"#, "fresh"] {
+        assert!(read.contains(part), "{part}: {read}");
+    }
+    let listed = lead.calls("list_tasks", json!({})).await;
+    assert!(listed.contains(r#"{"NOT_FINISHED":"at work""#), "{listed}");
+    for part in ["can_merge", r#""files":"#, r#""change":"#] {
+        assert!(!read.contains(part), "{part}: {read}");
+        assert!(!listed.contains(part), "{part}: {listed}");
+    }
+
+    machine.model.gate.add_permits(1);
+    app.answered(1).await;
+    let read = lead.calls("read_task", json!({ "task": 1 })).await;
+    assert!(!read.contains("NOT_FINISHED"), "{read}");
+    assert!(read.contains(r#""can_merge":true"#), "{read}");
+    app.ends().await;
+}
+
+#[tokio::test]
+async fn it_knows_which_change_can_not_be_merged() {
+    let machine = Machine::new();
+    let app = machine
+        .app(|project| project.budget = tokens(1_000_000))
+        .await;
+    let lead = Lead::of(&app).await;
+    for (number, words) in [(1, "write milk.txt fresh"), (2, "write milk.txt sour")] {
+        lead.starts("builder", words).await;
+        app.answered(number).await;
+    }
+    lead.starts("builder", "hello").await;
+    app.answered(3).await;
+    let listed = lead.calls("list_tasks", json!({})).await;
+    let times = |part: &str| listed.matches(part).count();
+    // The third one changed nothing.
+    assert_eq!(times(r#""can_merge":true"#), 2, "{listed}");
+    assert_eq!(times(r#""not_merged":false"#), 1, "{listed}");
+
+    let change = app.change(1).await.expect("it is read");
+    let merge = Settle::Merge {
+        change: change.id.clone(),
+        onto: "main".to_string(),
+        how: MergeAs::Commit("Add milk".to_string()),
+    };
+    app.settle(1, merge).await.expect("it is merged");
+    let why = "the branch changed in the same places: milk.txt";
+    for listed in [
+        lead.calls("list_tasks", json!({})).await,
+        lead.calls("read_task", json!({ "task": 2 })).await,
+    ] {
+        assert!(listed.contains(r#""can_merge":false"#), "{listed}");
+        assert!(listed.contains(why), "{listed}");
     }
     app.ends().await;
 }

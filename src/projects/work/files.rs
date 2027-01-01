@@ -11,6 +11,7 @@ use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use acton_reactive::prelude::*;
 
@@ -120,6 +121,37 @@ pub(super) struct TasksRead {
 
 impl Request for ReadTasks {
     type Response = TasksRead;
+}
+
+/// How the file of a task was: its size, and when it was written.
+type Stamp = (u64, Option<SystemTime>);
+
+/// That of each task, by its number.
+pub(super) type Stamps = BTreeMap<u32, Stamp>;
+
+/// To the [`TaskFiles`]: read the tasks whose files are not as they were
+/// `seen`.
+#[acton_message]
+pub(super) struct SeekTasks {
+    pub(super) seen: Arc<Stamps>,
+}
+
+/// Reply to [`SeekTasks`].
+#[acton_message]
+pub(super) struct TasksSought {
+    pub(super) result: Result<Sought, TaskError>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(super) struct Sought {
+    /// How the files are now.
+    pub(super) seen: Arc<Stamps>,
+    /// The tasks in those that are different or new.
+    pub(super) changed: Vec<Task>,
+}
+
+impl Request for SeekTasks {
+    type Response = TasksSought;
 }
 
 /// To the [`TaskFiles`]: keep this one. It gets its number.
@@ -234,6 +266,15 @@ impl TaskFiles {
                     tell::the_asker(&asker, TasksRead { result }).await;
                 })
             })
+            .mutate_on::<SeekTasks>(|actor, ctx| {
+                let asker = ctx.reply_envelope();
+                let seen = Arc::clone(&ctx.message().seen);
+                let work = actor.model.beside(move |folder| seek(folder, &seen));
+                Reply::pending(async move {
+                    let result = work.await;
+                    tell::the_asker(&asker, TasksSought { result }).await;
+                })
+            })
             .mutate_on::<AddTask>(|actor, ctx| {
                 let asker = ctx.reply_envelope();
                 let task = ctx.message().0.clone();
@@ -324,6 +365,27 @@ fn numbered(folder: &Path) -> io::Result<Vec<(u32, PathBuf)>> {
     }
     numbered.sort();
     Ok(numbered)
+}
+
+fn seek(folder: &Path, seen: &Arc<Stamps>) -> Result<Sought, TaskError> {
+    let files = numbered(folder).map_err(|error| not_kept(&error))?;
+    let stamped = files.into_iter().filter_map(|(number, path)| {
+        let about = path.metadata().ok()?;
+        Some((number, path, (about.len(), about.modified().ok())))
+    });
+    let (mut now, mut changed) = (Stamps::new(), Vec::new());
+    for (number, path, stamp) in stamped {
+        if seen.get(&number) != Some(&stamp) {
+            // What can't be read is shown by the next look at all of them.
+            changed.extend(read(&path).ok().filter(|task| task.number == number));
+        }
+        now.insert(number, stamp);
+    }
+    let seen = match now == **seen {
+        true => Arc::clone(seen),
+        false => Arc::new(now),
+    };
+    Ok(Sought { seen, changed })
 }
 
 fn read_all(folder: &Path) -> Result<TaskList, TaskError> {
@@ -519,6 +581,31 @@ pub(super) mod tests {
             put_off: false,
             revision: 0,
         }
+    }
+
+    #[test]
+    fn only_what_changed_is_read_again() {
+        let dir = tempfile::tempdir().expect("a folder");
+        let folder = dir.path().join("shop");
+        let first = seek(&folder, &Arc::default()).expect("there is nothing");
+        assert!(first.seen.is_empty() && first.changed.is_empty());
+        for words in ["milk", "tea"] {
+            add(&folder, a_task(words)).expect("kept");
+        }
+        let numbers = |sought: &Sought| -> Vec<u32> {
+            let changed = sought.changed.iter();
+            changed.map(|task| task.number).collect()
+        };
+        let both = seek(&folder, &first.seen).expect("looked at");
+        assert_eq!(numbers(&both), [1, 2]);
+        let none = seek(&folder, &both.seen).expect("looked at");
+        assert!(Arc::ptr_eq(&none.seen, &both.seen) && none.changed.is_empty());
+
+        let title = Changed::Title("Green tea".to_string());
+        make_change(&folder, 2, title).expect("changed");
+        let one = seek(&folder, &none.seen).expect("looked at");
+        assert_eq!(numbers(&one), [2]);
+        assert_eq!(one.changed[0].title, "Green tea");
     }
 
     #[test]
