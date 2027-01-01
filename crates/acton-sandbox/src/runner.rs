@@ -8,8 +8,9 @@
 //!
 //! - Parent sets `ACTON_AI_SANDBOX_RUNNER=1`, plus the `ACTON_AI_SANDBOX_*`
 //!   env vars documented in [`env_vars`].
-//! - Parent writes one length-prefixed [`Request`] to stdin, then closes
-//!   stdin.
+//! - Parent writes one length-prefixed [`Request`] to stdin, and keeps stdin
+//!   open until it is done with the child. When it closes before, the parent
+//!   was killed, and the child ends with everything it started.
 //! - Child applies resource limits, then OS hardening, then dispatches the
 //!   request to the in-process tool executor.
 //! - Child writes one length-prefixed [`Response`] to stdout and exits.
@@ -95,11 +96,43 @@ pub fn run_child(dispatch: impl FnOnce(Request) -> Response) -> ! {
         Err(err) => exit_with_error(&format!("sandbox: failed to read request: {err}")),
     };
 
+    end_with_the_parent();
     let response = dispatch(request);
     emit_response(&response);
 
     std::process::exit(0);
 }
+
+/// Ends this process with the commands it runs once the parent is gone.
+///
+/// A parent that is killed can stop nothing any more, and a command that
+/// goes on would write in files that somebody else works with by then.
+#[cfg(unix)]
+fn end_with_the_parent() {
+    use nix::sys::signal::{killpg, Signal};
+    use nix::unistd::getpgrp;
+
+    let watch = || {
+        // Nothing comes any more but the end, or an error that means it.
+        let _ = io::copy(&mut io::stdin().lock(), &mut io::sink());
+        // Also what made a group of its own, as `timeout 60 make` does.
+        super::stop_all();
+        // The parent made this group for the child: it and what it left in
+        // the background go too.
+        let _ = killpg(getpgrp(), Signal::SIGKILL);
+        std::process::exit(1);
+    };
+    let watching = std::thread::Builder::new()
+        .name("parent".to_string())
+        .spawn(watch);
+    if let Err(err) = watching {
+        eprintln!("sandbox: a command may outlive the program: {err}");
+    }
+}
+
+/// On Windows the parent's job object ends with it, and the child with that.
+#[cfg(not(unix))]
+fn end_with_the_parent() {}
 
 /// Reconstructs a [`ProcessSandboxConfig`] from the env-var contract set by
 /// the parent.
