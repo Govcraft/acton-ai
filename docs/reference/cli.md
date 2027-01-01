@@ -815,6 +815,8 @@ A project's coordinator can propose it. It asks you each time and names the file
 
 A task whose program was killed or crashed says `broken off`. Nothing is lost: its files, its chat and every call are kept. An agent that goes on takes up what it was asked last. It hears that the call it was at may have run in part, and no call is run again by itself.
 
+A program that is killed while the work is checked leaves that check unfinished. `task list`, `task show` and `task merge` say so, and how the command had failed if it had. `task start 1` checks the work again. You can merge it all the same.
+
 When you open `project chat`, a task goes on by itself where you would not be asked before it starts either: the project has a limit, or the agent's model runs on this machine, and the coordinator doesn't ask each time. The chat says so in a line. For all the others there is one question, which names each with the reason:
 
 - you left while its agent worked,

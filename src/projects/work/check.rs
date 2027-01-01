@@ -159,6 +159,14 @@ pub enum Undecided {
     NotAgreed,
     /// The person, or the program as it ended the task, stopped it.
     Stopped,
+    /// It has begun, and not ended. That stands in the task's file while a
+    /// check runs, and stays there when its program is killed meanwhile. A
+    /// version that knows nothing of this leaves the task's file as it is.
+    NotFinished {
+        /// How the command had failed by then. It was to run without the
+        /// change too. `None` while it had not failed.
+        failed: Option<CheckFailure>,
+    },
     /// The command failed like this, and it also fails without the change.
     FailsWithoutToo(CheckFailure),
     /// The command failed like this, and whether it fails without the change
@@ -227,6 +235,14 @@ impl fmt::Display for Undecided {
         match self {
             Self::NotAgreed => f.write_str("the user has not agreed to the command"),
             Self::Stopped => f.write_str("it was stopped"),
+            Self::NotFinished { failed: None } => f.write_str("it has not finished"),
+            Self::NotFinished {
+                failed: Some(failed),
+            } => write!(
+                f,
+                "it has not finished. The command {failed}, and whether it fails without the \
+                 change too is not known"
+            ),
             Self::FailsWithoutToo(failed) => {
                 write!(
                     f,
@@ -508,6 +524,7 @@ impl Checks {
         };
         let mut check = TaskCheck::new(command, CheckOutcome::Passed);
         check.of = Some(was.id.clone());
+        self.has_not_finished(&check, None).await;
         let mut now = was;
         if let (Some(command), Some(shown)) = (command, shown) {
             now = match self
@@ -584,10 +601,24 @@ impl Checks {
         // It passed without the change before the agent was sent back first.
         if let CheckOutcome::Failed(failed) = check.outcome.clone() {
             if self.sent_back == 0 {
+                self.has_not_finished(check, Some(failed)).await;
                 self.without(command, worktree, failed, check).await?;
             }
         }
         Ok(Some(now))
+    }
+
+    /// Notes how far this is, for when the program is killed before it ends.
+    /// Nobody would hear else that the work was never found right.
+    async fn has_not_finished(&self, check: &TaskCheck, failed: Option<CheckFailure>) {
+        let so_far = TaskCheck {
+            outcome: CheckOutcome::Undecided(Undecided::NotFinished { failed }),
+            sent_back: self.sent_back,
+            ..check.clone()
+        };
+        if let Err(why) = self.setup.notes_a_check(so_far).await {
+            tracing::warn!(%why, "a check that is cut off now would leave no trace");
+        }
     }
 
     fn worktree_of(&self, task: &Task) -> Result<WorktreeId, Undecided> {

@@ -356,6 +356,12 @@ async fn a_check_that_is_stopped_puts_the_files_back() {
     app.ends().await;
 }
 
+/// A check that was cut off after the command had failed.
+fn has_failed() -> CheckOutcome {
+    let failed = Some(CheckFailure::Exited(1));
+    CheckOutcome::Undecided(Undecided::NotFinished { failed })
+}
+
 #[tokio::test]
 async fn a_program_that_dies_while_it_checks_checks_again() {
     let machine = Machine::new();
@@ -379,6 +385,9 @@ async fn a_program_that_dies_while_it_checks_checks_again() {
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+    let view = app.look().await;
+    let cut_off = view.task(one).and_then(|one| one.task.check.as_ref());
+    assert_eq!(cut_off.map(|check| &check.outcome), Some(&has_failed()));
     app.work.ask(EnterProject).await.expect("it answers");
     let task = app.answered(one).await;
     let failed = CheckOutcome::Failed(CheckFailure::Exited(1));
@@ -689,5 +698,13 @@ async fn a_program_killed_while_the_change_is_out_leaves_it_to_the_next() {
     let folder = app.open(1).await.expect("it is open").folder;
     let note = std::fs::read_to_string(folder.join("note.txt")).expect("read");
     assert_eq!(note.trim(), "cocoa");
+    // Who only opens it has not had it checked.
+    let opened = app.once(|view| {
+        let task = view.task(1).map(|one| &one.task.stage);
+        matches!(task, Some(TaskStage::Answered { .. }))
+    });
+    let view = opened.await;
+    let check = view.task(1).and_then(|one| one.task.check.as_ref());
+    assert_eq!(check.map(|check| &check.outcome), Some(&has_failed()));
     app.ends().await;
 }

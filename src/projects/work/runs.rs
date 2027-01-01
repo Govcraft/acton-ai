@@ -853,6 +853,7 @@ impl TaskWork {
                     TaskStage::Stopped | TaskStage::BrokenOff if has_just_opened => {
                         Changed::StageIfWorking(stage)
                     }
+                    TaskStage::Answered { .. } if has_just_opened => Changed::FoundAnswered(stage),
                     stage => Changed::Stage(stage),
                 });
                 let mut task = match change {
@@ -1577,6 +1578,12 @@ impl Setup {
                 Ok(false)
             }
         }
+    }
+
+    /// Writes down how far a check of the work is.
+    pub(super) async fn notes_a_check(&self, check: super::TaskCheck) -> Result<(), TaskError> {
+        let so_far = Changed::CheckedSoFar(Box::new(check));
+        self.keep(so_far).await.map(drop)
     }
 
     /// The task as its file says.

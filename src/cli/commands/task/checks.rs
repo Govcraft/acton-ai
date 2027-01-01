@@ -139,6 +139,19 @@ fn undecided(why: &Undecided, command: &str, of: Of<'_>) -> String {
         Undecided::Stopped => format!(
             "Its work is not checked: that was stopped. `{program} task check {number}` checks it."
         ),
+        Undecided::NotFinished { failed: None } => {
+            let by = match command {
+                "" => String::new(),
+                command => format!(": `{command}`"),
+            };
+            format!("Its check has not finished, so nobody can tell whether the work is right{by}.")
+        }
+        Undecided::NotFinished {
+            failed: Some(failed),
+        } => format!(
+            "Its check has failed: `{command}` {failed}. It was to run without the change too, \
+             which would say whether that is why, and has not finished."
+        ),
         Undecided::FailsWithoutToo(failed) => format!(
             "Its check says nothing: `{command}` {failed}, and it fails without the change too. \
              Its agent was not sent back to work."
