@@ -16,6 +16,7 @@ impl App {
         let asked = HandOut {
             agent: Some("builder".to_string()),
             words: words.to_string(),
+            title: None,
             writes,
             folder: None,
             from_task: Some(first),
@@ -203,6 +204,7 @@ async fn what_there_is_nothing_to_start_from_is_said() {
     let looks = HandOut {
         agent: None,
         words: "hello".to_string(),
+        title: None,
         writes: false,
         folder: None,
         from_task: None,

@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 use tokio::sync::watch;
 
 use super::super::WorkConfig;
-use super::desk::{CoordinatorDesk, Do, Errand};
+use super::desk::{Begins, CoordinatorDesk, Do, Errand};
 use super::{LIST_TASKS_TOOL, LIST_TEAM_TOOL, READ_TASK_TOOL, START_TASK_TOOL, TELL_TASK_TOOL};
 use crate::config::tool::PERSON_REPLY;
 use crate::conversation::ConversationBuilder;
@@ -158,6 +158,12 @@ impl Kind {
                         "description": "What is to be done, whole, and how the agent can tell \
                                         that it is done."
                     },
+                    "title": {
+                        "type": "string",
+                        "description": "What the change does, in a few words, as the first line \
+                                        of a commit says it, such as `Add streaming \
+                                        percentiles`."
+                    },
                     "changes_files": {
                         "type": "boolean",
                         "description": "Whether it may change files. It then works in a copy of \
@@ -173,11 +179,11 @@ impl Kind {
                         "type": "integer",
                         "description": "The number of a task whose change the user has not \
                                         merged. This one then begins with the files as that task \
-                                        has them, to check or to go on with. Leave it out for the \
-                                        project's files."
+                                        has them, to check, to describe or to go on with. 0 for \
+                                        the project's files without any such change."
                     }
                 },
-                "required": ["words", "changes_files"],
+                "required": ["title", "words", "changes_files"],
             }),
             Self::TellTask => json!({
                 "type": "object",
@@ -233,18 +239,23 @@ impl Kind {
                     Some(Value::String(path)) => Some(PathBuf::from(path.trim())),
                     Some(_) => return Err(wrong("`folder` must be the path of a folder")),
                 };
-                let from_task = match args.get("from_task") {
-                    None | Some(Value::Null) => None,
+                let begins = match args.get("from_task") {
+                    None | Some(Value::Null) => Begins::NotSaid,
                     Some(from) => {
                         let from = from.as_u64().and_then(|from| u32::try_from(from).ok());
-                        // Some models write 0 for one that there isn't.
-                        let from = from.ok_or_else(|| wrong("`from_task` must be a number"))?;
-                        (from > 0).then_some(from)
+                        match from.ok_or_else(|| wrong("`from_task` must be a number"))? {
+                            0 => Begins::TheProject,
+                            number => Begins::With(number),
+                        }
                     }
                 };
+                // It is a name for the work, and no reason to refuse that.
+                let title = args.get("title").and_then(Value::as_str);
+                let title = title.map(|title| title.trim().trim_end_matches('.').to_string());
                 Errand::StartTask {
-                    from_task,
+                    begins,
                     agent,
+                    title,
                     words: words()?,
                     writes: writes.ok_or_else(|| wrong("`changes_files` must be true or false"))?,
                     folder,
@@ -311,9 +322,10 @@ mod tests {
         let Errand::StartTask {
             agent,
             words,
+            title: None,
             writes,
             folder: None,
-            from_task: None,
+            begins: Begins::NotSaid,
         } = errand
         else {
             panic!("another errand: {errand:?}");

@@ -746,7 +746,7 @@ acton-ai task new "Add the tests that are missing." --from 1
 - When you merged task 1 with `--as-edits`, commit that first, or merge the next one with `--as-edits` too.
 - Task 1 must not be at work, and both work in the same folder, wherever you are.
 
-A project's coordinator can do the same. Where you are asked before it starts a task, the question says so.
+A project's coordinator can do the same. While a change is not merged, it has to say whether a new task in that folder begins with it or with the project's files. Where you are asked before it starts a task, the question says so.
 
 ### Work in several folders
 

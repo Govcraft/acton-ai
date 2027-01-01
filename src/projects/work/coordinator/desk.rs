@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use acton_reactive::prelude::*;
+use futures::future::join_all;
 use serde_json::{json, Value};
 use tokio::sync::watch;
 
@@ -48,14 +49,26 @@ pub(super) enum Errand {
     StartTask {
         agent: Option<String>,
         words: String,
+        title: Option<String>,
         writes: bool,
         folder: Option<PathBuf>,
-        from_task: Option<u32>,
+        begins: Begins,
     },
     TellTask {
         number: u32,
         words: String,
     },
+}
+
+/// Which files the coordinator said that a task begins with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Begins {
+    /// It said nothing of that, so it may not know that there is a choice.
+    NotSaid,
+    /// Those of the project.
+    TheProject,
+    /// Those of this task.
+    With(u32),
 }
 
 /// To the desk: do this. When the other end of `leash` is dropped, nobody
@@ -164,16 +177,26 @@ impl Way {
             Errand::StartTask {
                 agent,
                 words,
+                title,
                 writes,
                 folder,
-                from_task,
+                begins,
             } => {
+                if begins == Begins::NotSaid {
+                    if let Some(why) = self.has_to_choose(folder.as_ref()).await? {
+                        return Ok(Value::from(why));
+                    }
+                }
                 let what = Wished::Start(Box::new(HandOut {
                     agent,
                     words,
+                    title,
                     writes,
                     folder,
-                    from_task,
+                    from_task: match begins {
+                        Begins::With(number) => Some(number),
+                        Begins::NotSaid | Begins::TheProject => None,
+                    },
                     budget: None,
                 }));
                 self.wish(super::START_TASK_TOOL, what, leash).await
@@ -190,6 +213,83 @@ impl Way {
         let view = watching.map_err(|error| error.to_string())?.view;
         let view = view.borrow().clone();
         Ok(view)
+    }
+
+    /// What it is told in place of a start that did not say which files the
+    /// task begins with, while that makes a difference in this folder: another
+    /// task has answered with a change that is not merged, or broke off before
+    /// it was done.
+    ///
+    /// An agent that misses a change says so only once it has looked for it,
+    /// and then the next one is started, which misses it too.
+    async fn has_to_choose(&self, folder: Option<&PathBuf>) -> Result<Option<String>, String> {
+        let view = self.view().await?;
+        let project = view.project.as_ref().ok_or("the project is closed")?;
+        let folder = self.how.folder_for(&project.project, folder.cloned());
+        // One that can't be used is refused further on, with the reason.
+        let Ok(folder) = folder.await else {
+            return Ok(None);
+        };
+        let there = || {
+            let tasks = view.tasks.iter().filter(|one| one.task.folder == folder);
+            tasks.filter(|one| matches!(one.now, TaskNow::AtRest | TaskNow::Open))
+        };
+        let answered = there().map(|one| one.task.as_ref());
+        let answered = answered.filter(|task| matches!(task.stage, TaskStage::Answered { .. }));
+        let not_merged = self.with_a_change(answered).await;
+        let unfinished = there().filter(|one| {
+            let task = &one.task;
+            let broke_off = matches!(task.stage, TaskStage::BrokenOff | TaskStage::Failed { .. });
+            broke_off && task.by == HandedOutBy::TheCoordinator && !one.chat_is_gone
+        });
+        let unfinished: Vec<&TaskView> = unfinished.collect();
+        if not_merged.is_empty() && unfinished.is_empty() {
+            return Ok(None);
+        }
+        let mut says = "Nothing was started, and the user was not asked.".to_string();
+        if !not_merged.is_empty() {
+            says.push_str(
+                " This task would not see what these changed, because the user has not merged \
+                 it:\n\n",
+            );
+            for task in not_merged {
+                says.push_str(&format!("- task {}: {}\n", task.number, task.title));
+            }
+        }
+        if !unfinished.is_empty() {
+            says.push_str(
+                "\nThese are not finished. To have that work finished, don't start another: each \
+                 goes on with `tell_task`.\n\n",
+            );
+            for one in unfinished {
+                let (task, state) = (&one.task, state(one));
+                says.push_str(&format!(
+                    "- task {}: {} ({state})\n",
+                    task.number, task.title
+                ));
+            }
+        }
+        says.push_str(
+            "\nIf this task is about one of those changes, as when it checks, describes or goes on \
+             with it, call `start_task` again with the number of that one in `from_task`. If it \
+             has nothing to do with them, call it with 0 in `from_task`.",
+        );
+        Ok(Some(says))
+    }
+
+    /// Those of `tasks` that have changed a file which nobody merged.
+    async fn with_a_change<'a>(&self, tasks: impl Iterator<Item = &'a Task>) -> Vec<&'a Task> {
+        let looks = tasks
+            .filter(|task| task.is_unmerged())
+            .map(|task| async move {
+                let look = LookAtTask {
+                    number: task.number,
+                };
+                let looked = self.work.ask_with_timeout(look, GIT_LIMIT).await.ok()?;
+                let change = looked.result.ok()?;
+                (!change.files.is_empty()).then_some(task)
+            });
+        join_all(looks).await.into_iter().flatten().collect()
     }
 
     async fn team(&self) -> Result<Value, String> {
@@ -244,6 +344,7 @@ impl Way {
         let asked = HandOut {
             agent: agent.map(str::to_string),
             words: String::new(),
+            title: None,
             writes: true,
             folder: None,
             from_task: None,
@@ -274,13 +375,20 @@ impl Way {
                               answered, so don't wait or look for it.",
                 });
                 // It has begun, whether or not the others can be named.
-                let not_merged = match tool {
-                    super::START_TASK_TOOL => {
-                        let view = self.view().await;
-                        view.map_or_else(|_| Vec::new(), |view| not_seen_by(&task, &view))
+                let mut not_merged: Vec<Value> = Vec::new();
+                if let Ok(view) = self.view().await {
+                    if view.folders.len() > 1 {
+                        says["folder"] = json!(task.folder);
                     }
-                    _ => Vec::new(),
-                };
+                    if tool == super::START_TASK_TOOL {
+                        let others = not_seen_by(&task, &view);
+                        let others = self.with_a_change(others.into_iter()).await;
+                        let others = others.into_iter();
+                        let others = others
+                            .map(|other| json!({ "task": other.number, "title": other.title }));
+                        not_merged = others.collect();
+                    }
+                }
                 if let Some(from) = task.from_task {
                     says["starts_from"] =
                         json!(format!("It has what task {from} changed, as that is now."));
@@ -423,15 +531,14 @@ fn about_its_start(change: &Change, writes: bool) -> Option<String> {
     (!says.is_empty()).then(|| says.join(" "))
 }
 
-/// The tasks whose changes `task` begins without, by number and title.
-fn not_seen_by(task: &Task, view: &ProjectView) -> Vec<Value> {
+/// The tasks whose changes `task` begins without.
+fn not_seen_by<'a>(task: &Task, view: &'a ProjectView) -> Vec<&'a Task> {
     let others = view.tasks.iter().map(|one| one.task.as_ref());
     let others = others.filter(|other| {
         // One that waits has no worktree yet, and nothing changed.
         other.number != task.number && other.is_unmerged() && !has_it_from(task, other, view)
     });
-    let named = others.map(|other| json!({ "task": other.number, "title": other.title }));
-    named.collect()
+    others.collect()
 }
 
 /// Whether `task` began with the change of `other`, by one or more steps.

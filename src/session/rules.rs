@@ -635,6 +635,9 @@ struct LiveTurn {
     /// Who let calls run that are not known to have started: the desk's
     /// news and the engine's come by different ways.
     early: HashMap<String, Consent>,
+    /// The calls that the person was asked about and the engine has not said
+    /// to have started.
+    not_started: Vec<Tool>,
     /// What the person was asked for agents that work for this turn.
     for_agents: Vec<AgentCall>,
     added: Vec<Added>,
@@ -658,6 +661,18 @@ impl LiveTurn {
             .map(Arc::make_mut)
     }
 
+    /// The person is asked about a call. They see it before the engine has
+    /// said that it starts, and it stays when the turn ends in between.
+    fn asked_about(&mut self, asked: &AskedCall) {
+        self.consented(&asked.call, |_| Consent::Unanswered);
+        if !self.tools.iter().any(|tool| *tool.call == *asked.call) {
+            let (name, arguments) = (asked.tool.as_str(), (*asked.arguments).clone());
+            let mut tool = Tool::new(&*asked.call, name, arguments, Consent::Unanswered);
+            tool.at = self.text.len();
+            self.not_started.push(tool);
+        }
+    }
+
     /// Notes who let the newest call of this name run, or did not.
     fn consented(&mut self, call: &str, consent: impl FnOnce(Consent) -> Consent) {
         let named = self.tools.iter_mut().rev().find(|tool| tool.call == call);
@@ -677,6 +692,7 @@ impl LiveTurn {
         if let Some(consent) = self.early.remove(&tool.call) {
             tool.consent = consent;
         }
+        self.not_started.retain(|asked| asked.call != tool.call);
         self.tools.push(Arc::new(tool));
     }
 
@@ -739,7 +755,14 @@ impl LiveTurn {
 
     /// The answer the turn leaves.
     fn ended(self, outcome: Outcome) -> (RowId, Answer) {
-        let tools: Arc<[Tool]> = self.tools.into_iter().map(Arc::unwrap_or_clone).collect();
+        let started = self.tools.into_iter().map(Arc::unwrap_or_clone);
+        let asked = self.not_started.into_iter().map(|mut tool| {
+            if let Some(consent) = self.early.get(&tool.call) {
+                tool.consent = *consent;
+            }
+            tool
+        });
+        let tools: Arc<[Tool]> = started.chain(asked).collect();
         // Each call says where in the text it was made as the text arrived,
         // so an answer with calls keeps that text.
         let text = match outcome.text {
@@ -815,6 +838,7 @@ impl Rules {
                 round_at: turn.round_at,
                 tools: turn.tools.to_vec(),
                 early: HashMap::new(),
+                not_started: Vec::new(),
                 for_agents: turn.for_agents.to_vec(),
                 added: turn.added.to_vec(),
                 waits_for_room: HashSet::new(),
@@ -1487,6 +1511,7 @@ impl Rules {
             round_at: 0,
             tools: Vec::new(),
             early: HashMap::new(),
+            not_started: Vec::new(),
             for_agents: Vec::new(),
             added: Vec::new(),
             waits_for_room: HashSet::new(),
@@ -1571,7 +1596,7 @@ impl Rules {
         }
         // What it stays, should the turn end first.
         if let Some(live) = self.live(&asked.turn) {
-            live.consented(&asked.call, |_| Consent::Unanswered);
+            live.asked_about(&asked);
         } else if self.for_an_agent(&asked.turn, &asked.call).is_none() {
             self.asked_for_an_agent(&asked);
         }

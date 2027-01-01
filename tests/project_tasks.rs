@@ -175,6 +175,7 @@ async fn without_git_one_agent_writes_at_a_time_and_asks() {
     let looks = HandOut {
         agent: None,
         words: "hello".to_string(),
+        title: None,
         writes: false,
         folder: None,
         from_task: None,

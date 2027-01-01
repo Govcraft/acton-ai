@@ -119,8 +119,8 @@ pub(super) const HOW_TO: &str = "\n\nYou don't do the work yourself: you hand it
     - For the rest, look first who is on the team. Make each task one piece of work that can be \
     merged by itself. Tasks run side by side, each in its own copy of the files, so don't give \
     two of them the same place to change.\n\
-    - To have a task's change checked or continued before it is merged, start from that task, \
-    with `from_task`.\n\
+    - A task that is about what another one changed, as when it checks, describes or continues \
+    that, starts from that task, with `from_task`, until it is merged.\n\
     - An agent knows nothing of this conversation. Tell it what to do, where, and how it can tell \
     that it is done.\n\
     - When you have started what can be started, say in a sentence or two what is under way, and \

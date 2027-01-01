@@ -150,12 +150,17 @@ pub(crate) fn view(args: &Value, success: bool, summary: &str, output: Option<&V
             number,
             agent,
             state,
+            folder,
             ..
         } => {
-            let beside = state.or(agent);
+            let folder = folder.map(|folder| format!("in {folder}"));
+            let beside: Vec<_> = state.or(agent).into_iter().chain(folder).collect();
+            let beside = (!beside.is_empty()).then(|| beside.join(" · "));
             let beside = beside.map_or_else(String::new, |beside| format!(" · {beside}"));
             View::of_note(format!("task {number}{beside}"))
         }
+        // The steps themselves are shown below it.
+        Outcome::Planned { done, steps, .. } => View::of_note(format!("{done} of {steps} done")),
         Outcome::Recalled { facts: 0, .. } => View::of_note("nothing found"),
         Outcome::Recalled { facts, .. } => View::of_note(plural(facts, "fact")),
         // Which fact, and what it says now, since that is what later chats

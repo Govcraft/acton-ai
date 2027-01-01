@@ -397,6 +397,7 @@ impl App {
         let asked = HandOut {
             agent: agent.map(str::to_string),
             words: words.to_string(),
+            title: None,
             writes: true,
             folder: None,
             from_task: None,
@@ -410,6 +411,7 @@ impl App {
         let asked = HandOut {
             agent: None,
             words: words.to_string(),
+            title: None,
             writes: true,
             folder: Some(folder.to_path_buf()),
             from_task: None,

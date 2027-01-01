@@ -54,6 +54,10 @@ pub struct HandOut {
     pub agent: Option<String>,
     /// What is to be done.
     pub words: String,
+    /// What the task is called: what its change does, in a few words. `None`
+    /// for the first line of `words`. The commit of the change begins with
+    /// it.
+    pub title: Option<String>,
     /// Whether it may change files.
     pub writes: bool,
     /// The folder of the project that it works in, by its path or by its

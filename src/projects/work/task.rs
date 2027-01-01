@@ -21,9 +21,10 @@ const MOST_IN_A_SUBJECT: usize = 72;
 const FEWEST_IN_A_SUBJECT: usize = 20;
 
 /// Words that a line which is cut doesn't end with.
-const LEAVES_HANGING: [&str; 26] = [
-    "a", "an", "and", "are", "as", "at", "by", "for", "from", "in", "into", "is", "its", "of",
-    "on", "or", "so", "than", "that", "the", "their", "to", "when", "where", "which", "with",
+const LEAVES_HANGING: [&str; 30] = [
+    "a", "an", "and", "are", "as", "at", "be", "but", "by", "for", "from", "in", "into", "is",
+    "its", "no", "not", "of", "on", "or", "so", "than", "that", "the", "their", "to", "when",
+    "where", "which", "with",
 ];
 
 /// What the project's coordinator has for a number. It is kept like a task,
@@ -221,6 +222,7 @@ impl Task {
             self.title.trim()
         };
         let subject = subject_of(title);
+        let subject = subject.as_str();
         let rest = match asked.split_once('\n') {
             Some((first, rest)) if first.trim_end() == subject => rest.trim(),
             None if asked == subject => "",
@@ -271,13 +273,13 @@ fn first_line(words: &str) -> &str {
 }
 
 /// The first line of a commit message that is made of `line`. One that is too
-/// long ends where its first sentence does, or else where a clause does, or
-/// else between two words that don't leave it hanging.
-fn subject_of(line: &str) -> &str {
+/// long ends where its first sentence does, or else between two words, and
+/// shows that it goes on. It doesn't end where a clause does: what the next
+/// one says can turn that round.
+fn subject_of(line: &str) -> String {
     if line.chars().count() <= MOST_IN_A_SUBJECT {
-        return line;
+        return line.to_string();
     }
-    let (mut sentence, mut clause) = (None, None);
     // Nothing ends within brackets and code.
     let (mut depth, mut is_code) = (0_usize, false);
     let mut letters = line.char_indices().enumerate().peekable();
@@ -291,13 +293,9 @@ fn subject_of(line: &str) -> &str {
             '(' | '[' | '{' => depth += 1,
             ')' | ']' | '}' => depth = depth.saturating_sub(1),
             '`' => is_code = !is_code,
-            '.' | '!' | '?' if ends => sentence = sentence.or(Some(at)),
-            ',' | ';' | ':' if ends => clause = Some(at),
+            '.' | '!' | '?' if ends => return line[..at].to_string(),
             _ => {}
         }
-    }
-    if let Some(end) = sentence.or(clause) {
-        return &line[..end];
     }
     let whole = cut_between_words(line, MOST_IN_A_SUBJECT);
     let mut cut = whole;
@@ -310,11 +308,7 @@ fn subject_of(line: &str) -> &str {
             _ => break,
         }
     }
-    if cut.is_empty() {
-        whole
-    } else {
-        cut
-    }
+    format!("{}…", if cut.is_empty() { whole } else { cut })
 }
 
 /// As much of `line` as `most` characters hold, cut between two words.
@@ -363,7 +357,7 @@ mod tests {
         let (subject, body) = message.split_once("\n\n").expect("there is more");
         assert_eq!(
             subject,
-            "Add a percentile function to the statistics module"
+            "Add a percentile function to the statistics module, with tests…"
         );
         assert_eq!(body, long);
 
@@ -390,12 +384,12 @@ mod tests {
         for (asked, subject) in [
             (
                 "Add a function `title_of` to books.py that gives the title of the longest book.",
-                "Add a function `title_of` to books.py that gives the title",
+                "Add a function `title_of` to books.py that gives the title…",
             ),
             (
                 "Write the functions thinner_than(books, pages), thicker_than(books, pages) and \
                  their tests.",
-                "Write the functions thinner_than(books, pages)",
+                "Write the functions thinner_than(books, pages), thicker_than(books…",
             ),
             (
                 "Count the books by author. Use a dictionary, and write a test for an empty list.",
@@ -404,12 +398,17 @@ mod tests {
             (
                 "Use e.g. a dictionary to count all the books that one author wrote in each year \
                  of their life",
-                "Use e.g. a dictionary to count all the books that one author wrote",
+                "Use e.g. a dictionary to count all the books that one author wrote…",
+            ),
+            (
+                "The `reverse_words` implementation is correct, but the tests are not exhaustive. \
+                 Please improve them.",
+                "The `reverse_words` implementation is correct, but the tests…",
             ),
         ] {
             assert_eq!(subject_of(asked), subject);
         }
         let one = "ä".repeat(100);
-        assert_eq!(subject_of(&one).chars().count(), MOST_IN_A_SUBJECT);
+        assert_eq!(subject_of(&one).chars().count(), MOST_IN_A_SUBJECT + 1);
     }
 }

@@ -1065,6 +1065,32 @@ fn decided(rules: &mut Rules, turn: &TurnId, call: &str, by: DecidedBy) {
     assert_eq!(rules.apply(decided), []);
 }
 
+/// The question and the start of its call come from two places, so the turn
+/// can end before the second is heard.
+#[test]
+fn a_call_that_the_person_was_asked_about_stays_when_its_turn_is_stopped() {
+    let mut rules = Rules::default().unstored();
+    let (turn, ..) = asked(&submit(&mut rules, "one").1);
+    call_asked(&mut rules, &turn, 1, "first");
+    started(&mut rules, &turn, "first");
+    call_asked(&mut rules, &turn, 2, "second");
+    decided(&mut rules, &turn, "second", DecidedBy::Declined);
+    call_asked(&mut rules, &turn, 3, "third");
+    end(&mut rules, &turn, Outcome::stopped());
+
+    let answer = last_answer(&rules);
+    let calls = answer.tools.iter();
+    let calls: Vec<_> = calls.map(|tool| (&*tool.call, tool.consent)).collect();
+    assert_eq!(
+        calls,
+        [
+            ("first", Consent::Unanswered),
+            ("second", Consent::Declined),
+            ("third", Consent::Unanswered),
+        ]
+    );
+}
+
 #[test]
 fn an_answer_keeps_what_the_person_was_asked_for_its_agents() {
     let mut rules = Rules::default().unstored();

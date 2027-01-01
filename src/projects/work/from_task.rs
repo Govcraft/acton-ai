@@ -203,6 +203,12 @@ pub(super) fn told(from: u32, with: &[PathBuf], writes: bool) -> String {
             "\n`{READ_EARLIER_CHANGE_TOOL}` shows its change line by line."
         ));
     }
+    if !writes && !with.is_empty() {
+        says.push_str(
+            " Look at every file that it changed, also at those that you are not asked about, and \
+             name what does not belong into the change, such as a file left over from a test.",
+        );
+    }
     if writes {
         says.push_str(" Your change is kept apart from it, and is merged after it.");
     }
