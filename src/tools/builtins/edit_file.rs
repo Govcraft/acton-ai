@@ -60,10 +60,19 @@ struct EditFileArgs {
 }
 
 impl EditFileArgs {
+    /// The call's arguments, or why no file can be edited with them.
+    ///
+    /// Everything that looks at a call comes through here: an empty
+    /// `old_string` is found between all the characters of a file, and
+    /// `replace_all` would put the new text in each of those places.
     fn parse(args: Value) -> Result<Self, ToolError> {
-        serde_json::from_value(args).map_err(|e| {
+        let args: Self = serde_json::from_value(args).map_err(|e| {
             ToolError::validation_failed("edit_file", format!("invalid arguments: {e}"))
-        })
+        })?;
+        if args.old_string.is_empty() {
+            return Err(ToolError::validation_failed("edit_file", NO_PLACE));
+        }
+        Ok(args)
     }
 
     /// Whether the call ran two arguments together, and would put its own
@@ -85,6 +94,12 @@ impl EditFileArgs {
         Some(ToolError::execution_failed("edit_file", why))
     }
 }
+
+/// What is said to an edit with an empty `old_string`.
+const NO_PLACE: &str = "old_string is empty, so it names no place in the file. \
+     Nothing was changed. Read the file first. To add text at its end, give its \
+     last line as old_string, and that line followed by the new text as \
+     new_string. To fill an empty file, use write_file";
 
 /// The tool's name, as the model calls it.
 pub(crate) const EDIT_FILE_TOOL: &str = "edit_file";
@@ -257,7 +272,7 @@ impl EditFileTool {
 impl ToolExecutorTrait for EditFileTool {
     fn may_change(&self, args: &Value) -> MayChange {
         // A call that is refused changes nothing.
-        serde_json::from_value::<EditFileArgs>(args.clone())
+        EditFileArgs::parse(args.clone())
             .ok()
             .and_then(|args| {
                 super::file_to_write(
@@ -404,13 +419,6 @@ impl ToolExecutorTrait for EditFileTool {
             ));
         }
 
-        if args.old_string.is_empty() {
-            return Err(ToolError::validation_failed(
-                "edit_file",
-                "old_string cannot be empty",
-            ));
-        }
-
         Ok(())
     }
 
@@ -423,6 +431,33 @@ impl ToolExecutorTrait for EditFileTool {
 mod tests {
     use super::*;
     use std::fs;
+
+    /// It would be found between all the characters of the file.
+    #[tokio::test]
+    async fn an_empty_old_string_is_refused_and_the_file_stays_as_it_was() {
+        let dir = tempfile::TempDir::new().expect("a folder");
+        let file = dir.path().join("README.md");
+        let tool = EditFileTool::new();
+        for (holds, replace_all) in [("# Brand\n", true), ("# Brand\n", false), ("", false)] {
+            fs::write(&file, holds).expect("the file");
+            let args = json!({
+                "path": file, "old_string": "", "new_string": "x", "replace_all": replace_all
+            });
+
+            let said = [
+                tool.execute(args.clone()).await.expect_err("a refusal"),
+                tool.validate_args(&args).expect_err("a refusal"),
+                tool.cannot_work(&args).expect("a refusal"),
+            ];
+
+            for said in said.map(|refused| refused.to_string()) {
+                assert!(said.contains("names no place in the file"), "{said}");
+                assert!(said.contains("last line as old_string"), "{said}");
+            }
+            assert_eq!(tool.may_change(&args), MayChange::Nothing);
+            assert_eq!(fs::read_to_string(&file).expect("the file"), holds);
+        }
+    }
     use tempfile::TempDir;
 
     /// An absolute path that exists on no platform. A bare `/nonexistent`

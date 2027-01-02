@@ -252,3 +252,40 @@ async fn nobody_is_asked_about_a_call_that_cannot_work() {
         "a\nb\n"
     );
 }
+
+/// An empty `old_string` is found between all the characters of a file. The
+/// file stays as it was, and the model is told how to add to its end.
+#[tokio::test]
+async fn an_edit_with_an_empty_old_string_leaves_the_file_as_it_was() {
+    let dir = TempDir::new().expect("a temporary directory");
+    let path = dir.path().join("README.md");
+    std::fs::write(&path, "# Brand\n").expect("the file is written");
+    let edit = |id: &str, old: &str, new: &str, all: bool| {
+        let arguments =
+            json!({"path": path, "old_string": old, "new_string": new, "replace_all": all});
+        Round::tool_call(id, "edit_file", arguments)
+    };
+    let server = MockServer::start(vec![
+        edit("call_1", "", "More.\n", true),
+        edit("call_2", "", "More.\n", false),
+        edit("call_3", "# Brand\n", "# Brand\nMore.\n", false),
+        Round::text("Added."),
+    ])
+    .await;
+    let ai = runtime_with_edit_file(&server, "edit-feedback-empty").await;
+
+    ai.prompt("Add a line.")
+        .collect()
+        .await
+        .expect("the prompt must complete");
+
+    let requests = server.requests();
+    for refused in &tool_results(&requests[2])[..2] {
+        assert!(refused.contains("names no place in the file"), "{refused}");
+        assert!(refused.contains("last line as old_string"), "{refused}");
+    }
+    assert_eq!(
+        std::fs::read_to_string(&path).expect("the file is read"),
+        "# Brand\nMore.\n"
+    );
+}

@@ -642,9 +642,8 @@ impl SharedToolSpec {
 /// [`ToolExecutorTrait`](crate::tools::ToolExecutorTrait) implementors
 /// produce — wherever the prompt loop expects a `ToolExecutorFn`.
 ///
-/// Unlike [`BuiltinToolExecutorAdapter`] it honors the executor's own
-/// `validate_args` hook: built-ins validate inside `execute`, but an external
-/// executor was promised its validator runs first.
+/// The executor's own `validate_args` runs first, as it does for a built-in
+/// in [`BuiltinExecutor`](crate::tools::builtins::BuiltinExecutor).
 struct ExecutorTraitAdapter {
     executor: Arc<crate::tools::BoxedToolExecutor>,
 }
