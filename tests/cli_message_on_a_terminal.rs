@@ -140,9 +140,56 @@ async fn an_answer_that_starts_over_says_so_beside_it() {
 }
 
 fn interrupt(run: &tokio::process::Child) {
+    send(run, nix::sys::signal::Signal::SIGINT);
+}
+
+fn send(run: &tokio::process::Child, signal: nix::sys::signal::Signal) {
     let id = run.id().and_then(|id| i32::try_from(id).ok());
     let id = nix::unistd::Pid::from_raw(id.expect("it runs"));
-    nix::sys::signal::kill(id, nix::sys::signal::Signal::SIGINT).expect("it is told");
+    nix::sys::signal::kill(id, signal).expect("it is told");
+}
+
+/// The first SIGTERM lets the answer finish. Whoever sends a second one does
+/// not want to wait for it, and what there is of it is kept.
+#[tokio::test]
+async fn a_second_sigterm_ends_the_answer_and_keeps_what_there_is() {
+    use nix::sys::signal::Signal::SIGTERM;
+    for times in [1, 2] {
+        let server = MockServer::start(vec![slow(LONG), Round::text("All of it.")]).await;
+        let dir = project(&server);
+        let mut run = chat(dir.path(), &["--create", "-m", "Count."]);
+        run.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let run = run.spawn().expect("the binary starts");
+        while server.request_count() == 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(900)).await;
+        send(&run, SIGTERM);
+        if times == 2 {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            send(&run, SIGTERM);
+        }
+        let output = run.wait_with_output().await.expect("it ends");
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        if times == 1 {
+            assert_eq!(output.status.code(), Some(0), "{output:?}");
+            assert_eq!(stdout.trim_end(), LONG);
+            continue;
+        }
+        assert_eq!(output.status.code(), Some(143), "{output:?}");
+        assert_eq!(stdout, "");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("The answer so far is saved"), "{stderr}");
+
+        let next = chat(dir.path(), &["-m", "Go on."]).output().await;
+        assert!(next.expect("the binary runs").status.success());
+        let sent = server.requests()[1]["messages"].to_string();
+        assert!(
+            sent.contains("alpha beta") && !sent.contains("lambda"),
+            "{sent}"
+        );
+    }
 }
 
 /// Half an answer is no answer to a program.
