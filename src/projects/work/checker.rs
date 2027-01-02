@@ -101,8 +101,9 @@ pub struct AgentVerdict {
     /// stands there. Show these: a model that is asked again may give in.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub taken_back: Vec<String>,
-    /// Whether it was asked about each file and not about each place that
-    /// changed, because there were very many. It saw less closely then.
+    /// Whether it was asked about whole files, or the rest of one, and not
+    /// about each place that changed, because there were very many or the
+    /// change is very long. It looked less closely then.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub by_file: bool,
     /// What it used, by provider. That is in what the task
@@ -233,7 +234,7 @@ impl Setup {
         opened.ok().map(|opened| opened.id)
     }
 
-    /// What it says at the end, and whether it was asked of whole files only.
+    /// What it says at the end, and whether it was asked about whole files.
     /// `None` when it ends without a word on that.
     async fn hears_the_checker(
         &self,
@@ -292,7 +293,7 @@ impl Setup {
             }
             before = Some(last.row.clone());
         }
-        Ok(said.map(|said| (said, places.are_files)))
+        Ok(said.map(|said| (said, places.have_files)))
     }
 }
 

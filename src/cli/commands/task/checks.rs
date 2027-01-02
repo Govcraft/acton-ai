@@ -83,7 +83,7 @@ pub(in crate::cli::commands) fn of_check(
         }
         if said.by_file {
             lines.push(
-                "Very many places changed, so it was asked about each file, and not about each \
+                "The change is long, so it was asked about whole files, and not about each \
                  place. It looked less closely."
                     .to_string(),
             );

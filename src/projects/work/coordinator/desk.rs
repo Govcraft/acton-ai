@@ -931,7 +931,10 @@ fn why_said(check: &TaskCheck) -> String {
         ));
     }
     if said.by_file {
-        says.push_str(". Very many places changed, so it was asked about each file only");
+        says.push_str(
+            ". The change is long, so it was asked about whole files and not about each place, \
+             and looked less closely",
+        );
     }
     says
 }
@@ -986,7 +989,7 @@ mod tests {
             "by the word of an agent, reviewer, which is no proof. No command ran",
             "reviewer said why: It works.",
             "the user has to look at it: a.py, line 9: +round(x)",
-            "about each file only",
+            "about whole files and not about each place",
         ] {
             assert!(agent.contains(part), "{part}: {agent}");
         }
