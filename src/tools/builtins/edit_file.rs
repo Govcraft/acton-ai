@@ -93,6 +93,19 @@ impl EditFileArgs {
         let why = ends("new_string", &self.new_string)?;
         Some(ToolError::execution_failed("edit_file", why))
     }
+
+    /// In how many places of `content` the text is replaced, or why it is in
+    /// none: the file doesn't have it, or not only once.
+    fn places_in(&self, content: &str) -> Result<usize, ToolError> {
+        let why = match content.matches(&self.old_string).count() {
+            0 => edit_feedback::not_found(content, &self.old_string, &self.new_string),
+            several if several > 1 && !self.replace_all => {
+                edit_feedback::ambiguous(content, &self.old_string, several)
+            }
+            places => return Ok(places),
+        };
+        Err(ToolError::execution_failed("edit_file", why))
+    }
 }
 
 /// What is said to an edit with an empty `old_string`.
@@ -217,6 +230,21 @@ impl EditFileTool {
             .with_unwritable(self.unwritable.clone())
     }
 
+    /// Why a call with `args` finds no place for its text in `file` as it is
+    /// now. `None` also when that can't be told yet: the call looks again
+    /// when it runs.
+    ///
+    /// The answer shows lines of the file, so this is for one that the model
+    /// has read.
+    pub(crate) fn finds_no_place(args: Value, file: &Path) -> Option<ToolError> {
+        let args = EditFileArgs::parse(args).ok()?;
+        // A pipe would keep whoever reads it waiting.
+        if !std::fs::symlink_metadata(file).ok()?.is_file() {
+            return None;
+        }
+        args.places_in(&std::fs::read_to_string(file).ok()?).err()
+    }
+
     /// Returns the tool configuration for registration.
     #[must_use]
     pub fn config() -> ToolConfig {
@@ -337,22 +365,7 @@ impl ToolExecutorTrait for EditFileTool {
                 return Err(refused);
             }
 
-            // Count occurrences
-            let match_count = content.matches(&args.old_string).count();
-
-            if match_count == 0 {
-                return Err(ToolError::execution_failed(
-                    "edit_file",
-                    edit_feedback::not_found(&content, &args.old_string, &args.new_string),
-                ));
-            }
-
-            if !args.replace_all && match_count > 1 {
-                return Err(ToolError::execution_failed(
-                    "edit_file",
-                    edit_feedback::ambiguous(&content, &args.old_string, match_count),
-                ));
-            }
+            let match_count = args.places_in(&content)?;
 
             // Perform replacement
             let new_content = if args.replace_all {

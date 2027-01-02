@@ -12,7 +12,8 @@
 //!
 //! The refusal says what to do. A file that is new or empty is written
 //! without a question, and `edit_file` needs none of this: it names the text
-//! that it replaces.
+//! that it replaces. When that text isn't in a file that the chat has read,
+//! the model hears so before a person is asked about the edit.
 //!
 //! What a file held is not kept, only a hash of it. A conversation that is
 //! opened again begins with nothing known.
