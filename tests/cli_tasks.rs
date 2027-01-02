@@ -310,6 +310,36 @@ async fn a_file_that_one_side_deleted_is_named() {
     assert!(merged.contains(says), "{merged}");
 }
 
+/// An agent that leaves it at what the branch has may have given up too soon.
+#[tokio::test]
+async fn a_change_of_which_a_fit_left_nothing_can_be_put_back() {
+    let theirs = json!({ "path": "milk.txt", "content": "sour\n" });
+    let server = MockServer::start(vec![
+        writes("milk.txt"),
+        Round::text("There is milk now."),
+        Round::tool_call("looks", "read_file", json!({ "path": "milk.txt" })),
+        Round::tool_call("yields", "write_file", theirs),
+        Round::text("I left yours."),
+    ])
+    .await;
+    let place = place(&server);
+    place.run(&["project", "new", "Shop"]).await;
+    place.run(&["task", "new", "Add milk"]).await;
+    std::fs::write(place.shop.join("milk.txt"), "sour\n").expect("written");
+    git(&place.shop, &["add", "."]);
+    git(&place.shop, &["commit", "--quiet", "-m", "Sour milk"]);
+
+    let fitted = place.run(&["task", "fit", "1"]).await;
+    let way = "task fit 1 --back` puts the change from before back";
+    assert!(fitted.contains("Nothing of it is left"), "{fitted}");
+    assert!(fitted.contains(way), "{fitted}");
+    let shown = place.run(&["task", "show", "1"]).await;
+    assert!(shown.contains(way), "{shown}");
+    place.run(&["task", "fit", "1", "--back"]).await;
+    let lines = place.run(&["task", "diff", "1"]).await;
+    assert!(lines.contains("+fresh"), "{lines}");
+}
+
 /// The project's command looks at what an agent changed, and sends it back to
 /// work.
 #[tokio::test]

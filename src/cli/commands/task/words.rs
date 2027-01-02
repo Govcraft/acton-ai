@@ -337,7 +337,15 @@ pub(super) fn kept_by(tasks: &[u32]) -> Option<String> {
 pub(super) fn after(number: u32, change: &Change) -> Option<String> {
     let program = program_name();
     if change.files.is_empty() {
-        return Some(format!("`{program} task close {number}` is done with it."));
+        let closes = format!("`{program} task close {number}` is done with it");
+        // An agent that fitted its change may have dropped it too soon.
+        return Some(match change.fitted.is_some() && change.has_other_version {
+            true => format!(
+                "Nothing of it is left to merge. `{program} task fit {number} --back` puts the \
+                 change from before back, and {closes} and with that one."
+            ),
+            false => format!("{closes}."),
+        });
     }
     Some(match &change.fits {
         Ok(into) => {
