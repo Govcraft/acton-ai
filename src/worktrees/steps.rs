@@ -74,6 +74,9 @@ pub(super) struct Looked {
     pub(super) began: Began,
 }
 
+/// The name of a file that nobody has, to ask git about.
+const NO_FILE: &str = "acton-ai-asks-whether-git-sees-this";
+
 impl Steps {
     /// The steps for the repository that `folder` is in, with its worktrees
     /// in `all`.
@@ -194,14 +197,19 @@ impl Steps {
         }
     }
 
-    /// Whether git ignores the person's folder. One that is only empty is in
-    /// no `tree` either, and an agent can well begin there.
+    /// Whether git ignores what an agent would write in the person's folder:
+    /// nobody would see it in the change, and it would go with the worktree.
+    /// A folder that is only empty is in no `tree` either, and an agent can
+    /// well begin there.
+    ///
+    /// Git is asked about a file in it. `build/*` ignores each of those, and
+    /// not the folder.
     pub(super) async fn is_left_out(&self, tree: &str) -> Result<bool, GitFailed> {
         if self.inside.as_os_str().is_empty() || self.has(tree, &self.inside).await? {
             return Ok(false);
         }
         let asked = self.theirs.git(["check-ignore", "-q", "--"]);
-        let said = asked.arg(&self.inside).said().await?;
+        let said = asked.arg(self.inside.join(NO_FILE)).said().await?;
         match said.code {
             Some(0) => Ok(true),
             Some(1) => Ok(false),

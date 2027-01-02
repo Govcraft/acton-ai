@@ -299,6 +299,23 @@ async fn an_empty_folder_is_there_to_work_in() {
     assert!(copy.folder.is_dir());
 }
 
+/// What an agent wrote there would be in no change, and go with the worktree.
+#[tokio::test]
+async fn an_empty_folder_whose_files_git_ignores_has_no_worktree() {
+    let shop = Repository::new();
+    shop.write(".gitignore", "build/*\n/out/\n");
+    shop.commit("what to ignore");
+    for folder in ["build", "out/new", "own"] {
+        std::fs::create_dir_all(shop.top().join(folder)).expect("made");
+    }
+    shop.write("own/.gitignore", "*\n");
+    for folder in ["build", "out/new", "own"] {
+        let steps = shop.steps_from(folder).await.expect("steps");
+        let none = steps.begin("a task".into(), 1).await;
+        assert_eq!(none, Err(NotMade::LeftOutByGit), "{folder}");
+    }
+}
+
 /// What a link there leads to is somebody else's.
 #[cfg(unix)]
 #[tokio::test]

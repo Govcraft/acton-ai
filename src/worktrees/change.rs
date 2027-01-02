@@ -579,7 +579,7 @@ pub enum NotMade {
     NotInGit,
     /// The repository has no commit yet.
     NoCommitYet,
-    /// The folder is one that git ignores or finds no file in.
+    /// Git ignores what is new in the folder, and has no file of it.
     LeftOutByGit,
     /// Files clash from a merge that isn't finished.
     UnfinishedMerge,
@@ -702,7 +702,7 @@ impl std::fmt::Display for NotMade {
             }
             Self::NotInGit => f.write_str("the folder is in no git repository"),
             Self::NoCommitYet => f.write_str("the repository has no commit yet"),
-            Self::LeftOutByGit => f.write_str("git ignores the folder"),
+            Self::LeftOutByGit => f.write_str("git ignores what is new in the folder"),
             Self::UnfinishedMerge => {
                 f.write_str("files in the folder clash from a merge that isn't finished")
             }
