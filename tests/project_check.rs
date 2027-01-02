@@ -621,15 +621,12 @@ async fn a_fitted_change_is_checked_with_what_the_branch_has() {
 }
 
 /// The second agent names a file as its tools take it, and so does the person
-/// whose folder it is.
+/// whose folder it is. That may be a new one, which git doesn't know.
 #[tokio::test]
 async fn places_are_named_from_the_projects_own_folder() {
     let machine = Machine::new();
     let counter = machine.shop().join("counter");
     std::fs::create_dir(&counter).expect("made");
-    std::fs::write(counter.join("till.txt"), "empty\n").expect("written");
-    git(&machine.shop(), &["add", "."]);
-    git(&machine.shop(), &["commit", "--quiet", "-m", "a counter"]);
     let app = machine.app(|project| project.folders = vec![counter]).await;
     app.is_looked_at_by("reviewer").await;
     let one = app.hands_out("write note.txt gives in").await;

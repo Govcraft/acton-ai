@@ -296,7 +296,7 @@ impl Way {
                 .ask_with_timeout(LookAtTask { number }, LIST_LIMIT);
             match look.await.map(|looked| looked.result) {
                 Ok(Ok(change)) => {
-                    say_if_it_merges(&change, says);
+                    say_if_it_merges(&change.as_seen_in_the_folder(), says);
                     Some((number, change))
                 }
                 Ok(Err(_)) | Err(_) => {
@@ -531,20 +531,22 @@ impl Way {
         let looked = self.work.ask_with_timeout(look, GIT_LIMIT).await;
         let looked = looked.map_err(|error| error.to_string())?.result;
         let change = looked.map_err(|why| why.to_string())?;
-        let clashes = match &change.fits {
-            Err(NotMerged::Clashes(files)) => files.clone().into(),
-            Ok(_) => {
+        let seen = change.as_seen_in_the_folder();
+        let clashes = match (&seen.fits, &change.fits) {
+            // The person reads the names from the top, as everywhere.
+            (_, Err(NotMerged::Clashes(files))) => files.clone().into(),
+            (Ok(_), _) => {
                 return Ok(Value::from(format!(
                     "Nothing was done: the change of task {number} can be merged as it is, and \
                      only the user does that."
                 )));
             }
-            Err(why @ NotMerged::StillClashes(_)) => {
+            (Err(why @ NotMerged::StillClashes(_)), _) => {
                 return Ok(Value::from(format!(
                     "Nothing was done: {why}. Have its agent finish that with `tell_task`."
                 )));
             }
-            Err(why) => {
+            (Err(why), _) => {
                 return Ok(Value::from(format!(
                     "Nothing was done, because that would not help: {why}. Tell the user."
                 )));
@@ -602,8 +604,9 @@ impl Way {
         let (files, text) = match is_under_way {
             true => ("files_so_far", "change_so_far"),
             false => {
-                say_if_it_merges(&change, &mut says);
-                say_what_clashed(&change, &mut says);
+                let seen = change.as_seen_in_the_folder();
+                say_if_it_merges(&seen, &mut says);
+                say_what_clashed(&seen, &mut says);
                 ("files", "change")
             }
         };
@@ -612,7 +615,10 @@ impl Way {
             return Ok(says);
         }
         says["where"] = json!(NOT_IN_THE_FOLDER);
-        says[files] = files_of(&change.files, Path::new(""));
+        says[files] = files_of(&change.files, &change.inside);
+        if let Some(names) = names_from_the_top(&change.inside) {
+            says["names_in_change"] = json!(names);
+        }
         says[text] = json!(self.text_of(number, &change).await);
         Ok(says)
     }
@@ -715,6 +721,7 @@ fn say_what_is_shared(
             let shared = shared
                 .filter(|path| is_apart && has(path))
                 .take(MOST_SHARED);
+            let shared = shared.map(|path| seen_from(&own.inside, path));
             let shared: Vec<_> = shared.map(|path| path.display().to_string()).collect();
             (!shared.is_empty()).then(|| json!({ "task": number, "files": shared }))
         });
@@ -778,6 +785,18 @@ fn has_it_from(task: &Task, other: &Task, view: &ProjectView) -> bool {
         from = before.filter(|before| *before < number);
     }
     false
+}
+
+/// What is said of the names in a change's text, which git gives from the top,
+/// where the folder that one works in is below that.
+pub(in crate::projects::work) fn names_from_the_top(inside: &Path) -> Option<String> {
+    (!inside.as_os_str().is_empty()).then(|| {
+        format!(
+            "They begin at the top of the repository. Your folder is {} in it, and `files` has \
+             the names for your tools.",
+            inside.display()
+        )
+    })
 }
 
 /// The files of a change, as they are called in the folder `inside` of the

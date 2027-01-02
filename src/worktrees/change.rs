@@ -93,6 +93,10 @@ pub struct Change {
     /// Whether the worktree has the change from before it was fitted too, or
     /// the fitted one, where the person [went back](super::SwapVersions).
     pub has_other_version: bool,
+    /// The person's folder, by its way from the top of the repository. Empty
+    /// where it is the top. Every file here is named from the top: see
+    /// [`as_seen_in_the_folder`](Self::as_seen_in_the_folder).
+    pub inside: PathBuf,
 }
 
 /// Where a change clashed with the branch that it was fitted to.
@@ -306,7 +310,50 @@ impl fmt::Display for MadeOf {
     }
 }
 
+impl NotMerged {
+    /// The same, with each file called what `seen` says.
+    fn with_names(&self, seen: impl Fn(&PathBuf) -> PathBuf) -> Self {
+        let seen = |files: &[PathBuf]| files.iter().map(&seen).collect();
+        match self {
+            Self::Clashes(files) => Self::Clashes(seen(files)),
+            Self::StillClashes(files) => Self::StillClashes(seen(files)),
+            Self::NeedsEditsCommitted(files) => Self::NeedsEditsCommitted(seen(files)),
+            Self::InTheWay(files) => Self::InTheWay(seen(files)),
+            Self::Left(files) => Self::Left(seen(files)),
+            why => why.clone(),
+        }
+    }
+}
+
 impl Change {
+    /// The same, with every file named from the person's folder, as the tools
+    /// of an agent there take it. What is asked about this change, such as
+    /// one file's difference, still goes by the names from the top.
+    #[must_use]
+    pub fn as_seen_in_the_folder(&self) -> Self {
+        let seen = |file: &PathBuf| seen_from(&self.inside, file);
+        let files = self.files.iter().map(|file| ChangedFile {
+            path: seen(&file.path),
+            how: match &file.how {
+                HowChanged::Renamed(was) => HowChanged::Renamed(seen(was)),
+                how => how.clone(),
+            },
+            ..file.clone()
+        });
+        let left_out = self.left_out.iter().map(|left| match left {
+            LeftOut::Repository(path) => LeftOut::Repository(seen(path)),
+            LeftOut::TooLarge(path) => LeftOut::TooLarge(seen(path)),
+        });
+        Self {
+            files: files.collect(),
+            left_out: left_out.collect(),
+            fits: self.fits.clone().map_err(|why| why.with_names(seen)),
+            fitted: self.fitted.as_ref().map(Fitted::as_seen_by_the_agent),
+            inside: PathBuf::new(),
+            ..self.clone()
+        }
+    }
+
     /// What this change makes of a file that clashed when it was
     /// [fitted](Self::fitted).
     #[must_use]
@@ -655,7 +702,7 @@ impl std::fmt::Display for NotMade {
             }
             Self::NotInGit => f.write_str("the folder is in no git repository"),
             Self::NoCommitYet => f.write_str("the repository has no commit yet"),
-            Self::LeftOutByGit => f.write_str("git ignores the folder or has no file in it"),
+            Self::LeftOutByGit => f.write_str("git ignores the folder"),
             Self::UnfinishedMerge => {
                 f.write_str("files in the folder clash from a merge that isn't finished")
             }

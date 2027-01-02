@@ -50,8 +50,7 @@ impl Steps {
         let other = self.look(&make.from).await?;
         self.no_filter_is_missed().await?;
         let tree = self.tree_of(&other.change).await?;
-        let is_there = self.inside.as_os_str().is_empty() || self.has(&tree, &self.inside).await?;
-        if !is_there {
+        if self.is_left_out(&tree).await? {
             return Err(NotMade::LeftOutByGit);
         }
         let of = other.about;

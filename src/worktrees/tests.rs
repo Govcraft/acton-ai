@@ -267,6 +267,54 @@ async fn a_folder_inside_the_repository_is_the_folder_in_the_worktree() {
     assert_eq!(shop.git(&["worktree", "list"]).lines().count(), 2);
 }
 
+/// Git knows nothing of a folder without files.
+#[tokio::test]
+async fn an_empty_folder_is_there_to_work_in() {
+    let shop = Repository::new();
+    std::fs::create_dir_all(shop.top().join("web/new")).expect("made");
+    let steps = shop.steps_from("web/new").await.expect("steps");
+    let tree = steps.begin("a task".into(), 1).await.expect("made");
+    assert_eq!(tree.folder, tree.top.join("web/new"));
+    assert!(tree.folder.is_dir());
+    write(&tree.folder, "page.html", "<p>\n");
+    steps.look(&tree.id).await.expect("looked at");
+
+    // The agent takes all of it away again, and goes on another day.
+    std::fs::remove_dir_all(tree.top.join("web")).expect("removed");
+    let looked = steps.look(&tree.id).await.expect("looked at");
+    assert!(steps
+        .take_up(&tree.id)
+        .await
+        .expect("taken up")
+        .folder
+        .is_dir());
+    let again = steps.look(&tree.id).await.expect("looked at");
+    assert_eq!(looked.id, again.id, "an empty folder is no change");
+    let make = MakeWorktreeFrom {
+        made_for: "a look".into(),
+        from: tree.id.clone(),
+        only_reads: true,
+    };
+    let copy = steps.begin_from(make, 2).await.expect("made");
+    assert!(copy.folder.is_dir());
+}
+
+/// What a link there leads to is somebody else's.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_missing_folder_is_not_made_through_a_link() {
+    let shop = Repository::new();
+    std::fs::create_dir_all(shop.top().join("web/new")).expect("made");
+    let steps = shop.steps_from("web/new").await.expect("steps");
+    let tree = steps.begin("a task".into(), 1).await.expect("made");
+    std::fs::remove_dir_all(tree.top.join("web")).expect("removed");
+    let elsewhere = tempfile::tempdir().expect("a folder");
+    std::os::unix::fs::symlink(elsewhere.path(), tree.top.join("web")).expect("linked");
+    steps.take_up(&tree.id).await.expect("taken up");
+    let made = std::fs::read_dir(elsewhere.path()).expect("read").count();
+    assert_eq!(made, 0);
+}
+
 #[tokio::test]
 async fn a_folder_that_can_have_none_says_why() {
     let outside = tempfile::tempdir().expect("a folder");

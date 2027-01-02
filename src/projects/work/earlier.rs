@@ -9,7 +9,7 @@ use acton_reactive::prelude::*;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use super::coordinator::{files_of, MOST_OF_A_CHANGE};
+use super::coordinator::{files_of, names_from_the_top, MOST_OF_A_CHANGE};
 use super::runs::GIT_LIMIT;
 use crate::messages::ToolDefinition;
 use crate::tools::{MayChange, ToolError, ToolExecutionFuture, ToolExecutorTrait};
@@ -112,12 +112,8 @@ impl EarlierChange {
             "files": files_of(&start.files, &self.inside),
             "change": &text[..end],
         });
-        if !self.inside.as_os_str().is_empty() {
-            says["names_in_change"] = json!(format!(
-                "They begin at the top of the repository. Your folder is {} in it, and `files` \
-                 has the names for your tools.",
-                self.inside.display()
-            ));
+        if let Some(names) = names_from_the_top(&self.inside) {
+            says["names_in_change"] = json!(names);
         }
         if end < text.len() || start.diff.is_cut {
             says["more"] = json!(MORE);
