@@ -100,8 +100,12 @@ impl Place {
 
     /// How often the person was asked about a write.
     fn asked_about_writes(&self) -> usize {
+        self.asked_about("write_file")
+    }
+
+    fn asked_about(&self, name: &str) -> usize {
         let asked = self.asked.lock().expect("unpoisoned");
-        asked.iter().filter(|tool| *tool == "write_file").count()
+        asked.iter().filter(|tool| *tool == name).count()
     }
 }
 
@@ -173,6 +177,40 @@ async fn a_part_is_not_enough_and_an_edit_tells_nothing_of_the_rest() {
     assert!(told[2].contains("have not read it"), "{}", told[2]);
     assert!(told[4].contains("only 2 of its 4 lines"), "{}", told[4]);
     assert!(told[6].contains("success"), "{}", told[6]);
+}
+
+#[tokio::test]
+async fn nobody_is_asked_about_an_edit_that_finds_no_place_in_a_file_that_was_read() {
+    let place = Place::new(vec![
+        read("a.txt"),
+        edit("a.txt", "one two too", "1"),
+        edit("a.txt", "one", "1"),
+        // Right again once the edit before it is made.
+        edit("a.txt", "two", "one"),
+        edit("a.txt", "one three", "done"),
+        done(),
+    ])
+    .await;
+    place.put("a.txt", "one two one\n");
+    place.turn().await;
+    let told = place.told();
+    assert!(told[1].contains("not found"), "{}", told[1]);
+    assert!(told[1].contains("one two one"), "{}", told[1]);
+    assert!(told[2].contains("2 times"), "{}", told[2]);
+    assert!(told[3].contains("success"), "{}", told[3]);
+    assert!(told[4].starts_with("Error"), "{}", told[4]);
+    assert_eq!(place.asked_about("edit_file"), 1);
+    assert_eq!(place.holds("a.txt"), "one one one\n");
+}
+
+/// What the tool says of the edit shows lines of the file.
+#[tokio::test]
+async fn an_edit_of_a_file_that_was_not_read_is_asked_about_first() {
+    let place = Place::new(vec![edit("a.txt", "there", "1"), done()]).await;
+    place.put("a.txt", "one\n");
+    place.turn().await;
+    assert_eq!(place.asked_about("edit_file"), 1);
+    assert!(place.told()[0].starts_with("Error"), "{}", place.told()[0]);
 }
 
 #[tokio::test]

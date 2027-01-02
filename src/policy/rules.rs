@@ -52,8 +52,8 @@ pub enum DenialReason {
         /// The tool the model asked for.
         tool_name: String,
     },
-    /// Its arguments alone show that it cannot work, so nobody was asked
-    /// about it. The model reads what the tool would have answered.
+    /// Its arguments, or the file it would change, show that it cannot work,
+    /// so nobody was asked about it. The model reads what the tool would have answered.
     CannotWork {
         /// What the tool says of it.
         why: String,
@@ -199,8 +199,8 @@ pub enum Decider {
     /// findings, and only the second one is evidence.
     ///
     /// On a refused call it means that the rules would have had somebody
-    /// asked, and nobody was: its arguments alone show that it
-    /// [cannot work](DenialReason::CannotWork).
+    /// asked, and nobody was: its arguments, or the file it would change, show
+    /// that it [cannot work](DenialReason::CannotWork).
     Rules,
     /// An allowlist admitted or refused it.
     Allowlist,

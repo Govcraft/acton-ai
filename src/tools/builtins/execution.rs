@@ -14,7 +14,9 @@ use std::sync::Arc;
 
 use serde_json::Value;
 
-use super::{with_sent_before, WriteFileTool, EDIT_FILE_TOOL, READ_FILE_TOOL, WRITE_FILE_TOOL};
+use super::{
+    with_sent_before, EditFileTool, WriteFileTool, EDIT_FILE_TOOL, READ_FILE_TOOL, WRITE_FILE_TOOL,
+};
 use crate::known_files::{KnownFiles, Knows, Seen};
 use crate::tools::definition::BoxedToolExecutor;
 use crate::tools::sandbox::SandboxedExecution;
@@ -159,17 +161,31 @@ impl BuiltinExecutor {
         })
     }
 
-    /// Why `write_file` would not replace its file, as it is now. It is
-    /// asked before a person is.
-    pub(crate) async fn unread(&self, args: Value, known: &KnownFiles) -> Option<ToolError> {
-        if self.tool_name != WRITE_FILE_TOOL {
-            return None;
-        }
+    /// Why `write_file` would not replace its file, or `edit_file` not find
+    /// its text there, as the file is now. It is asked before a person is.
+    ///
+    /// An edit is held against a file only when the chat has read some of
+    /// it: what the tool says of any other would show the model lines that
+    /// nobody let it read.
+    pub(crate) async fn fails_on_its_file(
+        &self,
+        args: Value,
+        known: &KnownFiles,
+    ) -> Option<ToolError> {
+        let look = match self.tool_name.as_str() {
+            WRITE_FILE_TOOL => WriteFileTool::unread,
+            EDIT_FILE_TOOL => EditFileTool::finds_no_place,
+            _ => return None,
+        };
         let MayChange::File(file) = self.may_change(&args) else {
             return None;
         };
-        let args = known.of(&file).await.beside(args);
-        let look = tokio::task::spawn_blocking(move || WriteFileTool::unread(args, &file));
+        let knows = known.of(&file).await;
+        if self.tool_name == EDIT_FILE_TOOL && knows == Knows::Nothing {
+            return None;
+        }
+        let args = knows.beside(args);
+        let look = tokio::task::spawn_blocking(move || look(args, &file));
         look.await.ok().flatten()
     }
 

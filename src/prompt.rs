@@ -366,10 +366,11 @@ pub trait ToolExecutorFn: Send + Sync {
         }
     }
 
-    /// Why a call would be refused for a file that the chat has not read. It
-    /// is asked before a person is asked about the call.
+    /// Why a call is sure to fail on its file as that is now: the chat has not
+    /// read what the call replaces, or the text to replace isn't there. It is
+    /// asked before a person is asked about the call.
     #[doc(hidden)]
-    fn unread<'a>(
+    fn fails_on_its_file<'a>(
         &'a self,
         args: &'a serde_json::Value,
         known: &'a KnownToTools,
@@ -479,13 +480,13 @@ impl ToolExecutorFn for crate::tools::builtins::BuiltinExecutor {
         crate::tools::builtins::BuiltinExecutor::call_knowing(self, args, sent_before, &known.0)
     }
 
-    fn unread<'a>(
+    fn fails_on_its_file<'a>(
         &'a self,
         args: &'a serde_json::Value,
         known: &'a KnownToTools,
     ) -> BoxFuture<'a, Option<ToolError>> {
-        let unread = crate::tools::builtins::BuiltinExecutor::unread;
-        Box::pin(unread(self, args.clone(), &known.0))
+        let fails = crate::tools::builtins::BuiltinExecutor::fails_on_its_file;
+        Box::pin(fails(self, args.clone(), &known.0))
     }
 
     fn may_change(&self, args: &serde_json::Value) -> MayChange {

@@ -1054,10 +1054,14 @@ impl ToolStep {
         tool.executor.cannot_work(arguments, self.sent_before)
     }
 
-    /// What the tool says of a file that the model has not read.
-    async fn unread(&self) -> Option<ToolError> {
+    /// What the tool says of a call that is sure to fail on its file as that
+    /// is now. The calls before it that change something have ended.
+    async fn fails_on_its_file(&self) -> Option<ToolError> {
         let (tool, known) = (self.tool.as_ref()?, self.known.as_ref()?);
-        tool.executor.unread(&self.call.arguments, known).await
+        let executor = &tool.executor;
+        executor
+            .fails_on_its_file(&self.call.arguments, known)
+            .await
     }
 
     /// What the tool says that the call may change.
@@ -1239,7 +1243,7 @@ impl ToolStep {
         if self.needs_approval() {
             let error = std::panic::catch_unwind(AssertUnwindSafe(|| self.cannot_work()))?;
             let error = match error {
-                None => self.unread().await,
+                None => self.fails_on_its_file().await,
                 error => error,
             };
             if let Some(error) = error {

@@ -261,6 +261,7 @@ Makes targeted string replacements in a file.
   At most six lines are quoted, with at most 160 characters of each. A line can be a whole paragraph: text is looked for inside a long line too, and the part quoted is the part that is close, kept around the place where it first differs from `old_string`, with `...` where the line was cut. The closest text is looked for in the first 50,000 lines or 4 MB of the file; past that, the error says the file was too large to search in full instead of saying nothing is close.
 - With `replace_all`, a match that is part of a longer word is replaced like any other: replacing `long` also changes `longtable`. When some matches were whole words and others were not, the result carries a `warning` that names up to five of the longer words with their lines. The edit is still made. A call whose every match is part of a longer word, such as renaming a prefix, gets no warning.
 - Returns a simple diff-style output showing what changed.
+- In a turn or a conversation built with `read_before_replacing()`, a person is not asked about an edit whose `old_string` isn't in the file, or is there more than once without `replace_all`, when the model has read some of that file. The model gets the tool's answer at once.
 - Marked as requiring sandbox (`sandboxed: true`).
 
 ---

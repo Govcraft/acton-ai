@@ -314,6 +314,8 @@ Set `record_chat = false` under `[cli]` to keep none. A chat on a terminal that 
 
 `write_file` doesn't replace a file that the chat has not read whole with `read_file`, or that somebody changed since. You are not asked about such a call, and the model is told to read the file first. This holds for a project's tasks too. A command that `bash` runs can still replace any file.
 
+You are not asked about an `edit_file` call either when the text it would replace isn't in the file, or is there more than once, and the chat has read some of that file. The model is told what the file says instead. For a file that the chat has not read, you are asked first, because that answer shows lines of it.
+
 Before `write_file` or `edit_file` changes a file, the chat keeps a copy of it, so that going back can undo the change. This is on in every chat, a one-shot `chat -m` included. The copies are in `kept/<conversation id>/` beside the session database.
 
 - **Commands.** Nobody knows beforehand which files a shell command or an MCP tool changes, so those are not kept. When a command changes a file the model had written before, the copy from before the model's change is still there.
