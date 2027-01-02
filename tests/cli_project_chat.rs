@@ -470,7 +470,9 @@ async fn whoever_left_is_asked_whether_the_tasks_go_on() {
             (&["Count in dozens."], Then::Answer(b"y")),
             (&["used in chats here"], Then::Enter("We need milk.")),
             (&["needs your OK"], Then::Answer(b"y")),
-            (&["1 at work"], Then::Press(b"\x04")),
+            // Not the row of the tasks: it can be late, and a key right behind
+            // an answer takes that back.
+            (&["Task 1, bash:", "allowed"], Then::Press(b"\x04")),
             (&["when you leave"], Then::Press(b"\x04")),
         ],
     )
