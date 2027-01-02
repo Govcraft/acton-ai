@@ -26,7 +26,7 @@ use crate::projects::work::{CheckOutcome, TaskCheck};
 use crate::projects::FolderUnusable;
 use crate::tell;
 use crate::types::ChangeId;
-use crate::worktrees::{Change, ChangedFile, HowChanged, NotMerged};
+use crate::worktrees::{Change, ChangedFile, HowChanged, MadeOf, NotMerged};
 
 /// The most of a change's text that one reading gives, in bytes.
 pub(in crate::projects::work) const MOST_OF_A_CHANGE: usize = 24_000;
@@ -661,7 +661,10 @@ fn say_what_clashed(change: &Change, says: &mut Value) {
         let (theirs, agents) = (&file.on_branch, &file.in_change);
         let at = file.path.display();
         let now = change.made_of(file);
-        format!("{at}: the user's branch {theirs}, and the agent {agents}. Now {now}.")
+        let is_gone = matches!(now, MadeOf::Deleted | MadeOf::StaysAway);
+        let named = file.still_named().filter(|_| is_gone);
+        let named = named.map_or_else(String::new, |named| format!(" {named}"));
+        format!("{at}: the user's branch {theirs}, and the agent {agents}. Now {now}.{named}")
     });
     let became: Vec<String> = became.take(MOST_SHARED).collect();
     if !became.is_empty() {

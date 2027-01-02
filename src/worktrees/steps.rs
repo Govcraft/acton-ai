@@ -556,6 +556,10 @@ impl Steps {
             }),
             None => None,
         };
+        let fitted = match &looked.about.clash {
+            Some(clash) => Some(self.with_names(clash.shown(), &looked.change).await),
+            None => None,
+        };
         Ok(Change {
             id: looked.id.clone(),
             worktree: looked.about.id.clone(),
@@ -566,7 +570,7 @@ impl Steps {
             wants_signing: self.wants_signing().await,
             after,
             brings: looked.began.brings.clone(),
-            fitted: looked.about.clash.as_ref().map(Clash::shown),
+            fitted,
             has_other_version: looked.about.other.is_some(),
         })
     }

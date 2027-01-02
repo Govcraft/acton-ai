@@ -55,7 +55,31 @@ fn whose(file: &NotMarked, is_named: bool) -> String {
             (false, false) => "Nothing is there by this name",
         },
     };
-    format!("{at}: the branch {theirs}, and you {yours}. {there}.")
+    let mut says = format!("{at}: the branch {theirs}, and you {yours}. {there}.");
+    if is_named && theirs.has_it() != yours.has_it() && !made_by_one(file) {
+        says.push_str(&format!(
+            " To delete it, run `rm {}`.",
+            in_a_shell(&at.to_string())
+        ));
+    }
+    if let Some(named) = file.still_named() {
+        says.push_str(&format!(" {named}"));
+    }
+    says
+}
+
+/// Whether one side made the file, so that the other has nothing to delete.
+fn made_by_one(file: &NotMarked) -> bool {
+    [&file.on_branch, &file.in_change].contains(&&SideDid::NeverHadIt)
+}
+
+/// A file's name as a shell takes it.
+fn in_a_shell(name: &str) -> String {
+    let is_plain = |it: char| it.is_alphanumeric() || "._-/".contains(it);
+    match name.chars().all(is_plain) && !name.starts_with('-') {
+        true => name.to_string(),
+        false => format!("-- '{}'", name.replace('\'', r"'\''")),
+    }
 }
 
 /// What the agent is told when its change was fitted to the branch.
@@ -82,7 +106,10 @@ pub(super) fn told(fitted: &Fitted) -> String {
         says.push_str(&format!(
             "\n\nThese clash too, and nothing in them shows it. Each was left as one side has \
              it:\n\n{}\nWhat you had is in commit {}, for `git show COMMIT:PATH`. A file that one \
-             side deleted was mostly deleted on purpose, so find out why before you keep it. Name \
+             side deleted was mostly deleted on purpose, so find out why before you keep it. \
+             Before you delete one, look at the files that still name it, and search for others that \
+             use it. Where one does, keep the file, or change what uses it, and say so. Without the \
+             `bash` tool you can't delete: leave the file then, and say that it is to go. Name \
              each of these files in your answer, and say what you did with it: the user can't see \
              it in the files.",
             list(&fitted.not_marked, |file| {
@@ -182,6 +209,7 @@ mod tests {
                 path: "tea.txt".into(),
                 on_branch: SideDid::Deleted,
                 in_change: SideDid::Changed,
+                named_by: vec!["shop.txt".into()],
             }],
             commits: Vec::new(),
             has_answer: false,
@@ -193,9 +221,14 @@ mod tests {
         let mut fitted = clash("a1");
         let yours = told(&fitted);
         let deleted = "- tea.txt: the branch deleted it, and you changed it. Yours is there now. \
-                       Delete it, unless your task needs it.";
+                       Delete it, unless your task needs it. To delete it, run `rm tea.txt`. \
+                       shop.txt still names it.";
         assert!(yours.contains(deleted), "{yours}");
         assert!(!yours.contains("git's marks"), "{yours}");
+        assert!(
+            yours.contains("keep the file, or change what uses it"),
+            "{yours}"
+        );
         assert!(yours.contains("What you had is in commit c3"), "{yours}");
         let mut says = |on_branch, in_change| {
             let path = "tea.txt".into();
@@ -203,11 +236,13 @@ mod tests {
                 path,
                 on_branch,
                 in_change,
+                named_by: Vec::new(),
             }];
             told(&fitted)
         };
         let gone = says(SideDid::Changed, SideDid::Deleted);
-        let whose = "The branch's is there now. Delete it if your task needs it gone.";
+        let whose = "The branch's is there now. Delete it if your task needs it gone. To delete \
+                     it, run `rm tea.txt`.\n";
         assert!(gone.contains(whose), "{gone}");
         // So that the rule at the end is the same one.
         let rule = "keep what the branch has, unless your task can't be done then";
@@ -221,6 +256,18 @@ mod tests {
         fitted.clashed = vec!["chai.txt".into()];
         let old = told(&fitted);
         assert!(old.contains("Nothing is there by this name."), "{old}");
+    }
+
+    #[test]
+    fn a_files_name_is_one_word_to_a_shell() {
+        for (name, word) in [
+            ("src/old_export.py", "src/old_export.py"),
+            ("my tea.txt", "-- 'my tea.txt'"),
+            ("-rf", "-- '-rf'"),
+            ("it's;x", r"-- 'it'\''s;x'"),
+        ] {
+            assert_eq!(in_a_shell(name), word);
+        }
     }
 
     #[test]

@@ -14,8 +14,9 @@ use acton_ai::agreements::Answer;
 use acton_ai::approval::desk;
 use acton_ai::prelude::*;
 use acton_ai::projects::work::{
-    AnswerCheck, CheckFailure, CheckOutcome, CheckStep, CheckTask, EnterProject, LookAtChecks,
-    ProjectView, StopTrials, TaskCheck, TaskError, TaskNow, TaskStage, TryCheck, Undecided,
+    AnswerCheck, CheckFailure, CheckOutcome, CheckStep, CheckTask, EnterProject, FitTask,
+    LookAtChecks, ProjectView, StopTrials, TaskCheck, TaskError, TaskNow, TaskStage, TryCheck,
+    Undecided,
 };
 use acton_ai::projects::CheckCommands;
 use acton_ai::session::asked::AnswerCall;
@@ -578,6 +579,44 @@ async fn a_second_agent_is_reminded_of_its_verdict_once() {
     let last = machine.model.heard.lock().expect("a lock").last().cloned();
     let last = last.expect("it was asked");
     assert_eq!(last.matches("You have not called `verdict` yet").count(), 1);
+    app.ends().await;
+}
+
+/// What the branch has by then is among the files that are checked.
+#[tokio::test]
+async fn a_fitted_change_is_checked_with_what_the_branch_has() {
+    let machine = Machine::new();
+    let app = machine
+        .checked_by("test -e beans.txt && ! grep sour shop.txt")
+        .await;
+    let one = app.hands_out("solve shop.txt coffee").await;
+    let check = app.check_of(one).await;
+    assert!(matches!(
+        check.outcome,
+        CheckOutcome::Undecided(Undecided::FailsWithoutToo(_))
+    ));
+    let shop = machine.shop();
+    std::fs::write(shop.join("beans.txt"), "fresh\n").expect("written");
+    std::fs::write(shop.join("shop.txt"), "tea and beans\n").expect("written");
+    git(&shop, &["add", "."]);
+    git(
+        &shop,
+        &["commit", "--quiet", "-m", "do: solve shop.txt both"],
+    );
+    let change = app.change(one).await.expect("read");
+    let fit = FitTask {
+        number: one,
+        change: change.id.clone(),
+        agreed: false,
+    };
+    let fits = app.work.ask(fit).await.expect("it answers").result;
+    fits.expect("it is fitted");
+    let passes = |view: &ProjectView| {
+        let task = view.task(one).map(|one| &one.task);
+        let check = task.and_then(|task| task.check.as_ref());
+        check.is_some_and(|check| check.outcome == CheckOutcome::Passed)
+    };
+    app.once(passes).await;
     app.ends().await;
 }
 

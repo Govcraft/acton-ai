@@ -311,7 +311,11 @@ fn one_sided(file: &NotMarked, has_answer: bool, change: &Change) -> String {
         MadeOf::Deleted => "This change deletes it.",
         _ => "This change has another version of it.",
     };
-    format!("{did} {now}")
+    let is_gone = matches!(change.made_of(file), MadeOf::Deleted | MadeOf::StaysAway);
+    match file.still_named().filter(|_| is_gone) {
+        Some(named) => format!("{did} {now} {}", line_of(&named)),
+        None => format!("{did} {now}"),
+    }
 }
 
 /// Which change a task has, now that the person went back or forth.

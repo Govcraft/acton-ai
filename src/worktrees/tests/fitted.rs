@@ -163,6 +163,7 @@ async fn a_clash_without_marks_is_named() {
         path: "short.txt".into(),
         on_branch: SideDid::Deleted,
         in_change: SideDid::Changed,
+        named_by: Vec::new(),
     };
     assert_eq!(fitted.not_marked, [gone]);
     assert_eq!(text(&tree, "short.txt"), "by the agent\n");
@@ -181,6 +182,35 @@ async fn a_clash_without_marks_is_named() {
     assert!(forth.expect("it clashed").has_answer);
     let now = running.look(&tree).await.expect("looked at");
     assert!(now.fits.is_ok(), "{:?}", now.fits);
+}
+
+/// The branch began to use what the agent deletes.
+#[tokio::test]
+async fn what_still_names_a_deleted_file_is_said() {
+    let shop = Repository::new();
+    shop.write("src/old_export.py", "x = 1\n");
+    shop.commit("an export");
+    let running = Running::over(shop.config()).await;
+    let tree = running.make().await.expect("made");
+    std::fs::remove_file(tree.top.join("src/old_export.py")).expect("removed");
+    shop.write("src/old_export.py", "x = 2\n");
+    shop.write("report.py", "from src.old_export import x\n");
+    shop.write("other.py", "my_old_exports = 1\n");
+    shop.commit("a report");
+
+    let fitted = running.fit(&tree).await.expect("fitted");
+    let named = |fitted: &Fitted| fitted.not_marked[0].named_by.clone();
+    assert_eq!(named(&fitted), [Path::new("report.py")]);
+    std::fs::remove_file(tree.top.join("src/old_export.py")).expect("removed");
+    let now = running.look(&tree).await.expect("looked at");
+    let clash = now.fitted.as_ref().expect("it was fitted");
+    assert_eq!(now.made_of(&clash.not_marked[0]), MadeOf::Deleted);
+    let says = clash.not_marked[0].still_named();
+    assert_eq!(says.as_deref(), Some("report.py still names it."));
+    // It is about the files as they are.
+    write(&tree.top, "report.py", "x = 2\n");
+    let now = running.look(&tree).await.expect("looked at");
+    assert!(named(now.fitted.as_ref().expect("it was")).is_empty());
 }
 
 #[tokio::test]
@@ -256,11 +286,13 @@ async fn a_file_that_one_side_renamed_and_the_other_deleted_is_named_by_both_nam
         path: "moved.txt".into(),
         on_branch: SideDid::RenamedTo("now.txt".into()),
         in_change: SideDid::Deleted,
+        named_by: Vec::new(),
     };
     let now = NotMarked {
         path: "now.txt".into(),
         on_branch: SideDid::RenamedFrom("moved.txt".into()),
         in_change: SideDid::NeverHadIt,
+        named_by: Vec::new(),
     };
     assert_eq!(fitted.not_marked, [was, now]);
 }

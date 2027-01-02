@@ -130,6 +130,30 @@ pub struct NotMarked {
     pub on_branch: SideDid,
     /// What the agent did to it.
     pub in_change: SideDid,
+    /// Other files that name it, where a side has no such file any more: an
+    /// import, or a mention in a text. Whoever deletes it has to look at
+    /// them. It is as the files are now, and no record has it.
+    #[serde(skip)]
+    pub named_by: Vec<PathBuf>,
+}
+
+/// The most files that are said to name another one.
+const MOST_SAID: usize = 5;
+
+impl NotMarked {
+    /// Which files [still name](Self::named_by) this one, in a sentence, as
+    /// in "report.py still names it." `None` where none does.
+    #[must_use]
+    pub fn still_named(&self) -> Option<String> {
+        let files: Vec<_> = self.named_by.iter().take(MOST_SAID).cloned().collect();
+        let more = self.named_by.len() - files.len();
+        Some(match (files.len(), more) {
+            (0, _) => return None,
+            (1, _) => format!("{} still names it.", names(&files)),
+            (_, 0) => format!("{} still name it.", names(&files)),
+            (_, more) => format!("{} and {more} more still name it.", names(&files)),
+        })
+    }
 }
 
 /// What one side of a clash did to a file since both had the same.

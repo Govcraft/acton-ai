@@ -196,6 +196,8 @@ fn in_text(text: &str) -> (Vec<Place>, Option<(String, u64)>) {
             if place.shows.is_empty() && !says.is_empty() {
                 let says: String = says.chars().take(MOST_SHOWN).collect();
                 place.shows = format!("{}{says}", &row[..1]);
+                // Where it stands, and not where the empty lines before it do.
+                place.line = Some(line);
             }
         }
         is_within = is_changed;
@@ -290,7 +292,7 @@ mod tests {
             [
                 "units.py, line 2: -return km * 0.62",
                 "units.py, line 5: --- a/trap",
-                "units.py, line 7: +def to_gallons(l):",
+                "units.py, line 8: +def to_gallons(l):",
                 "gone.py, line 0: -x = 1",
                 "new one.py, line 1: +y = 2",
             ]
