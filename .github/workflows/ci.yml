@@ -52,6 +52,15 @@ jobs:
         with:
           submodules: true
 
+      # Our builds and test programs filled the runner's disk once, and the run
+      # failed after every test had passed. The Android SDK and Haskell come
+      # with the runner, and nothing here uses them.
+      - name: Free disk space
+        run: |
+          df -h /
+          sudo rm -rf /usr/local/lib/android /usr/local/.ghcup /opt/ghc
+          df -h /
+
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -110,6 +119,11 @@ jobs:
 
       - name: Run doctests
         run: cargo test --workspace --doc
+
+      # So that a run tells how much is left before it is too little.
+      - name: Say how much disk space is left
+        if: always()
+        run: df -h /
 
   # The Harbor adapter is Python and builds no Rust. Its tests use a stand-in
   # container, so they need neither Docker nor a model.
