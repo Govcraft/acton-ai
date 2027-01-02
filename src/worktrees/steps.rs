@@ -588,17 +588,18 @@ impl Steps {
             }),
             None => None,
         };
+        let files = self.files_between(&looked.start, &looked.change).await?;
         let fitted = match &looked.about.clash {
-            Some(clash) => Some(
-                self.with_names(clash.shown(&looked.about.inside), &looked.change)
-                    .await,
-            ),
+            Some(clash) => {
+                let fitted = self.told_of(clash, &looked.about.inside, &looked.change);
+                Some(self.with_tests(fitted.await, &files).await)
+            }
             None => None,
         };
         Ok(Change {
             id: looked.id.clone(),
             worktree: looked.about.id.clone(),
-            files: self.files_between(&looked.start, &looked.change).await?,
+            files,
             left_out: looked.left_out.clone(),
             ignored: self.ignored(&looked.about).await?,
             fits,

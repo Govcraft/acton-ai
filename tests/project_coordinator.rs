@@ -282,7 +282,7 @@ async fn it_reads_first_that_a_task_is_still_at_work() {
     let read = lead.calls("read_task", json!({ "task": 1 })).await;
     assert!(!read.contains("NOT_FINISHED"), "{read}");
     assert!(read.contains(r#""fits_on_the_branch":true"#), "{read}");
-    let ready = r#"{"READY_TO_MERGE":"Nobody has checked the work of task 1. It fits"#;
+    let ready = r#"{"READY_TO_MERGE":"Not checked by anyone: nobody has looked at the work of task 1. It fits"#;
     assert!(read.contains(ready), "{read}");
     app.ends().await;
 }

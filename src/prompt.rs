@@ -3637,8 +3637,13 @@ mod tests {
         // indentation in the text the model reads.
         assert!(!EMPTY_ANSWER_NUDGE.contains("  "), "{EMPTY_ANSWER_NUDGE:?}");
         assert!(!STRUCTURED_OUTPUT_NUDGE.contains("  "));
-        let note = progress::repeat_note(2, 4);
-        assert!(!note.contains("  "), "{note:?}");
+        for what in [
+            progress::Repeated::Calls,
+            progress::Repeated::EditsOfNothing,
+        ] {
+            let note = progress::repeat_note(what, 2, 4);
+            assert!(!note.contains("  "), "{note:?}");
+        }
     }
 
     #[test]

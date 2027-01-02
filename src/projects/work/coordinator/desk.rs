@@ -60,10 +60,10 @@ const NOT_IN_THE_FOLDER: &str = "What it changed is in its own copy of the files
                                  `read_file` doesn't show it there, and no other task sees it.";
 
 /// What that says, for a model that would call a change ready.
-const READY_MEANS: &str = "The answer to whether the task is ready. Begin with it what you tell \
-                           the user of that task, in your own words. It changes when they merge \
-                           another task, so look again then. Only you see it: no agent knows it, \
-                           so don't ask one for it.";
+const READY_MEANS: &str = "The answer to whether the task is ready. Tell the user all that it \
+                           says, in sentences of your own and without this field's name. It \
+                           changes when they merge another task, so look again then. Only you see \
+                           it: no agent knows it, so don't ask one for it.";
 
 /// What is said where nobody could look at a change, and nothing else speaks
 /// against it.
@@ -695,6 +695,15 @@ fn say_what_clashed(change: &Change, says: &mut Value) {
         says["clashed_out_of_sight"] = json!(became);
         says["tell_the_user"] = json!("What became of each of those, before they merge.");
     }
+    let tests = fitted.branch_tests.iter().take(MOST_SHARED);
+    let tests: Vec<String> = tests.map(|file| file.display().to_string()).collect();
+    if !tests.is_empty() {
+        says["changes_the_users_tests"] = json!({
+            "files": tests,
+            "means": "They are tests that the user's branch brought or changed, and the agent took \
+                      lines from them. Tell the user, and look whether they still expect the same.",
+        });
+    }
 }
 
 /// Which files of the agent's git ignores, which no merge brings.
@@ -1119,7 +1128,7 @@ mod tests {
         assert!(first.contains("did not pass its check, which failed: the command ended"));
         let agent = json!({ "outcome": "passed", "by_agent": by_agent });
         let first = says(answered(), agent).expect("an agent is no proof");
-        assert!(first.starts_with("Only an agent, reviewer, has found"));
+        assert!(first.starts_with("Not checked by a command: only an agent, reviewer, has found"));
 
         // The person's own command says it too.
         let both = json!({ "outcome": "passed", "command": command, "by_agent": by_agent });

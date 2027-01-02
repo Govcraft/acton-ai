@@ -291,6 +291,7 @@ async fn files_that_git_ignores_are_named_before_they_go() {
     assert_eq!(ignored["files"], json!(["notes.log"]), "{told}");
     let there = Path::new(ignored["in"].as_str().expect("a folder"));
     assert!(there.join("notes.log").exists());
+    assert!(shown.contains("task close 1 --lose-ignored"), "{shown}");
     for words in [["task", "close", "1"], ["task", "throw-away", "1"]] {
         let refused = place.refused(&words).await;
         assert!(
@@ -300,7 +301,13 @@ async fn files_that_git_ignores_are_named_before_they_go() {
     }
 
     place.run(&["task", "say", "1", "Add milk"]).await;
-    let merged = place.run(&["task", "merge", "1"]).await;
+    let refused = place.refused(&["task", "merge", "1"]).await;
+    assert!(refused.contains("add `--lose-ignored`"), "{refused}");
+    let refused = place.refused(&["task", "keep", "1", "notes"]).await;
+    assert!(refused.contains("git ignores: notes.log"), "{refused}");
+    assert!(there.join("notes.log").exists() && !place.shop.join("milk.txt").exists());
+    let merge = ["task", "merge", "1", "--lose-ignored"];
+    let merged = place.run(&merge).await;
     assert!(
         merged.contains("files that git ignores: notes.log"),
         "{merged}"

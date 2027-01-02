@@ -20,7 +20,10 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use super::aside::{head_of, known_by_name, Head, Out};
-use super::change::{Fitted, LeftOut, NotFitted, NotMarked, NotMerged, SideDid, WorktreeError};
+use super::change::{
+    ChangedFile, Fitted, HowChanged, LeftOut, NotFitted, NotMarked, NotMerged, SideDid,
+    WorktreeError,
+};
 use super::git::{parts, path_of, Checkout, GitFailed};
 use super::kept::About;
 use super::merge::is_taken;
@@ -89,6 +92,7 @@ impl Clash {
             side: self.sides[0].clone(),
             agents_side: self.sides[1].clone(),
             has_answer: self.has_answer,
+            branch_tests: Vec::new(),
             inside: inside.to_path_buf(),
         }
     }
@@ -115,6 +119,7 @@ fn told(file: &NotMarked) -> NotMarked {
         on_branch: beside(&file.on_branch, &file.in_change),
         in_change: beside(&file.in_change, &file.on_branch),
         named_by: Vec::new(),
+        branch_diff: None,
     }
 }
 
@@ -128,6 +133,26 @@ fn names_of(file: &Path) -> Option<Vec<&str>> {
         true => vec![name, stem],
         false => vec![name],
     })
+}
+
+/// Whether a file is a test, by what most languages call theirs:
+/// `test_cart.py`, `cart_test.go`, `cart.spec.ts`, `CartTest.java`, and
+/// whatever is in a folder of tests.
+pub(super) fn is_test(file: &Path) -> bool {
+    const FOLDERS: [&str; 5] = ["test", "tests", "__tests__", "spec", "specs"];
+    let folders = file.parent().into_iter().flat_map(Path::components);
+    let mut folders = folders.filter_map(|one| one.as_os_str().to_str());
+    if folders.any(|one| FOLDERS.contains(&one)) {
+        return true;
+    }
+    let Some(stem) = file.file_stem().and_then(|stem| stem.to_str()) else {
+        return false;
+    };
+    let mut words = stem.split(|it: char| !it.is_alphanumeric());
+    words.any(|one| FOLDERS.contains(&one))
+        || ["Test", "Tests", "Spec"]
+            .iter()
+            .any(|end| stem.ends_with(end))
 }
 
 impl Steps {
@@ -146,9 +171,7 @@ impl Steps {
         let (tree, mut clash) = self.marked(looked, &tree).await?;
         clash.commits = self.commits_since(looked, &head, &clash.files).await?;
         let change = commit(&self.theirs, &tree, &[&head], "What an agent changed").await?;
-        let fitted = self
-            .with_names(clash.shown(&looked.about.inside), &change)
-            .await;
+        let fitted = self.told_of(&clash, &looked.about.inside, &change).await;
         let to = Version {
             branch: self.branch().await?,
             start: head.clone(),
@@ -169,7 +192,7 @@ impl Steps {
         let other = other.ok_or(NotFitted::NoOtherVersion)?;
         let fitted = match &other.clash {
             Some(clash) => Some(
-                self.with_names(clash.shown(&looked.about.inside), &other.change)
+                self.told_of(clash, &looked.about.inside, &other.change)
                     .await,
             ),
             None => None,
@@ -254,6 +277,7 @@ impl Steps {
             on_branch: did(&on_branch, file),
             in_change: did(&in_change, file),
             named_by: Vec::new(),
+            branch_diff: None,
         });
         Ok(all.collect())
     }
@@ -303,9 +327,63 @@ impl Steps {
         Ok(said.collect())
     }
 
+    /// A clash as a front end is told of it, where the files are now as in
+    /// `tree`.
+    pub(super) async fn told_of(&self, clash: &Clash, inside: &Path, tree: &str) -> Fitted {
+        let fitted = self.with_names(clash.shown(inside), tree).await;
+        self.with_diffs(fitted).await
+    }
+
+    /// The same, with what the branch changed in each file that the agent's
+    /// side has no more. What git can't tell is left out.
+    async fn with_diffs(&self, mut fitted: Fitted) -> Fitted {
+        // This commit has what the branch had, on what the worktree began with.
+        let (before, now) = (format!("{}~1", fitted.side), &fitted.side);
+        for file in &mut fitted.not_marked {
+            let how = match &file.on_branch {
+                SideDid::Changed => HowChanged::Edited,
+                SideDid::RenamedFrom(was) => HowChanged::Renamed(was.clone()),
+                _ => continue,
+            };
+            if file.in_change.has_it() {
+                continue;
+            }
+            let of = ChangedFile {
+                path: file.path.clone(),
+                how,
+                lines: None,
+            };
+            let diff = self.diff_between(&before, now, Some(&of)).await;
+            // A file with another name alone has no lines to show, and a
+            // picture none that anybody can read.
+            file.branch_diff = diff.ok().filter(|diff| diff.hunks().is_some());
+        }
+        fitted
+    }
+
+    /// The same, with the tests of the branch that the change, which has
+    /// `files`, takes lines from.
+    pub(super) async fn with_tests(&self, mut fitted: Fitted, files: &[ChangedFile]) -> Fitted {
+        let was = |file: &ChangedFile| match &file.how {
+            HowChanged::Renamed(was) => was.clone(),
+            _ => file.path.clone(),
+        };
+        let takes = |file: &&ChangedFile| file.lines.is_some_and(|(_, went)| went > 0);
+        let tests = files.iter().filter(takes).map(was);
+        let mut tests: Vec<_> = tests.filter(|file| is_test(file)).collect();
+        if !fitted.has_answer || tests.is_empty() {
+            return fitted;
+        }
+        let before = format!("{}~1", fitted.side);
+        let on_branch = self.did(&before, &fitted.side).await.unwrap_or_default();
+        tests.retain(|file| on_branch.contains_key(file));
+        fitted.branch_tests = tests;
+        fitted
+    }
+
     /// The same, with the files of `tree` that name one that a side deleted
     /// or renamed. What git can't search is left out: nothing rests on this.
-    pub(super) async fn with_names(&self, mut fitted: Fitted, tree: &str) -> Fitted {
+    async fn with_names(&self, mut fitted: Fitted, tree: &str) -> Fitted {
         for file in &mut fitted.not_marked {
             let is_missed = !file.on_branch.has_it() || !file.in_change.has_it();
             if let (true, Some(names)) = (is_missed, names_of(&file.path)) {

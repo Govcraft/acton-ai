@@ -28,8 +28,9 @@ const OF_LIMITS: &str = " Where a limit is `raised`, work can go on.";
 
 /// What follows that where a task waits for the person's decision.
 const OF_DECISIONS: &str = " `READY_TO_MERGE` is the answer to whether that task is ready, as it \
-                            stands now. Go by it, whatever you read or said before, and begin \
-                            with it what you tell the user of that task.";
+                            stands now. Go by it, whatever you read or said before. Tell the \
+                            user all that it says when you speak of that task, in sentences of \
+                            your own.";
 
 /// What follows that where a change does not fit.
 const OF_MERGES: &str = " `merge_refused` is why it did not work when the user tried to merge, \
@@ -509,7 +510,7 @@ mod tests {
     #[test]
     fn whether_a_task_is_ready_is_explained() {
         let task = TaskReport {
-            ready_to_merge: Some("Only an agent, reviewer, has found it right.".to_string()),
+            ready_to_merge: Some("Not checked by a command.".to_string()),
             ..answered(1, &"word ".repeat(2_000))
         };
         let news = TasksReported::with_limit(vec![task; 9], false, MOST);

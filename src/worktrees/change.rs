@@ -125,6 +125,11 @@ pub struct Fitted {
     /// Whether an agent that knew of it has [answered](super::AgentAnswered)
     /// since.
     pub has_answer: bool,
+    /// Tests that the branch brought or changed since the worktree was made,
+    /// and from which the fitted change takes lines. An agent can have a test
+    /// pass by changing what it expects, so name them to the person. Empty
+    /// until an agent has answered. A test is known by its name.
+    pub branch_tests: Vec<PathBuf>,
     /// The person's folder, by its way from the top of the repository. Empty
     /// where it is the top. An agent works in that folder, and every file
     /// here is named from the top: see
@@ -165,9 +170,11 @@ impl Fitted {
             on_branch: did(&file.on_branch),
             in_change: did(&file.in_change),
             named_by: file.named_by.iter().map(seen).collect(),
+            branch_diff: file.branch_diff.clone(),
         });
         Self {
             clashed: self.clashed.iter().map(seen).collect(),
+            branch_tests: self.branch_tests.iter().map(seen).collect(),
             not_marked: not_marked.collect(),
             inside: PathBuf::new(),
             ..self.clone()
@@ -215,6 +222,12 @@ pub struct NotMarked {
     /// them. It is as the files are now, and no record has it.
     #[serde(skip)]
     pub named_by: Vec<PathBuf>,
+    /// What the branch changed in it since the worktree was made, where the
+    /// agent's side has no such file any more. Git puts that nowhere, so it is
+    /// lost unless the agent makes the same change where the code is now. No
+    /// record has it.
+    #[serde(skip)]
+    pub branch_diff: Option<FileDiff>,
 }
 
 /// The most files that are said to name another one.
@@ -980,6 +993,20 @@ pub struct FileDiff {
     pub text: Arc<str>,
     /// Whether there is more than that.
     pub is_cut: bool,
+}
+
+impl FileDiff {
+    /// The lines themselves, from the first `@@` on, without the file's names.
+    /// `None` where there are none.
+    #[must_use]
+    pub fn hunks(&self) -> Option<&str> {
+        let text = &*self.text;
+        let begins = match text.starts_with("@@") {
+            true => 0,
+            false => text.find("\n@@")? + 1,
+        };
+        text.get(begins..)
+    }
 }
 
 /// The moment `seconds` after 1970 began.

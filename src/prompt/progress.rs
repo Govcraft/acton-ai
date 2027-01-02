@@ -19,6 +19,13 @@
 //! are compared with the last few and not only the one before, so going
 //! round in a circle of two or three calls counts as well.
 //!
+//! One call is known to be futile whatever comes back: an edit whose new text
+//! is its old one. It changes nothing, and its refusal says something else
+//! each time, to get through to the model. So its result is not compared, and
+//! such edits are counted on their own, until the turn sends one that would
+//! change a file. Looking around or running the tests in between, whose output
+//! can have a time in it, does not make the same edit progress.
+//!
 //! What this does not catch, on purpose: a call whose result differs every
 //! time for a reason that is not progress, such as output with a timestamp
 //! in it. Telling that from a build that is moving would take knowing what
@@ -29,6 +36,7 @@
 //! allowance and not an immediate stop.
 
 use crate::messages::ToolCall;
+use crate::tools::builtins::{EDIT_FILE_TOOL, WRITE_FILE_TOOL};
 use std::collections::VecDeque;
 use std::hash::{DefaultHasher, Hash, Hasher};
 
@@ -44,6 +52,15 @@ const ROUNDS_REMEMBERED: usize = 6;
 /// repeat is the third time the same thing happened.
 pub(super) const REPEATS_BEFORE_NOTE: usize = 2;
 
+/// What a turn does over and over.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Repeated {
+    /// Calls it made before, with the results they had before.
+    Calls,
+    /// Edits whose new text is the old one, with no other edit in between.
+    EditsOfNothing,
+}
+
 /// What a finished round says about the turn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Verdict {
@@ -51,6 +68,8 @@ pub(super) enum Verdict {
     Moving,
     /// The turn is repeating itself and the model should be told.
     Repeating {
+        /// What is repeated.
+        what: Repeated,
         /// Rounds in a row that repeated an earlier one.
         repeats: usize,
         /// How many more may repeat before the turn is stopped.
@@ -72,6 +91,9 @@ pub(super) struct Progress {
     recent: VecDeque<u64>,
     /// Rounds in a row that repeated one of `recent`.
     repeats: usize,
+    /// Rounds with an edit that changes nothing, since the turn last sent
+    /// one that would.
+    edits_of_nothing: usize,
 }
 
 impl Progress {
@@ -80,6 +102,7 @@ impl Progress {
             limit,
             recent: VecDeque::with_capacity(ROUNDS_REMEMBERED),
             repeats: 0,
+            edits_of_nothing: 0,
         }
     }
 
@@ -91,7 +114,13 @@ impl Progress {
         if self.limit == 0 {
             return Verdict::Moving;
         }
-        let seen = fingerprint(round);
+        let round: Vec<_> = round.into_iter().collect();
+        let seen = fingerprint(&round);
+        if round.iter().any(|(call, _)| writes(call)) {
+            self.edits_of_nothing = 0;
+        } else if round.iter().any(|(call, _)| is_edit_of_nothing(call)) {
+            self.edits_of_nothing += 1;
+        }
         if self.recent.contains(&seen) {
             self.repeats += 1;
         } else {
@@ -102,14 +131,23 @@ impl Progress {
         }
         self.recent.push_back(seen);
 
-        if self.repeats >= self.limit {
-            Verdict::Stuck {
-                repeats: self.repeats,
-            }
-        } else if self.repeats >= REPEATS_BEFORE_NOTE {
+        // The first of them can be a slip. The ones after it repeat it. What
+        // only looked around in between has nothing to be told.
+        let edits = match round.iter().any(|(call, _)| is_edit_of_nothing(call)) {
+            true => self.edits_of_nothing.saturating_sub(1),
+            false => 0,
+        };
+        let (what, repeats) = match edits > 0 && edits >= self.repeats {
+            true => (Repeated::EditsOfNothing, edits),
+            false => (Repeated::Calls, self.repeats),
+        };
+        if repeats >= self.limit {
+            Verdict::Stuck { repeats }
+        } else if repeats >= REPEATS_BEFORE_NOTE {
             Verdict::Repeating {
-                repeats: self.repeats,
-                left: self.limit - self.repeats,
+                what,
+                repeats,
+                left: self.limit - repeats,
             }
         } else {
             Verdict::Moving
@@ -117,18 +155,33 @@ impl Progress {
     }
 }
 
+/// Whether a call is an edit whose new text is its old one.
+fn is_edit_of_nothing(call: &ToolCall) -> bool {
+    let text = |name| call.arguments.get(name).and_then(|it| it.as_str());
+    let old = text("old_string");
+    call.name == EDIT_FILE_TOOL && old.is_some() && old == text("new_string")
+}
+
+/// Whether a call is one that would change a file.
+fn writes(call: &ToolCall) -> bool {
+    matches!(call.name.as_str(), EDIT_FILE_TOOL | WRITE_FILE_TOOL) && !is_edit_of_nothing(call)
+}
+
 /// One number for what a round asked for and got.
 ///
 /// The ids of the calls are left out: a provider makes up a new one every
 /// time. So is whatever the model said alongside the calls, which a stuck
 /// model rewords freely. Arguments are compared as JSON values, so the order
-/// of an object's keys does not matter.
-fn fingerprint<'a>(round: impl IntoIterator<Item = (&'a ToolCall, &'a str)>) -> u64 {
+/// of an object's keys does not matter. What an edit of nothing got is left out
+/// too.
+fn fingerprint(round: &[(&ToolCall, &str)]) -> u64 {
     let mut hasher = DefaultHasher::new();
     for (call, result) in round {
         call.name.hash(&mut hasher);
         call.arguments.hash(&mut hasher);
-        result.hash(&mut hasher);
+        if !is_edit_of_nothing(call) {
+            result.hash(&mut hasher);
+        }
     }
     hasher.finish()
 }
@@ -138,8 +191,21 @@ fn fingerprint<'a>(round: impl IntoIterator<Item = (&'a ToolCall, &'a str)>) -> 
 /// Written to be read by a model in the middle of a task: what happened, why
 /// doing it again cannot help, what to do instead, and what happens if it
 /// carries on.
-pub(super) fn repeat_note(repeats: usize, left: usize) -> String {
+pub(super) fn repeat_note(what: Repeated, repeats: usize, left: usize) -> String {
     let rounds = if left == 1 { "round" } else { "rounds" };
+    if what == Repeated::EditsOfNothing {
+        let sent = repeats + 1;
+        let edits = if left == 1 { "edit" } else { "edits" };
+        return format!(
+            "\n\n[Note from the harness, not from the tool] You have sent {sent} edits whose \
+             new_string is the same as their old_string, and no other edit in between. None of \
+             them changed anything. Do not send such an edit again. The text you sent is not what \
+             is left to do. If a test or a command still fails, read which file and which line it \
+             names, and change that one: it can be in another file than the one you have been \
+             editing. If nothing fails, or you cannot get further, say so in your answer. This \
+             run will be stopped after {left} more such {edits}."
+        );
+    }
     format!(
         "\n\n[Note from the harness, not from the tool] You have made this same call before \
          and got this same result. The last {repeats} rounds only repeated earlier calls, and \
@@ -168,10 +234,7 @@ mod tests {
     }
 
     fn edit() -> ToolCall {
-        call(
-            "edit_file",
-            json!({"path": "main.tex", "old": "a", "new": "a"}),
-        )
+        call("edit_file", json!({"path": "main.tex", "old": "a"}))
     }
 
     /// The verdicts of a run of rounds, each of one call and its result.
@@ -192,17 +255,80 @@ mod tests {
             [
                 Verdict::Moving,
                 Verdict::Moving,
-                Verdict::Repeating {
-                    repeats: 2,
-                    left: 2
-                },
-                Verdict::Repeating {
-                    repeats: 3,
-                    left: 1
-                },
+                repeating(Repeated::Calls, 2, 2),
+                repeating(Repeated::Calls, 3, 1),
                 Verdict::Stuck { repeats: 4 },
             ]
         );
+    }
+
+    fn repeating(what: Repeated, repeats: usize, left: usize) -> Verdict {
+        Verdict::Repeating {
+            what,
+            repeats,
+            left,
+        }
+    }
+
+    /// An edit that changes nothing.
+    fn of_nothing(text: &str) -> ToolCall {
+        let arguments = json!({"path": "a.py", "old_string": text, "new_string": text});
+        call("edit_file", arguments)
+    }
+
+    /// Its refusal counts, so each one says something else.
+    #[test]
+    fn an_edit_of_nothing_repeats_whatever_it_is_told() {
+        let rounds = [
+            (of_nothing("x"), "the same text"),
+            (of_nothing("x"), "again, refused 2 times now"),
+            (of_nothing("x"), "again, refused 3 times now"),
+            (of_nothing("x"), "again, refused 4 times now"),
+        ];
+        assert_eq!(
+            verdicts(3, &rounds),
+            [
+                Verdict::Moving,
+                Verdict::Moving,
+                repeating(Repeated::EditsOfNothing, 2, 1),
+                Verdict::Stuck { repeats: 3 },
+            ]
+        );
+    }
+
+    #[test]
+    fn looking_around_between_edits_of_nothing_is_no_progress() {
+        let test = || call("bash", json!({"command": "pytest"}));
+        let rounds = [
+            (of_nothing("x"), "the same text"),
+            (test(), "1 failed in 0.01s"),
+            (of_nothing("x"), "again, refused 2 times now"),
+            (test(), "1 failed in 0.02s"),
+            (of_nothing("x\n"), "the same text"),
+            (test(), "1 failed in 0.03s"),
+            (of_nothing("x"), "again, refused 3 times now"),
+        ];
+        let seen = verdicts(3, &rounds);
+        assert_eq!(seen[..4], [Verdict::Moving; 4]);
+        assert_eq!(seen[4], repeating(Repeated::EditsOfNothing, 2, 1));
+        assert_eq!(seen[5], Verdict::Moving);
+        assert_eq!(seen[6], Verdict::Stuck { repeats: 3 });
+    }
+
+    #[test]
+    fn an_edit_that_changes_something_starts_their_count_again() {
+        let fix = |text: &str| {
+            let arguments = json!({"path": "a.py", "old_string": "x", "new_string": text});
+            call("edit_file", arguments)
+        };
+        let rounds = [
+            (of_nothing("x"), "the same text"),
+            (fix("y"), "edited"),
+            (of_nothing("y"), "the same text"),
+            (fix("z"), "edited"),
+            (of_nothing("z"), "the same text"),
+        ];
+        assert_eq!(verdicts(1, &rounds), [Verdict::Moving; 5]);
     }
 
     #[test]
@@ -269,10 +395,7 @@ mod tests {
                 Verdict::Moving,
                 Verdict::Moving,
                 Verdict::Moving,
-                Verdict::Repeating {
-                    repeats: 2,
-                    left: 1
-                },
+                repeating(Repeated::Calls, 2, 1),
                 Verdict::Stuck { repeats: 3 },
             ]
         );
@@ -353,9 +476,13 @@ mod tests {
 
     #[test]
     fn the_note_says_what_happened_and_what_comes_next() {
-        let note = repeat_note(2, 4);
+        let note = repeat_note(Repeated::Calls, 2, 4);
         assert!(note.contains("last 2 rounds"), "{note}");
         assert!(note.contains("4 more repeated rounds"), "{note}");
-        assert!(repeat_note(5, 1).contains("1 more repeated round."));
+        assert!(repeat_note(Repeated::Calls, 5, 1).contains("1 more repeated round."));
+        let note = repeat_note(Repeated::EditsOfNothing, 2, 1);
+        for part in ["sent 3 edits", "another file", "1 more such edit."] {
+            assert!(note.contains(part), "{part}: {note}");
+        }
     }
 }

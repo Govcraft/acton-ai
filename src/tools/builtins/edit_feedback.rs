@@ -267,8 +267,8 @@ pub(super) fn identical_again(content: &str, text: &str, refusals: u32) -> Strin
     format!(
         "The same edit again, refused {times} times now. old_string and new_string are \
          the same text, so nothing can change. The file at {} says:\n{quoted}\nDo not send \
-         this edit again. If the text there is right, go on to the next step. To change \
-         it, new_string must be the new wording, different from old_string.{}",
+         this edit again. If the text there is right, go on to the next step. {ELSEWHERE} \
+         To change it, new_string must be the new wording, different from old_string.{}",
         span(first + 1, last + 1),
         cut_note(cut),
     )
@@ -279,18 +279,18 @@ pub(super) fn identical_again(content: &str, text: &str, refusals: u32) -> Strin
 /// been refused `refusals` times before in the turn.
 pub(super) fn identical_unread(refusals: u32) -> String {
     if refusals == 0 {
-        return "old_string and new_string are the same text, so this edit would change \
-                nothing. If that text is what the file should say, there is nothing to edit \
-                here: go on to the next step. To change it, send a new_string that differs \
-                from old_string."
-            .to_string();
+        return format!(
+            "old_string and new_string are the same text, so this edit would change nothing. \
+             If that text is what the file should say, it is right already: go on to the next \
+             step. {ELSEWHERE} To change it, send a new_string that differs from old_string."
+        );
     }
     let times = refusals.saturating_add(1);
     format!(
         "The same edit again, refused {times} times now. old_string and new_string are the \
          same text, so nothing can change. Do not send this edit again. If the text there is \
-         right, go on to the next step. To change it, new_string must be the new wording, \
-         different from old_string."
+         right, go on to the next step. {ELSEWHERE} To change it, new_string must be the new \
+         wording, different from old_string."
     )
 }
 
@@ -362,13 +362,18 @@ pub(super) fn numbered_as_read(argument: &str, text: &str) -> Option<String> {
     })
 }
 
+/// What an agent is told that edits a text which is right already, because
+/// something fails whose cause is in another place.
+const ELSEWHERE: &str = "If something still fails, its cause is not this text: look at the line \
+                         and the file that the failure names.";
+
 /// The answer when the old and the new text are the same.
 pub(super) fn identical(content: &str, text: &str) -> String {
     match content.find(text) {
         Some(at) => format!(
             "old_string and new_string are the same text, so this edit would change \
              nothing. The file has that text at line {}. If that is what the file should \
-             say, there is nothing to edit here: go on to the next step. To change it, \
+             say, it is right already: go on to the next step. {ELSEWHERE} To change it, \
              send a new_string that differs from old_string.",
             line_at(content, at)
         ),
@@ -1488,8 +1493,9 @@ if a {
             identical(FILE, "    total\n"),
             "old_string and new_string are the same text, so this edit would change \
              nothing. The file has that text at line 3. If that is what the file should \
-             say, there is nothing to edit here: go on to the next step. To change it, \
-             send a new_string that differs from old_string."
+             say, it is right already: go on to the next step. If something still fails, its \
+             cause is not this text: look at the line and the file that the failure names. To \
+             change it, send a new_string that differs from old_string."
         );
     }
 

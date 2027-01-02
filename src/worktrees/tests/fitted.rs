@@ -164,6 +164,7 @@ async fn a_clash_without_marks_is_named() {
         on_branch: SideDid::Deleted,
         in_change: SideDid::Changed,
         named_by: Vec::new(),
+        branch_diff: None,
     };
     assert_eq!(fitted.not_marked, [gone]);
     assert_eq!(text(&tree, "short.txt"), "by the agent\n");
@@ -211,6 +212,80 @@ async fn what_still_names_a_deleted_file_is_said() {
     write(&tree.top, "report.py", "x = 2\n");
     let now = running.look(&tree).await.expect("looked at");
     assert!(named(now.fitted.as_ref().expect("it was")).is_empty());
+}
+
+/// An agent that moves the code of a file knows it as it was. What the branch
+/// changed there is in no file of its copy, and was lost.
+#[tokio::test]
+async fn what_the_branch_changed_in_a_deleted_file_is_shown() {
+    let shop = Repository::new();
+    shop.write("old_export.py", &lines(1..=30));
+    shop.write("test_report.py", "expects 1\n");
+    shop.write("sign.png", "\0old");
+    shop.commit("an export");
+    let running = Running::over(shop.config()).await;
+    let tree = running.make().await.expect("made");
+    for file in ["old_export.py", "sign.png"] {
+        std::fs::remove_file(tree.top.join(file)).expect("removed");
+    }
+    write(&tree.top, "test_own.py", "expects 1\n");
+    let fixed = lines(1..=30).replace("line 9\n", "line nine\n");
+    shop.write("old_export.py", &fixed);
+    shop.write("test_report.py", "expects 2\nand 3\n");
+    shop.write("sign.png", "\0new");
+    shop.commit("rows without a price are left out");
+
+    let fitted = running.fit(&tree).await.expect("fitted");
+    let of = |fitted: &Fitted, name: &str| {
+        let mut files = fitted.not_marked.iter();
+        let file = files.find(|file| file.path == Path::new(name));
+        file.expect("it clashed").branch_diff.clone()
+    };
+    let diff = of(&fitted, "old_export.py").expect("the branch changed it");
+    let hunks = diff.hunks().expect("there are lines");
+    assert!(hunks.starts_with("@@ "), "{hunks}");
+    assert!(hunks.contains("\n-line 9\n+line nine\n"), "{hunks}");
+    assert_eq!(of(&fitted, "sign.png"), None, "nobody can read that");
+    // What the agent is told to run shows the same.
+    let side = [&format!("{}~1", fitted.side), &fitted.side];
+    let shown = ["diff", side[0], side[1], "--", "old_export.py"];
+    assert!(git_in(&tree.top, &shown).contains("+line nine"));
+
+    // Only the branch's test, once the agent is done and takes lines from it.
+    write(&tree.top, "test_report.py", "expects 1\nand 3\n");
+    write(&tree.top, "test_own.py", "expects 3\n");
+    let tests = |now: &Change| now.fitted.clone().expect("it was fitted").branch_tests;
+    let now = running.look(&tree).await.expect("looked at");
+    assert!(tests(&now).is_empty(), "nobody has answered");
+    running.hears_of(&tree, &fitted.side).await;
+    let now = running.look(&tree).await.expect("looked at");
+    assert_eq!(tests(&now), [Path::new("test_report.py")]);
+    write(&tree.top, "test_report.py", "expects 2\nand 3\nand 4\n");
+    let now = running.look(&tree).await.expect("looked at");
+    assert!(tests(&now).is_empty(), "one that only grew is as it was");
+}
+
+#[test]
+fn a_test_is_known_by_its_name() {
+    for name in [
+        "test_cart.py",
+        "cart_test.go",
+        "src/cart.spec.ts",
+        "src/CartTest.java",
+        "tests/shop.rs",
+        "web/__tests__/cart.js",
+        "tests.py",
+    ] {
+        assert!(super::super::fitted::is_test(Path::new(name)), "{name}");
+    }
+    for name in [
+        "latest.py",
+        "src/contest.rs",
+        "attestation/a.rs",
+        "shop.txt",
+    ] {
+        assert!(!super::super::fitted::is_test(Path::new(name)), "{name}");
+    }
 }
 
 /// Git and the agent's shell name a file the same way there, whatever is above.
@@ -315,12 +390,14 @@ async fn a_file_that_one_side_renamed_and_the_other_deleted_is_named_by_both_nam
         on_branch: SideDid::RenamedTo("now.txt".into()),
         in_change: SideDid::Deleted,
         named_by: Vec::new(),
+        branch_diff: None,
     };
     let now = NotMarked {
         path: "now.txt".into(),
         on_branch: SideDid::RenamedFrom("moved.txt".into()),
         in_change: SideDid::NeverHadIt,
         named_by: Vec::new(),
+        branch_diff: None,
     };
     assert_eq!(fitted.not_marked, [was, now]);
 }

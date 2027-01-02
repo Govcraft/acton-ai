@@ -122,7 +122,9 @@ impl Readiness {
                 format!("{} {fits}", only_by_agent(number, agent))
             }
             Self::Ready(FoundRight::ByNobody) => {
-                format!("Nobody has checked the work of task {number}. {fits}")
+                format!(
+                    "Not checked by anyone: nobody has looked at the work of task {number}. {fits}"
+                )
             }
             Self::NotReady(why) => {
                 let why: Vec<_> = why.iter().map(|why| why.says(number)).collect();
@@ -164,8 +166,8 @@ pub(super) fn not_passed(number: u32, outcome: &CheckOutcome) -> String {
 /// That an agent's word is all there is.
 pub(super) fn only_by_agent(number: u32, agent: &str) -> String {
     format!(
-        "Only an agent, {agent}, has found the work of task {number} right. It is a model and can \
-         be wrong, and no command has checked the work."
+        "Not checked by a command: only an agent, {agent}, has found the work of task {number} \
+         right. It is a model and can be wrong."
     )
 }
 
@@ -209,11 +211,15 @@ mod tests {
                 &fits,
                 "Yes. The work of task 3 passed the user's own command",
             ),
-            (word, &fits, "Only an agent, reviewer, has found"),
+            (
+                word,
+                &fits,
+                "Not checked by a command: only an agent, reviewer, has found",
+            ),
             (
                 Value::Null,
                 &fits,
-                "Nobody has checked the work of task 3. It fits",
+                "Not checked by anyone: nobody has looked at the work of task 3. It fits",
             ),
             (
                 failed.clone(),
