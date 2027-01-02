@@ -513,7 +513,8 @@ pub enum Settle {
         change: Option<ChangeId>,
     },
     /// There is nothing to merge. Refused with [`TaskError::HasChange`]
-    /// where there is.
+    /// where there is. Files that git [ignores](crate::worktrees::Change::ignored)
+    /// are no change, and go: name them to the person first.
     Close,
 }
 

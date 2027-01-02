@@ -1048,6 +1048,42 @@ async fn a_tracked_file_that_git_ignores_is_not_deleted_without_an_index() {
     }
 }
 
+/// Nothing brings them back, so the person hears of them, and a worktree that
+/// rests keeps them.
+#[tokio::test]
+async fn files_that_git_ignores_are_named_and_kept() {
+    let shop = Repository::new();
+    shop.write(".gitignore", ".env\n/notes/\n*.log\ntarget/\nlocal/\n");
+    shop.write(".worktreeinclude", ".env\nlocal/\n");
+    shop.commit("a list");
+    shop.write(".env", "KEY=secret\n");
+    shop.write("local/a.toml", "port = 1\n");
+    let tree = shop.begin().await;
+    write(&tree.top, "target/debug/shop", "a program\n");
+    assert_eq!(shop.told(&tree).await.ignored, None, "the person has them");
+
+    write(&tree.top, "notes/plan/a.md", "first\n");
+    write(&tree.top, "web/run.log", "it ran\n");
+    write(&tree.top, "local/a.toml", "port = 2\n");
+    let change = shop.told(&tree).await;
+    assert!(change.files.is_empty(), "{change:?}");
+    let ignored = change.ignored.as_ref().expect("there are some");
+    assert_eq!(ignored.files, paths(&["local", "notes", "web/run.log"]));
+    assert_eq!((ignored.more, &ignored.top), (0, &tree.top));
+    let steps = shop.steps().await;
+    assert!(!steps.fold(&tree.id).await.expect("looked at"));
+    assert!(tree.top.join("notes/plan/a.md").exists());
+
+    for written in ["notes", "web", "local"] {
+        std::fs::remove_dir_all(tree.top.join(written)).expect("removed");
+    }
+    write(&tree.top, ".env", "KEY=another\n");
+    let ignored = shop.told(&tree).await.ignored.expect("it is another one");
+    assert_eq!(ignored.files, paths(&[".env"]));
+    write(&tree.top, ".env", "KEY=secret\n");
+    assert!(steps.fold(&tree.id).await.expect("folded"));
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn an_included_file_is_never_written_through_a_link() {

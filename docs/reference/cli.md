@@ -725,11 +725,12 @@ The project is the one about the folder you are in. `--project KEY`, before the 
 | `task keep N BRANCH` | Keeps the change as a branch |
 | `task fit N` | Has the task's agent [fit its change to your branch](#when-two-changes-clash), where both changed the same places. `--back` goes back to the change from before, and forth again |
 | `task throw-away N --force` | Deletes the change. Nothing brings it back |
-| `task close N` | Is done with a task that changed nothing |
+| `task close N` | Is done with a task that changed nothing. Refused while its worktree has files that git ignores, which you would lose |
 | `task limit N` | Lets it use more or less, with `--budget-usd`, `--budget-tokens` or both. The one you don't name stays as it is. `--as-project` gives it what the project gives each task |
 | `task rename N "TITLE"` | Gives it another title |
 
 - Edits of yours that are not committed stay as they are in a merge. Where your branch changed in the same places, nothing is merged and `task merge` says which files clash. [`task fit`](#when-two-changes-clash) has the agent put that right.
+- What an agent writes to a file that git ignores, such as `.env`, is no part of its change. It is in the task's worktree alone, and is gone once you merge the task, keep it as a branch, throw it away or close it. So the end of a run and `task show` name such files and the folder they are in, and `--json` has them in `ignored`. What a build or a package manager makes, such as `target` or `node_modules`, isn't named, and neither is a file of yours that `.worktreeinclude` brought along and nobody changed.
 - A task that is open in another program says `open elsewhere`. A few seconds after its agent has answered there, that program lets go of it, and you can merge it here or go on with it. A chat that somebody has open with `task open` keeps it until they leave.
 - Where git can't make worktrees, as in a folder without a repository, an agent works in your folder itself. There every change needs your OK, so without `task open` it can only look.
 
@@ -808,7 +809,7 @@ acton-ai task merge 4
 - What comes of it is another change. Read it before you merge it. While a file still has git's marks, it can't be merged, and `task fit` tells the agent once more. The same goes for a file that git can't mark, such as one that the branch deleted, until the agent has answered.
 - Git can't show a clash in a file that one side deleted or renamed, or in one that isn't text, such as a picture. Such a file is there as one side has it, and the other side's is not in it. The agent is told what each side did to it. `task fit`, `task show`, `task diff` and `task merge` tell you too, with what the change makes of it, such as `words.py: your branch deleted it, and the agent changed it. This change brings it back.` With `--json` they are in `not_marked`, and `now` is `null` there until the agent has answered. A file that one side renamed is named by its old and its new name.
 - A file that is deleted may be one that your branch has begun to use. The agent is told which other files still name it and that it looks there first, and you see them too: `This change deletes it. report.py still names it.` That is a search for the file's name, so it can miss a use, or find a mention that doesn't matter.
-- **Give the project a [check](#have-the-work-checked).** It runs on the fitted files, with what your branch has by then. That is what finds two changes that fit as text and don't work together.
+- **Give the project a [check](#have-the-work-checked).** It runs on the fitted files, with what your branch has by then. That is what finds two changes that fit as text and don't work together. The agent is told to run all of the project's tests, and may not do it. Where no command has tested the fitted files, `task fit`, `task show` and `task merge` say so.
 - `task fit 4 --back` puts the change from before back. What the agent did since stays in git, and the same command brings it again. Both are gone once you merge the task, keep it or throw it away.
 - Edits of yours that are not committed are not in it. Where the change clashes only with those, commit them first.
 - A task that began with the change of another one is fitted once that one is merged.

@@ -597,6 +597,7 @@ impl Steps {
             worktree: looked.about.id.clone(),
             files: self.files_between(&looked.start, &looked.change).await?,
             left_out: looked.left_out.clone(),
+            ignored: self.ignored(&looked.about).await?,
             fits,
             branch,
             wants_signing: self.wants_signing().await,
@@ -632,7 +633,8 @@ impl Steps {
     /// of them are no part of the change.
     pub(super) async fn fold(&self, id: &WorktreeId) -> Result<bool, WorktreeError> {
         let looked = self.look(id).await?;
-        if !looked.left_out.is_empty() {
+        // Git has no copy of what it ignores either.
+        if !looked.left_out.is_empty() || self.ignored(&looked.about).await?.is_some() {
             return Ok(false);
         }
         let own = looked.about.own.as_ref().filter(|own| own.is_dir());

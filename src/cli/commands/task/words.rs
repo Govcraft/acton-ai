@@ -262,6 +262,44 @@ pub(super) fn left(change: &Change) -> impl Iterator<Item = String> + '_ {
     })
 }
 
+/// The most files that git ignores that are named in one line.
+const MOST_NAMED: usize = 5;
+
+/// That git ignores files in the task's worktree, and which ones. Nothing that
+/// the person can do with the change saves them.
+pub(super) fn ignored(change: &Change) -> Option<String> {
+    let ignored = change.ignored.as_ref()?;
+    let mut said: Vec<_> = ignored
+        .files
+        .iter()
+        .take(MOST_NAMED)
+        .map(|file| name(file))
+        .collect();
+    let more = ignored.files.len() - said.len() + ignored.more;
+    if more > 0 {
+        said.push(format!("{more} more"));
+    }
+    let last = said.pop()?;
+    let files = match said.is_empty() {
+        true => last,
+        false => format!("{} and {last}", said.join(", ")),
+    };
+    Some(format!(
+        "The worktree has files that git ignores: {files}. They are no part of the change, and go \
+         with the worktree.",
+    ))
+}
+
+/// The same while the person can still save them, with where they are.
+pub(super) fn ignored_until_then(change: &Change) -> Option<String> {
+    let top = tilde(&change.ignored.as_ref()?.top);
+    let says = ignored(change)?;
+    let top = line_of(&top);
+    Some(format!(
+        "{says} Copy what you need out of {top} before you decide."
+    ))
+}
+
 /// What there is to know of the changes that this one began with.
 pub(super) fn began(change: &Change) -> impl Iterator<Item = String> + '_ {
     let after = change.after.iter().filter(|after| after.has_changed);

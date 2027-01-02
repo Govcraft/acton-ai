@@ -241,6 +241,8 @@ async fn a_change_that_clashes_is_fitted_and_merged() {
         "I kept both.",
         "Its agent fitted it to your branch. Both had changed milk.txt.",
         "task merge 1` commits them on main.",
+        "No command has tested the fitted files.",
+        "project edit shop --check",
     ] {
         assert!(done.contains(said), "{said}: {done}");
     }
@@ -256,9 +258,55 @@ async fn a_change_that_clashes_is_fitted_and_merged() {
     place.refused(&["task", "merge", "1"]).await;
     let forth = place.run(&["task", "fit", "1", "--back"]).await;
     assert!(forth.contains("has the change that was fitted"), "{forth}");
-    place.run(&["task", "merge", "1"]).await;
+    let shown = place.run(&["task", "show", "1"]).await;
+    assert!(shown.contains("No command has tested"), "{shown}");
+    let merged = place.run(&["task", "merge", "1"]).await;
+    assert!(merged.contains("No command has tested"), "{merged}");
     let milk = std::fs::read_to_string(place.shop.join("milk.txt"));
     assert_eq!(milk.expect("read"), "fresh and sour\n");
+}
+
+/// What an agent writes there is in no change, and nothing brings it back.
+#[tokio::test]
+async fn files_that_git_ignores_are_named_before_they_go() {
+    let server = MockServer::start(vec![
+        writes("notes.log"),
+        Round::text("I wrote notes.log."),
+        writes("milk.txt"),
+        Round::text("There is milk now."),
+    ])
+    .await;
+    let place = place(&server);
+    std::fs::write(place.shop.join(".gitignore"), "*.log\n").expect("written");
+    git(&place.shop, &["add", "."]);
+    git(&place.shop, &["commit", "--quiet", "-m", "No logs"]);
+    place.run(&["project", "new", "Shop"]).await;
+
+    let said = place.run(&["task", "new", "Take notes"]).await;
+    assert!(said.contains("files that git ignores: notes.log"), "{said}");
+    let shown = place.run(&["task", "show", "1"]).await;
+    assert!(shown.contains("Copy what you need out of"), "{shown}");
+    let told = place.json(&["task", "show", "1"]).await;
+    let ignored = &told["change"]["ignored"];
+    assert_eq!(ignored["files"], json!(["notes.log"]), "{told}");
+    let there = Path::new(ignored["in"].as_str().expect("a folder"));
+    assert!(there.join("notes.log").exists());
+    for words in [["task", "close", "1"], ["task", "throw-away", "1"]] {
+        let refused = place.refused(&words).await;
+        assert!(
+            refused.contains("files that git ignores: notes.log"),
+            "{refused}"
+        );
+    }
+
+    place.run(&["task", "say", "1", "Add milk"]).await;
+    let merged = place.run(&["task", "merge", "1"]).await;
+    assert!(
+        merged.contains("files that git ignores: notes.log"),
+        "{merged}"
+    );
+    assert!(!merged.contains("before you decide"), "{merged}");
+    assert!(!there.exists());
 }
 
 /// Git marks nothing in a file that one side deleted. Both the agent and the
@@ -503,10 +551,11 @@ async fn a_check_that_was_cut_off_is_said_before_a_merge() {
 async fn a_second_agent_looks_at_the_work() {
     let verdict = |verdict: &str, why: &str| {
         // The second file is not there at first.
-        let changes = ["milk.txt", "price.txt"]
-            .map(|place| json!({ "place": place, "what": "It is for sale.", "asked": "yes" }));
+        let changes = ["milk.txt", "price.txt"].map(
+            |place| json!({ "place": place, "what": "It is for sale.", "within_task": "yes" }),
+        );
         let says = json!({
-            "changes": changes, "facts": [], "verdict": verdict, "why": why,
+            "changes": changes, "facts": [], "verdict": verdict, "reason": why,
         });
         Round::tool_call(verdict, "verdict", says)
     };

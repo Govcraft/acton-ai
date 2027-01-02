@@ -84,6 +84,11 @@
 //! that are repositories of their own stay where they are: [`Worktree`] and
 //! [`Change`] name them.
 //!
+//! What an agent writes to a file that git ignores, such as `.env`, is lost
+//! with the worktree. [`Change::ignored`] names such files, without those
+//! that a build makes. While there are any, a worktree that rests keeps its
+//! files.
+//!
 //! # Whose programs run
 //!
 //! Git's settings can name programs, and an agent can write files that a
@@ -115,6 +120,7 @@ mod change;
 mod fitted;
 mod from;
 mod git;
+mod ignored;
 mod kept;
 mod merge;
 mod steps;
@@ -133,7 +139,7 @@ pub use actor::{
     Worktrees, WorktreesChanged, WorktreesConfig, WorktreesListed,
 };
 pub use change::{
-    BeganWith, Brought, Change, ChangedFile, ComesAfter, FileDiff, Fitted, HowChanged, LeftOut,
-    MadeOf, MergeAs, Merged, MergesInto, NotFitted, NotKept, NotMade, NotMarked, NotMerged,
-    SideDid, Worktree, WorktreeError,
+    BeganWith, Brought, Change, ChangedFile, ComesAfter, FileDiff, Fitted, HowChanged, Ignored,
+    LeftOut, MadeOf, MergeAs, Merged, MergesInto, NotFitted, NotKept, NotMade, NotMarked,
+    NotMerged, SideDid, Worktree, WorktreeError,
 };

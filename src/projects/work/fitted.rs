@@ -37,8 +37,11 @@ fn list<T>(all: &[T], says: impl Fn(&T) -> String) -> String {
 /// `is_named` says whether git named it: it also counts as clashing by the
 /// name it had before one side renamed it, and is not there by that one.
 ///
-/// What it says to do agrees with the rule that [`told`] ends with.
-fn whose(file: &NotMarked, is_named: bool) -> String {
+/// What it says to do agrees with the rule that [`told`] ends with. Where
+/// only one side has the file, it says which commit that is: an agent looked
+/// for a file over and over in the commit that had deleted it.
+fn whose(file: &NotMarked, fitted: &Fitted) -> String {
+    let is_named = fitted.clashed.contains(&file.path);
     let at = file.path.display();
     let (theirs, yours) = (&file.on_branch, &file.in_change);
     if (theirs, yours) == (&SideDid::Nothing, &SideDid::Nothing) {
@@ -59,8 +62,22 @@ fn whose(file: &NotMarked, is_named: bool) -> String {
     if is_named && theirs.has_it() != yours.has_it() && !made_by_one(file) {
         says.push_str(&format!(
             " To delete it, run `rm {}`.",
-            in_a_shell(&at.to_string())
+            for_rm(&at.to_string())
         ));
+    }
+    let shown = |commit: &str| format!("`git show {}`", in_a_shell(&format!("{commit}:./{at}")));
+    let (branch, own) = (&fitted.side, &fitted.agents_side);
+    match (theirs.has_it(), yours.has_it()) {
+        (false, true) => says.push_str(&format!(
+            " The branch's commit {branch} does not have it: only {} shows it.",
+            shown(own)
+        )),
+        (true, false) => says.push_str(&format!(
+            " Your commit {own} does not have it: only {} shows it.",
+            shown(branch)
+        )),
+        (true, true) => says.push_str(&format!(" {} shows yours.", shown(own))),
+        (false, false) => {}
     }
     if let Some(named) = file.still_named() {
         says.push_str(&format!(" {named}"));
@@ -73,13 +90,30 @@ fn made_by_one(file: &NotMarked) -> bool {
     [&file.on_branch, &file.in_change].contains(&&SideDid::NeverHadIt)
 }
 
-/// A file's name as a shell takes it.
-fn in_a_shell(name: &str) -> String {
-    let is_plain = |it: char| it.is_alphanumeric() || "._-/".contains(it);
-    match name.chars().all(is_plain) && !name.starts_with('-') {
-        true => name.to_string(),
-        false => format!("-- '{}'", name.replace('\'', r"'\''")),
+/// A word as a shell takes it.
+fn in_a_shell(word: &str) -> String {
+    let is_plain = |it: char| it.is_alphanumeric() || "._-/:".contains(it);
+    match word.chars().all(is_plain) {
+        true => word.to_string(),
+        false => format!("'{}'", word.replace('\'', r"'\''")),
     }
+}
+
+/// A file's name as `rm` takes it: one that begins with a dash is no option.
+fn for_rm(name: &str) -> String {
+    let word = in_a_shell(name);
+    match name.starts_with('-') {
+        true => format!("-- {word}"),
+        false => word,
+    }
+}
+
+/// Whether a file is named that the agent's tools don't reach. `fitted` is as
+/// the agent sees it.
+fn names_one_outside(fitted: &Fitted) -> bool {
+    let named = fitted.not_marked.iter().flat_map(|file| &file.named_by);
+    let mut all = fitted.clashed.iter().chain(named);
+    all.any(|file| file.starts_with(".."))
 }
 
 /// What the agent is told when its change was fitted to the branch.
@@ -106,18 +140,21 @@ pub(super) fn told(fitted: &Fitted) -> String {
     if !fitted.not_marked.is_empty() {
         says.push_str(&format!(
             "\n\nThese clash too, and nothing in them shows it. Each was left as one side has \
-             it:\n\n{}\nWhat you had is in commit {}, for `git show COMMIT:./PATH`. A file that one \
-             side deleted was mostly deleted on purpose, so find out why before you keep it. \
+             it:\n\n{}\nA file that one side deleted was mostly deleted on purpose, so find out why before you keep it. \
              Before you delete one, look at the files that still name it, and search for others that \
              use it. Where one does, keep the file, or change what uses it, and say so. Without the \
              `bash` tool you can't delete: leave the file then, and say that it is to go. Name \
              each of these files in your answer, and say what you did with it: the user can't see \
              it in the files.",
-            list(&fitted.not_marked, |file| {
-                whose(file, fitted.clashed.contains(&file.path))
-            }),
-            fitted.agents_side
+            list(&fitted.not_marked, |file| whose(file, fitted))
         ));
+    }
+    if names_one_outside(fitted) {
+        says.push_str(
+            "\n\nA file whose name begins with `../` is outside the folder that you work in, and \
+             you can't change it. Where one needs a change, name it in your answer and say what \
+             the user has to change there.",
+        );
     }
     if !fitted.commits.is_empty() {
         says.push_str("\n\nThe commits on the branch that changed these files are named:\n\n");
@@ -127,8 +164,10 @@ pub(super) fn told(fitted: &Fitted) -> String {
     }
     says.push_str(
         "\n\nPut it right, so that both changes do what they are for, and leave no mark behind. \
-         Where only one of them can stay, keep what the branch has, unless your task can't be \
-         done then. Say at the end what you chose in each place.",
+         Add to a file that is there with `edit_file`. Don't write it anew: what you leave out \
+         is lost. Where only one of them can stay, keep what the branch has, unless your task can't be \
+         done then. When you are done, run all of the project's tests if you can, and not only \
+         those of the files you changed: what the branch brought may use them. Say at the end what you chose in each place.",
     );
     says
 }
@@ -223,15 +262,18 @@ mod tests {
         let mut fitted = clash("a1");
         let yours = told(&fitted);
         let deleted = "- tea.txt: the branch deleted it, and you changed it. Yours is there now. \
-                       Delete it, unless your task needs it. To delete it, run `rm tea.txt`. \
-                       shop.txt still names it.";
+                       Delete it, unless your task needs it. To delete it, run `rm tea.txt`. The \
+                       branch's commit a1 does not have it: only `git show c3:./tea.txt` shows \
+                       it. shop.txt still names it.";
         assert!(yours.contains(deleted), "{yours}");
         assert!(!yours.contains("git's marks"), "{yours}");
+        for rule in ["with `edit_file`", "run all of the project's tests"] {
+            assert!(yours.contains(rule), "{rule}: {yours}");
+        }
         assert!(
             yours.contains("keep the file, or change what uses it"),
             "{yours}"
         );
-        assert!(yours.contains("What you had is in commit c3"), "{yours}");
         let mut says = |on_branch, in_change| {
             let path = "tea.txt".into();
             fitted.not_marked = vec![NotMarked {
@@ -244,17 +286,20 @@ mod tests {
         };
         let gone = says(SideDid::Changed, SideDid::Deleted);
         let whose = "The branch's is there now. Delete it if your task needs it gone. To delete \
-                     it, run `rm tea.txt`.\n";
+                     it, run `rm tea.txt`. Your commit c3 does not have it: only `git show \
+                     a1:./tea.txt` shows it.\n";
         assert!(gone.contains(whose), "{gone}");
         // So that the rule at the end is the same one.
         let rule = "keep what the branch has, unless your task can't be done then";
         assert!(gone.contains(rule), "{gone}");
         let new = says(SideDid::NeverHadIt, SideDid::RenamedFrom("chai.txt".into()));
-        let whose =
-            "the branch never had it, and you renamed chai.txt to it. Yours is there now.\n";
+        let whose = "the branch never had it, and you renamed chai.txt to it. Yours is there now. ";
         assert!(new.contains(whose), "{new}");
         let both = says(SideDid::Changed, SideDid::Changed);
-        assert!(both.contains("The branch's is there now, and yours is not."));
+        assert!(both.contains(
+            "The branch's is there now, and yours is not. `git show \
+                               c3:./tea.txt` shows yours."
+        ));
         fitted.clashed = vec!["chai.txt".into()];
         let old = told(&fitted);
         assert!(old.contains("Nothing is there by this name."), "{old}");
@@ -274,10 +319,12 @@ mod tests {
             "- src/tea.txt: the branch deleted it",
             "run `rm src/tea.txt`",
             "../menu.txt, ../../docs/a.md still name it.",
-            "`git show COMMIT:./PATH`",
+            "only `git show c3:./src/tea.txt` shows it",
+            "begins with `../` is outside the folder",
         ] {
             assert!(says.contains(part), "{part}: {says}");
         }
+        assert!(!told(&clash("a1")).contains("is outside the folder"));
         assert!(!says.contains("web/shop"), "{says}");
         let history = [Message::user("Sell tea")];
         let news = news(&history, "More", Some(&fitted)).expect("it is another");
@@ -288,11 +335,12 @@ mod tests {
     fn a_files_name_is_one_word_to_a_shell() {
         for (name, word) in [
             ("src/old_export.py", "src/old_export.py"),
-            ("my tea.txt", "-- 'my tea.txt'"),
-            ("-rf", "-- '-rf'"),
-            ("it's;x", r"-- 'it'\''s;x'"),
+            ("my tea.txt", "'my tea.txt'"),
+            ("-rf", "-- -rf"),
+            ("-a b", "-- '-a b'"),
+            ("it's;x", r"'it'\''s;x'"),
         ] {
-            assert_eq!(in_a_shell(name), word);
+            assert_eq!(for_rm(name), word);
         }
     }
 
