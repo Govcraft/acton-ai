@@ -267,7 +267,12 @@ async fn it_reads_first_that_a_task_is_still_at_work() {
     }
     let listed = lead.calls("list_tasks", json!({})).await;
     assert!(listed.contains(r#"{"NOT_FINISHED":"at work""#), "{listed}");
-    for part in ["can_merge", r#""files":"#, r#""change":"#] {
+    for part in [
+        "READY_TO_MERGE",
+        "fits_on_the_branch",
+        r#""files":"#,
+        r#""change":"#,
+    ] {
         assert!(!read.contains(part), "{part}: {read}");
         assert!(!listed.contains(part), "{part}: {listed}");
     }
@@ -276,7 +281,9 @@ async fn it_reads_first_that_a_task_is_still_at_work() {
     app.answered(1).await;
     let read = lead.calls("read_task", json!({ "task": 1 })).await;
     assert!(!read.contains("NOT_FINISHED"), "{read}");
-    assert!(read.contains(r#""can_merge":true"#), "{read}");
+    assert!(read.contains(r#""fits_on_the_branch":true"#), "{read}");
+    let ready = r#"{"READY_TO_MERGE":"Nobody has checked the work of task 1. It fits"#;
+    assert!(read.contains(ready), "{read}");
     app.ends().await;
 }
 
@@ -396,7 +403,7 @@ async fn it_knows_which_change_can_not_be_merged() {
     let listed = lead.calls("list_tasks", json!({})).await;
     let times = |part: &str| listed.matches(part).count();
     // The third one changed nothing.
-    assert_eq!(times(r#""can_merge":true"#), 2, "{listed}");
+    assert_eq!(times(r#""fits_on_the_branch":true"#), 2, "{listed}");
     assert_eq!(times(r#""not_merged":false"#), 1, "{listed}");
     for other in [1, 2] {
         let same = format!(r#""same_files_as":[{{"files":["milk.txt"],"task":{other}}}]"#);
@@ -415,7 +422,11 @@ async fn it_knows_which_change_can_not_be_merged() {
         lead.calls("list_tasks", json!({})).await,
         lead.calls("read_task", json!({ "task": 2 })).await,
     ] {
-        assert!(listed.contains(r#""can_merge":false"#), "{listed}");
+        assert!(listed.contains(r#""fits_on_the_branch":false"#), "{listed}");
+        assert!(
+            listed.contains(r#""READY_TO_MERGE":"No. The change of task 2"#),
+            "{listed}"
+        );
         assert!(listed.contains(why), "{listed}");
     }
     app.ends().await;

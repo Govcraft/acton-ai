@@ -94,7 +94,7 @@ pub(in crate::cli::commands) fn of_check(
         check.outcome,
         CheckOutcome::Undecided(Undecided::NotPutBack { .. })
     );
-    if of.change.is_some_and(|now| has_changed(check, now)) && is_known {
+    if of.change.is_some_and(|now| !check.is_of(now)) && is_known {
         lines.push(format!(
             "Its files have changed since then. `{program} task check {number}` checks them again."
         ));
@@ -235,11 +235,6 @@ fn said(check: &TaskCheck, most: Printed, number: u32) -> Vec<String> {
     lines
 }
 
-/// Whether the files are others than those that were checked.
-fn has_changed(check: &TaskCheck, now: &Change) -> bool {
-    check.of.as_ref().is_some_and(|of| *of != now.id)
-}
-
 /// A check as `--json` prints it, with what the task changed by now.
 pub(in crate::cli::commands) fn told_check(check: &TaskCheck, now: Option<&Change>) -> Value {
     let outcome = match &check.outcome {
@@ -265,7 +260,7 @@ pub(in crate::cli::commands) fn told_check(check: &TaskCheck, now: Option<&Chang
         "sent_back": check.sent_back,
         "deleted": check.deleted,
         "wrote": check.wrote,
-        "changed_since": now.map(|now| has_changed(check, now)),
+        "changed_since": now.map(|now| !check.is_of(now)),
     })
 }
 

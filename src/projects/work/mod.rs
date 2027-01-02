@@ -129,6 +129,7 @@ mod fitted;
 mod from_task;
 mod messages;
 mod places;
+mod ready;
 pub(crate) mod reports;
 mod runs;
 mod steps;
@@ -159,7 +160,8 @@ pub use messages::{
     TaskDiffRead, TaskFitted, TaskOpened, TaskSaid, TaskVersionsSwapped, TasksLooked, TasksPutOff,
     TryCheck, WatchTasks, WatchingTasks,
 };
-pub use reports::{ReportedLimit, ReportedState, TaskReport, TasksReported};
+pub use ready::{FoundRight, Readiness, WhyNotReady};
+pub use reports::{ReportedLimit, ReportedState, TaskReminder, TaskReport, TasksReported};
 pub use runs::{RuntimeHeld, TaskInstructions, TaskRuns, WorkConfig};
 pub use task::{EndedBy, HandedOutBy, Task, TaskStage};
 

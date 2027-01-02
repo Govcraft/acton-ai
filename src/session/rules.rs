@@ -1208,7 +1208,7 @@ impl Rules {
                     if let Some(changes) = skills {
                         self.told(What::SkillsChanged(changes));
                     }
-                    if let Some(news) = reports {
+                    if let Some(news) = reports.filter(TasksReported::is_news) {
                         self.told(What::Reported(news));
                     }
                 }

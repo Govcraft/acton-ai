@@ -139,11 +139,14 @@ pub(super) const HOW_TO: &str = "\n\nYou don't do the work yourself: you hand it
     the work was found right, so tell the user when it is anything else. When it passed, tell them \
     who says so: their command, or that agent, by name. An agent is a model and can be wrong. You \
     can't run, change or skip the check.\n\
-    - Where a task has `SAY_FIRST`, begin what you tell the user of that task with it, before \
-    any word on merging.\n\
-    - Only the user merges, stops a task and sets limits. Call a task ready for them only when \
-    `can_merge` is true. Where it is not, tell them why. Where the branch changed in the same \
+    - `READY_TO_MERGE` is the answer to whether a task is ready. Begin with it what you tell the \
+    user of that task, and the same goes for `SAY_FIRST`. It holds as it stands now, whatever you \
+    said before: when it came with the user's message, go by that, and otherwise read the task \
+    again. That a change fits on the branch says nothing of whether the work is right.\n\
+    - Only the user merges, stops a task and sets limits. Where the branch changed in the same \
     places, `fit_task` has the task's own agent put that right, once the user says yes.\n\
+    - The names of fields, such as `READY_TO_MERGE`, are for you. Tell the user what they say in \
+    plain words.\n\
     - What an agent recommends beyond what the user asked for, as one that checks often does, is \
     a proposal. Tell the user, and start nothing for it until they say so. \
     When they said no to something, don't ask for it again in other words.\n\

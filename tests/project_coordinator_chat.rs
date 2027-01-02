@@ -579,7 +579,7 @@ async fn it_hears_which_change_fits_no_more_and_that_a_merge_was_refused() {
     let why = "the branch changed in the same places: milk.txt";
     let news = heard();
     assert!(
-        news.contains(&format!(r#""can_not_merge":"{why}""#)),
+        news.contains(&format!(r#""does_not_fit_on_the_branch":"{why}""#)),
         "{news}"
     );
     assert!(
@@ -587,6 +587,9 @@ async fn it_hears_which_change_fits_no_more_and_that_a_merge_was_refused() {
         "{news}"
     );
     assert!(!news.contains(r#""merge_refused":"#), "{news}");
+    let not = format!("No. The change of task 2 can't be merged now: {why}.");
+    let not = format!(r#""READY_TO_MERGE":"{not}""#);
+    assert!(news.contains(&not), "{news}");
 
     // The person tries it all the same.
     let second = app.change(2).await.expect("read");
@@ -603,6 +606,12 @@ async fn it_hears_which_change_fits_no_more_and_that_a_merge_was_refused() {
     let before = count(&talk.0.session.view());
     talk.says("hello").await;
     assert_eq!(count(&talk.0.session.view()), before);
+    // It is no news, and the model reads with each message that the task is
+    // not ready: it may have said something else before.
+    let reminder = heard();
+    assert!(reminder.contains("is said has no news"), "{reminder}");
+    assert!(reminder.contains(&not), "{reminder}");
+    assert!(!reminder.contains(r#""state":"#), "{reminder}");
     app.ends().await;
 }
 
@@ -634,13 +643,17 @@ async fn it_hears_when_a_refused_merge_would_work_by_now() {
         line.expect("there is some").to_string()
     };
     let news = says("it did not work").await;
-    assert!(news.contains(r#""can_not_merge":"#), "{news}");
+    assert!(news.contains(r#""READY_TO_MERGE":"No. "#), "{news}");
     assert!(!news.contains("fits_now"), "{news}");
     std::fs::remove_file(&theirs).expect("removed");
     let news = says("I moved my file").await;
     assert!(news.contains(r#""merge_refused":"#), "{news}");
     assert!(news.contains(r#""fits_now":true"#), "{news}");
-    assert!(!news.contains("can_not_merge"), "{news}");
+    assert!(!news.contains("does_not_fit"), "{news}");
+    assert!(
+        news.contains("Nobody has checked the work of task 1."),
+        "{news}"
+    );
     app.ends().await;
 }
 

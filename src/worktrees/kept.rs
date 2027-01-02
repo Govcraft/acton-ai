@@ -1,6 +1,7 @@
 //! What is kept of each worktree beside its files, so that a program that
 //! was killed finds its way again.
 
+use std::collections::BTreeMap;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 
@@ -66,6 +67,10 @@ pub(super) struct About {
     /// been in their place.
     #[serde(default)]
     pub(super) not_copied: Vec<PathBuf>,
+    /// What was in the files of the person's that git ignores and that were
+    /// copied, in short. They can change theirs while the agent works.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) copied: BTreeMap<PathBuf, String>,
     /// Whether its files are on their way in or out, so that what is there
     /// says nothing.
     #[serde(default)]

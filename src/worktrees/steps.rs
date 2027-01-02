@@ -1,5 +1,6 @@
 //! Making a worktree, looking at what changed in it, and taking it away.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -8,6 +9,7 @@ use super::change::{
     Worktree, WorktreeError,
 };
 use super::git::{as_git_reads, is_too_old, parts, path_of, Checkout, GitFailed};
+use super::ignored::{in_short, is_made_again, MOST_KNOWN};
 use super::kept::{write_whole, About, Began, Place};
 use crate::types::{ChangeId, WorktreeId};
 
@@ -185,6 +187,7 @@ impl Steps {
             empty: Vec::new(),
             too_large: Vec::new(),
             not_copied: Vec::new(),
+            copied: BTreeMap::new(),
             is_partial: false,
             is_folded: false,
             lost_files: false,
@@ -248,7 +251,7 @@ impl Steps {
             }
         }
         self.check_out(about, &start).await?;
-        about.not_copied = self.copy_included(&self.place.files(&about.id)).await?;
+        self.copy_included(about).await?;
         for left in left_out {
             match left {
                 LeftOut::Repository(path) => empty.push(path),
@@ -305,7 +308,7 @@ impl Steps {
                 None => self.check_out(&mut about, &commit).await?,
             }
             self.stop_halfway(Cut::FilesComing, id)?;
-            about.not_copied = self.copy_included(&self.place.files(id)).await?;
+            self.copy_included(&mut about).await?;
             about.is_folded = false;
             self.partly(&mut about, false)?;
         }
@@ -825,12 +828,15 @@ impl Steps {
     }
 
     /// Copies the files that git ignores and the person wants in every
-    /// worktree. Returns those that have something else in their place.
-    async fn copy_included(&self, files: &Path) -> Result<Vec<PathBuf>, WorktreeError> {
+    /// worktree, and notes what is in them, and which have something else in
+    /// their place.
+    async fn copy_included(&self, about: &mut About) -> Result<(), WorktreeError> {
+        about.not_copied.clear();
+        about.copied.clear();
         let top = &self.theirs.top;
         let list = top.join(INCLUDED);
         if !std::fs::symlink_metadata(&list).is_ok_and(|about| about.is_file()) {
-            return Ok(Vec::new());
+            return Ok(());
         }
         let ignored = ["ls-files", "-z", "--others", "--ignored"];
         let named = self.theirs.git(ignored).arg("--exclude-from").arg(&list);
@@ -841,9 +847,9 @@ impl Steps {
         let both = parts(&named).filter(|name| ignored.contains(name));
         let is_open = |path: &PathBuf| !is_in(&self.closed, path);
         let paths: Vec<PathBuf> = both.map(path_of).filter(is_open).collect();
-        let (from, to) = (top.clone(), files.to_path_buf());
+        let (from, to) = (top.clone(), self.place.files(&about.id));
         let copying = tokio::task::spawn_blocking(move || {
-            let mut not_copied = Vec::new();
+            let (mut not_copied, mut has) = (Vec::new(), BTreeMap::new());
             for path in paths {
                 let copied = copy_one(&from.join(&path), &to, &path).map_err(|error| {
                     std::io::Error::new(
@@ -853,11 +859,16 @@ impl Steps {
                 })?;
                 if !copied {
                     not_copied.push(path);
+                } else if has.len() < MOST_KNOWN && !is_made_again(&path) {
+                    if let Some(what) = in_short(&to.join(&path))? {
+                        has.insert(path, what);
+                    }
                 }
             }
-            Ok::<_, std::io::Error>(not_copied)
+            Ok::<_, std::io::Error>((not_copied, has))
         });
-        Ok(copying.await.map_err(std::io::Error::other)??)
+        (about.not_copied, about.copied) = copying.await.map_err(std::io::Error::other)??;
+        Ok(())
     }
 }
 

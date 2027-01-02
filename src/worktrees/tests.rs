@@ -1081,7 +1081,14 @@ async fn files_that_git_ignores_are_named_and_kept() {
     let ignored = shop.told(&tree).await.ignored.expect("it is another one");
     assert_eq!(ignored.files, paths(&[".env"]));
     write(&tree.top, ".env", "KEY=secret\n");
+    // The person's own may be another by now.
+    shop.write(".env", "KEY=newer\n");
+    assert_eq!(shop.told(&tree).await.ignored, None);
     assert!(steps.fold(&tree.id).await.expect("folded"));
+    let again = steps.take_up(&tree.id).await.expect("taken up");
+    let now = std::fs::read_to_string(again.top.join(".env"));
+    assert_eq!(now.expect("it is there"), "KEY=newer\n");
+    assert_eq!(shop.told(&tree).await.ignored, None);
 }
 
 #[cfg(unix)]
