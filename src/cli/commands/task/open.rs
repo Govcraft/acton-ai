@@ -69,7 +69,7 @@ impl Command<'_> {
                         self.aside(&line)?;
                     }
                 }
-                self.about_the_change(number, &change)?;
+                self.about_the_change(&task, &change)?;
             }
         }
         Ok(())

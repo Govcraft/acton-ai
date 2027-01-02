@@ -142,10 +142,10 @@ impl LLMClient for Model {
                 0 if heard => calls(
                     "verdict",
                     json!({
-                        "changes": [{ "place": place, "what": "It says so.", "asked": "yes" }],
+                        "changes": [{ "place": place, "what": "It says so.", "within_task": "yes" }],
                         "facts": [],
                         "verdict": "passed",
-                        "why": "It is fine, as I said.",
+                        "reason": "It is fine, as I said.",
                     }),
                 ),
                 _ => LLMClientResponse::new("That is that.", StopReason::EndTurn),
@@ -159,11 +159,12 @@ impl LLMClient for Model {
                     output_tokens: 7,
                     ..Usage::default()
                 };
-                calls("verdict", json!({ "verdict": verdict, "why": why })).with_usage(usage)
+                calls("verdict", json!({ "verdict": verdict, "reason": why })).with_usage(usage)
             };
             let passed = |asked: &str| {
-                let changes = places_in(&text)
-                    .map(|place| json!({ "place": place, "what": "It says so.", "asked": asked }));
+                let changes = places_in(&text).map(
+                    |place| json!({ "place": place, "what": "It says so.", "within_task": asked }),
+                );
                 let usage = Usage {
                     output_tokens: 7,
                     ..Usage::default()
@@ -172,7 +173,7 @@ impl LLMClient for Model {
                     "changes": changes.collect::<Vec<_>>(),
                     "facts": ["Tea is a drink."],
                     "verdict": "passed",
-                    "why": "It is fine.",
+                    "reason": "It is fine.",
                 });
                 calls("verdict", says).with_usage(usage)
             };

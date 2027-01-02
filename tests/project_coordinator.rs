@@ -226,6 +226,23 @@ async fn it_starts_a_task_and_reads_it_and_can_do_nothing_more() {
     app.ends().await;
 }
 
+/// No merge brings them, so it can tell the person before they decide.
+#[tokio::test]
+async fn it_hears_of_files_that_git_ignores() {
+    let machine = Machine::new();
+    let exclude = machine.shop().join(".git/info/exclude");
+    std::fs::write(exclude, "*.log\n").expect("written");
+    let app = machine.app(|_| {}).await;
+    let lead = Lead::of(&app).await;
+    lead.starts("builder", "write notes.log fresh").await;
+    app.answered(1).await;
+    let read = lead.calls("read_task", json!({ "task": 1 })).await;
+    let named = r#""ignored_by_git":{"files":["notes.log"]"#;
+    assert!(read.contains(named), "{read}");
+    assert!(read.contains("It has changed no files."), "{read}");
+    app.ends().await;
+}
+
 /// A model took what an agent had so far for its result, and told the person
 /// that the task was done.
 #[tokio::test]

@@ -10,6 +10,7 @@ use super::check::TaskCheck;
 use crate::accounting::{Allowance, SpendCarried};
 use crate::session::note::AnsweredBy;
 use crate::types::{ConversationId, ProjectTaskId, ProjectVisitId, WorktreeId};
+use crate::worktrees::Change;
 
 /// The most characters of a title that is made of what was asked.
 const MOST_IN_A_TITLE: usize = 80;
@@ -224,6 +225,16 @@ impl Task {
     /// what becomes of what it changed there.
     pub(super) const fn is_unmerged(&self) -> bool {
         self.writes && self.worktree.is_some() && !self.stage.is_over()
+    }
+
+    /// Whether its agent put `change` and the person's branch together, and no
+    /// command of the project has tested what came of it. That both fit as
+    /// text doesn't say that they work together.
+    #[must_use]
+    pub fn is_fitted_untested(&self, change: &Change) -> bool {
+        let is_fitted = change.fitted.as_ref().is_some_and(|it| it.has_answer);
+        let has_command = |check: &TaskCheck| check.command.is_some();
+        is_fitted && !change.files.is_empty() && !self.check.as_ref().is_some_and(has_command)
     }
 
     /// Whether it works in the project's folder itself where that has no

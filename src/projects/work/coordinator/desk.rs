@@ -607,6 +607,7 @@ impl Way {
                 let seen = change.as_seen_in_the_folder();
                 say_if_it_merges(&seen, &mut says);
                 say_what_clashed(&seen, &mut says);
+                say_what_is_ignored(&seen, &mut says);
                 ("files", "change")
             }
         };
@@ -680,6 +681,21 @@ fn say_what_clashed(change: &Change, says: &mut Value) {
         says["clashed_out_of_sight"] = json!(became);
         says["tell_the_user"] = json!("What became of each of those, before they merge.");
     }
+}
+
+/// Which files of the agent's git ignores, which no merge brings.
+fn say_what_is_ignored(change: &Change, says: &mut Value) {
+    let Some(ignored) = &change.ignored else {
+        return;
+    };
+    let files = ignored.files.iter().map(|file| file.display().to_string());
+    let files: Vec<String> = files.collect();
+    says["ignored_by_git"] = json!({
+        "files": files,
+        "more": ignored.more,
+        "means": "They are in the task's own copy and no part of the change. They are gone once \
+                  the user merges, closes or throws away the task, so tell the user of them.",
+    });
 }
 
 /// Says whether the user could merge a change now, and if not, why.

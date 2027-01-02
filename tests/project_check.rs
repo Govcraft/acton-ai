@@ -617,6 +617,10 @@ async fn a_fitted_change_is_checked_with_what_the_branch_has() {
         check.is_some_and(|check| check.outcome == CheckOutcome::Passed)
     };
     app.once(passes).await;
+    let change = app.change(one).await.expect("read");
+    let task = app.answered(one).await;
+    assert!(change.fitted.as_ref().is_some_and(|it| it.has_answer));
+    assert!(!task.is_fitted_untested(&change), "the command ran");
     app.ends().await;
 }
 

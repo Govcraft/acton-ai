@@ -20,8 +20,8 @@ use serde_json::{json, Value};
 use self::checks::{ends_as, of_check, told_check, Of, Printed};
 pub(super) use self::typed::does;
 use self::words::{
-    after, amount, began, changed, diff_line, kept_by, left, listed, nobody_allowed, not_done,
-    not_fitting, row, settled, shown, went_back,
+    after, amount, began, changed, diff_line, ignored, ignored_until_then, kept_by, left, listed,
+    nobody_allowed, not_done, not_fitting, row, settled, shown, went_back,
 };
 use super::chat::{answer_in, until_answered, Arriving};
 use crate::accounting::{dollars_to_microusd, Allowance};
@@ -426,7 +426,7 @@ impl Command<'_> {
                 }
             }
             TaskCommand::ThrowAway { task, force } => self.throw_away(*task, *force).await,
-            TaskCommand::Close { task } => self.settle(*task, Settle::Close).await,
+            TaskCommand::Close { task } => self.close(*task).await,
             TaskCommand::Limit {
                 task: number,
                 budget,
@@ -587,6 +587,10 @@ impl Command<'_> {
                 for line in changed(&change.files).into_iter().chain(began(&change)) {
                     self.output.write_line(&line)?;
                 }
+                let untested = self.untested(&view.task, &change);
+                for line in untested.into_iter().chain(ignored_until_then(&change)) {
+                    self.output.write_line(&line)?;
+                }
                 if let Some(next) = after(number, &change) {
                     self.output.status(&next)?;
                 }
@@ -667,7 +671,7 @@ impl Command<'_> {
     /// Says what of the agent's files no merge and no branch has. It goes
     /// with the worktree.
     fn about_what_is_left(&self, change: &Change) -> Result<(), CliError> {
-        for line in left(change) {
+        for line in left(change).chain(ignored(change)) {
             self.output.status(&line)?;
         }
         Ok(())
@@ -702,7 +706,8 @@ impl Command<'_> {
             }
             return Err(CliError::request(not_fitting(number, &change)));
         };
-        for line in began(&change) {
+        let untested = self.untested(&task, &change);
+        for line in began(&change).chain(untested) {
             self.output.status(&line)?;
         }
         if let Some(check) = &task.check {
@@ -720,6 +725,19 @@ impl Command<'_> {
         let change = change.id.clone();
         self.settle(number, Settle::Merge { change, onto, how })
             .await
+    }
+
+    /// That nothing but the agent has looked at whether its change and the
+    /// person's branch work together, and how that is done.
+    fn untested(&self, task: &Task, change: &Change) -> Option<String> {
+        let (program, key) = (program_name(), &self.desk.project.key);
+        task.is_fitted_untested(change).then(|| {
+            format!(
+                "No command has tested the fitted files. `{program} project edit {key} --check \
+                 \"...\"` names one, and `{program} task check {}` runs it.",
+                task.number
+            )
+        })
     }
 
     /// Has the change fitted to the branch, or goes back to the other one.
@@ -756,12 +774,32 @@ impl Command<'_> {
         Ok(())
     }
 
+    /// Closes a task that changed nothing. Files that git ignores are no
+    /// change, and would go without a word.
+    async fn close(&self, number: u32) -> Result<(), CliError> {
+        let looked = self.desk.ask(LookAtTask { number }).await?.result;
+        let change = looked.ok().filter(|change| change.files.is_empty());
+        if let Some(ignored) = change.as_deref().and_then(ignored_until_then) {
+            return Err(CliError::request(format!(
+                "task {number} is not closed. {ignored} `{} task throw-away {number} --force` is \
+                 done with it then.",
+                program_name()
+            )));
+        }
+        self.settle(number, Settle::Close).await
+    }
+
     async fn throw_away(&self, number: u32, force: bool) -> Result<(), CliError> {
         let view = self.task(number).await?;
         let looked = self.desk.ask(LookAtTask { number }).await?.result;
         if !force {
             let goes = match &looked {
-                Ok(change) => changed(&change.files).join("\n"),
+                Ok(change) => {
+                    let goes = changed(&change.files)
+                        .into_iter()
+                        .chain(ignored_until_then(change));
+                    goes.collect::<Vec<_>>().join("\n")
+                }
                 Err(TaskError::NoWorktree) => "It has no worktree of its own.".to_string(),
                 Err(TaskError::Worktree(why @ WorktreeError::NotPutBack { .. })) => format!(
                     "{}. Git has the only copy of the agent's files, and throwing the task away \
@@ -924,7 +962,7 @@ impl Command<'_> {
             }
         }
         if let Some(change) = change {
-            self.about_the_change(number, change)?;
+            self.about_the_change(&task, change)?;
         }
         Ok(task)
     }
@@ -1034,11 +1072,18 @@ impl Command<'_> {
     }
 
     /// What the task changed so far, and what can be done with it.
-    fn about_the_change(&self, number: u32, change: &Change) -> Result<(), CliError> {
+    fn about_the_change(&self, task: &Task, change: &Change) -> Result<(), CliError> {
         for line in changed(&change.files).into_iter().chain(began(change)) {
             self.aside(&line)?;
         }
-        if let Some(next) = after(number, change) {
+        for line in self
+            .untested(task, change)
+            .into_iter()
+            .chain(ignored_until_then(change))
+        {
+            self.aside(&line)?;
+        }
+        if let Some(next) = after(task.number, change) {
             self.aside(&next)?;
         }
         Ok(())
@@ -1178,6 +1223,11 @@ fn told_change(change: &Change) -> Value {
         "merges_into": fits.ok().map(|into| &into.branch),
         "why_not": fits.err().map(ToString::to_string),
         "left_out": left(change).collect::<Vec<_>>(),
+        "ignored": change.ignored.as_ref().map(|ignored| json!({
+            "files": ignored.files,
+            "more": ignored.more,
+            "in": ignored.top,
+        })),
         "comes_after": change.after.as_ref().map(|after| &after.made_for),
         "clashed": change.fitted.as_ref().map(|fitted| &fitted.clashed),
         "clash_answered": change.fitted.as_ref().map(|fitted| fitted.has_answer),

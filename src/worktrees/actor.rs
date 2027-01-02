@@ -174,8 +174,9 @@ impl Request for UseWorktree {
 
 /// Says that nobody works in a worktree for now. Its files go once it has
 /// rested for a day, or sooner when room is short. What changed in it stays,
-/// without what git ignores. One with files that are neither ignored nor
-/// part of the [`Change`] keeps them.
+/// without what a build made. One with files that are no part of the
+/// [`Change`], because git [ignores](Change::ignored) them or can't have them,
+/// keeps its files until the person has decided.
 ///
 /// Send it for each worktree that an earlier run of the program left in use.
 #[acton_message]

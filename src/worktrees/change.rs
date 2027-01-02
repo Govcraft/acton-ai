@@ -71,6 +71,9 @@ pub struct Change {
     pub files: Vec<ChangedFile>,
     /// What is new in the worktree and no part of the change.
     pub left_out: Vec<LeftOut>,
+    /// Files in the worktree that git ignores. They go with it, whatever the
+    /// person decides, so name them before.
+    pub ignored: Option<Ignored>,
     /// Whether it could be merged now, and why not.
     pub fits: Result<MergesInto, NotMerged>,
     /// The branch the person is on now, also when the change doesn't fit as
@@ -347,6 +350,10 @@ impl Change {
         Self {
             files: files.collect(),
             left_out: left_out.collect(),
+            ignored: self.ignored.as_ref().map(|ignored| Ignored {
+                files: ignored.files.iter().map(seen).collect(),
+                ..ignored.clone()
+            }),
             fits: self.fits.clone().map_err(|why| why.with_names(seen)),
             fitted: self.fitted.as_ref().map(Fitted::as_seen_by_the_agent),
             inside: PathBuf::new(),
@@ -452,6 +459,36 @@ pub enum LeftOut {
     Repository(PathBuf),
     /// A file that is too large to keep in git.
     TooLarge(PathBuf),
+}
+
+/// Files that git ignores and that an agent wrote, or a command that it ran.
+/// What a build makes isn't counted, as far as its name tells.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Ignored {
+    /// Some of them, by their way from the top. One can be a whole folder.
+    pub files: Vec<PathBuf>,
+    /// How many there are beside those.
+    pub more: usize,
+    /// The top of the worktree, where the person finds them until they
+    /// decide.
+    pub top: PathBuf,
+}
+
+/// The most ignored files that are named.
+const MOST_IGNORED: usize = 20;
+
+impl Ignored {
+    /// What is told of `all` of them. `None` where there are none.
+    pub(super) fn of(mut all: Vec<PathBuf>, top: PathBuf) -> Option<Self> {
+        let more = all.len().saturating_sub(MOST_IGNORED);
+        all.truncate(MOST_IGNORED);
+        (!all.is_empty()).then_some(Self {
+            files: all,
+            more,
+            top,
+        })
+    }
 }
 
 impl LeftOut {
