@@ -74,6 +74,9 @@ pub(super) struct Looked {
     pub(super) began: Began,
 }
 
+/// The name of a file that nobody has, to ask git about.
+const NO_FILE: &str = "acton-ai-asks-whether-git-sees-this";
+
 impl Steps {
     /// The steps for the repository that `folder` is in, with its worktrees
     /// in `all`.
@@ -145,12 +148,19 @@ impl Steps {
         filled: Result<(), NotMade>,
     ) -> Result<Worktree, NotMade> {
         let Err(why) = filled else {
+            self.has_its_folder(&about)?;
             return Ok(self.shown(&about));
         };
         if let Err(error) = self.away(&mut about).await {
             tracing::warn!(id = %about.id, %error, "part of a worktree was left behind");
         }
         Err(why)
+    }
+
+    /// Makes the folder to work in where it is missing: git keeps no folder
+    /// without files. Nothing is made where something else is on the way.
+    fn has_its_folder(&self, about: &About) -> std::io::Result<()> {
+        make_folders(&self.place.files(&about.id), &about.inside).map(drop)
     }
 
     /// What is known of a worktree that is about to be made.
@@ -187,12 +197,31 @@ impl Steps {
         }
     }
 
+    /// Whether git ignores what an agent would write in the person's folder:
+    /// nobody would see it in the change, and it would go with the worktree.
+    /// A folder that is only empty is in no `tree` either, and an agent can
+    /// well begin there.
+    ///
+    /// Git is asked about a file in it. `build/*` ignores each of those, and
+    /// not the folder.
+    pub(super) async fn is_left_out(&self, tree: &str) -> Result<bool, GitFailed> {
+        if self.inside.as_os_str().is_empty() || self.has(tree, &self.inside).await? {
+            return Ok(false);
+        }
+        let asked = self.theirs.git(["check-ignore", "-q", "--"]);
+        let said = asked.arg(self.inside.join(NO_FILE)).said().await?;
+        match said.code {
+            Some(0) => Ok(true),
+            Some(1) => Ok(false),
+            _ => Err(said.failed("check-ignore")),
+        }
+    }
+
     async fn fill(&self, about: &mut About, head: &str) -> Result<(), NotMade> {
         let scratch = self.place.scratch()?;
         let now = self.files_now(&self.theirs, scratch.path(), "theirs");
         let Files { tree, left_out, .. } = now.await?;
-        let is_there = self.inside.as_os_str().is_empty() || self.has(&tree, &self.inside).await?;
-        if !is_there {
+        if self.is_left_out(&tree).await? {
             return Err(NotMade::LeftOutByGit);
         }
         let start = if self.tree_of(head).await? == tree {
@@ -280,6 +309,7 @@ impl Steps {
             about.is_folded = false;
             self.partly(&mut about, false)?;
         }
+        self.has_its_folder(&about)?;
         self.begin_at(&about, &start).await?;
         about.rests_since = None;
         self.place.save(&about)?;
@@ -574,6 +604,7 @@ impl Steps {
             brings: looked.began.brings.clone(),
             fitted,
             has_other_version: looked.about.other.is_some(),
+            inside: looked.about.inside.clone(),
         })
     }
 
@@ -828,6 +859,25 @@ impl Steps {
     }
 }
 
+/// Makes the folders that are missing of `path` below `top`. `false` when
+/// something that isn't a folder is on the way: a link there can lead
+/// anywhere.
+fn make_folders(top: &Path, path: &Path) -> std::io::Result<bool> {
+    let mut to = top.to_path_buf();
+    for folder in path.components() {
+        to.push(folder);
+        if let Err(error) = std::fs::create_dir(&to) {
+            if error.kind() != std::io::ErrorKind::AlreadyExists {
+                return Err(error);
+            }
+            if !std::fs::symlink_metadata(&to)?.is_dir() {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
 /// Copies one file, or one link as the link it is, to `path` below `top`.
 /// `false` when something is there already, or something that isn't a folder
 /// is on the way: a link there can lead anywhere.
@@ -836,15 +886,8 @@ fn copy_one(from: &Path, top: &Path, path: &Path) -> std::io::Result<bool> {
         std::io::ErrorKind::AlreadyExists => Ok(false),
         _ => Err(error),
     };
-    let mut to = top.to_path_buf();
-    for folder in path.parent().into_iter().flat_map(Path::components) {
-        to.push(folder);
-        if let Err(error) = std::fs::create_dir(&to) {
-            taken(error)?;
-            if !std::fs::symlink_metadata(&to)?.is_dir() {
-                return Ok(false);
-            }
-        }
+    if !make_folders(top, path.parent().unwrap_or(path))? {
+        return Ok(false);
     }
     let to = top.join(path);
     let about = std::fs::symlink_metadata(from)?;

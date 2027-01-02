@@ -295,6 +295,16 @@ impl SessionLocks {
     }
 }
 
+impl Drop for SessionHold {
+    fn drop(&mut self) {
+        // Not left to the closing: a command that starts at this moment has
+        // a copy of the open file until it runs, and with it the lock.
+        if let Some((file, _)) = &self.file {
+            let _ = file.unlock();
+        }
+    }
+}
+
 impl SessionHold {
     /// Lets the session go for good, because the session is gone: its lock
     /// file goes with it.
@@ -304,19 +314,19 @@ impl SessionHold {
     }
 
     fn retire_now(self) {
-        let Some((file, path)) = self.file else {
+        let Some((_, path)) = &self.file else {
             return;
         };
         // Removed while still held, so nobody takes it in between. Only
         // where `is_at` can tell a removed file from the one that has its
         // name now: anywhere else the empty file stays.
         #[cfg(unix)]
-        if let Err(error) = std::fs::remove_file(&path) {
+        if let Err(error) = std::fs::remove_file(path) {
             tracing::debug!(%error, path = %path.display(), "a deleted session's lock file stays");
         }
         #[cfg(not(unix))]
         let _ = path;
-        drop(file);
+        drop(self);
     }
 }
 
@@ -491,6 +501,19 @@ mod tests {
 
         drop(hold);
         held(locks.lock_now("api"));
+    }
+
+    /// A command that is being started has one until it runs.
+    #[test]
+    fn a_copy_of_the_open_file_keeps_no_session() {
+        let (_folder, locks) = locks();
+        let hold = held(locks.lock_now("api"));
+        let (file, _) = hold.file.as_ref().expect("it is a file");
+        let copy = file.try_clone().expect("copied");
+        drop(hold);
+        assert_eq!(locks.look_now("api"), OpenIn::Nowhere);
+        held(locks.lock_now("api"));
+        drop(copy);
     }
 
     #[test]

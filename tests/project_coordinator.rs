@@ -321,6 +321,48 @@ async fn it_asks_before_a_change_is_fitted_to_the_branch() {
     app.ends().await;
 }
 
+/// It hands on the names that it reads, to agents whose tools take them.
+#[tokio::test]
+async fn it_reads_the_names_of_files_from_the_projects_own_folder() {
+    let machine = Machine::new();
+    let counter = machine.shop().join("counter");
+    std::fs::create_dir(&counter).expect("made");
+    let app = machine
+        .app(|project| {
+            project.budget = tokens(1_000_000);
+            project.folders = vec![counter];
+        })
+        .await;
+    let lead = Lead::of(&app).await;
+    for (number, words) in [(1, "write milk.txt fresh"), (2, "write milk.txt sour")] {
+        lead.starts("builder", words).await;
+        app.answered(number).await;
+    }
+    let listed = lead.calls("list_tasks", json!({})).await;
+    assert!(listed.contains(r#""files":["milk.txt"]"#), "{listed}");
+    let change = app.change(1).await.expect("it is read");
+    assert_eq!(
+        change.files[0].path,
+        std::path::Path::new("counter/milk.txt")
+    );
+    let merge = Settle::Merge {
+        change: change.id.clone(),
+        onto: "main".to_string(),
+        how: MergeAs::Commit("Add milk".to_string()),
+    };
+    app.settle(1, merge).await.expect("it is merged");
+    let read = lead.calls("read_task", json!({ "task": 2 })).await;
+    for part in [
+        r#""file":"milk.txt""#,
+        "the same places: milk.txt\"",
+        "+sour",
+        "Your folder is counter in it",
+    ] {
+        assert!(read.contains(part), "{part}: {read}");
+    }
+    app.ends().await;
+}
+
 #[tokio::test]
 async fn it_knows_which_change_can_not_be_merged() {
     let machine = Machine::new();
