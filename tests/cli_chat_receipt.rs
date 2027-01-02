@@ -1655,6 +1655,12 @@ async fn a_run_again_may_replace_the_files_that_the_turn_could() {
         let last = messages.last().cloned().unwrap_or_default();
         last["content"].to_string()
     };
-    assert!(!told(&requests[3]).contains("rror"), "{}", requests[3]);
-    assert_eq!(told(&requests[5]), told(&requests[3]));
+    for request in [&requests[3], &requests[5]] {
+        let told = told(request);
+        assert!(told.contains("bytes_written"), "{told}");
+        assert!(!told.contains("rror"), "{told}");
+    }
+    // The copy that it runs on is of the file as the turn left it.
+    assert!(!told(&requests[3]).contains("Nothing changed."));
+    assert!(told(&requests[5]).contains("Nothing changed."));
 }
