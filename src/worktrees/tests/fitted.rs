@@ -163,6 +163,7 @@ async fn a_clash_without_marks_is_named() {
         path: "short.txt".into(),
         on_branch: SideDid::Deleted,
         in_change: SideDid::Changed,
+        named_by: Vec::new(),
     };
     assert_eq!(fitted.not_marked, [gone]);
     assert_eq!(text(&tree, "short.txt"), "by the agent\n");
@@ -181,6 +182,63 @@ async fn a_clash_without_marks_is_named() {
     assert!(forth.expect("it clashed").has_answer);
     let now = running.look(&tree).await.expect("looked at");
     assert!(now.fits.is_ok(), "{:?}", now.fits);
+}
+
+/// The branch began to use what the agent deletes.
+#[tokio::test]
+async fn what_still_names_a_deleted_file_is_said() {
+    let shop = Repository::new();
+    shop.write("src/old_export.py", "x = 1\n");
+    shop.commit("an export");
+    let running = Running::over(shop.config()).await;
+    let tree = running.make().await.expect("made");
+    std::fs::remove_file(tree.top.join("src/old_export.py")).expect("removed");
+    shop.write("src/old_export.py", "x = 2\n");
+    shop.write("report.py", "from src.old_export import x\n");
+    shop.write("other.py", "my_old_exports = 1\n");
+    shop.commit("a report");
+
+    let fitted = running.fit(&tree).await.expect("fitted");
+    let named = |fitted: &Fitted| fitted.not_marked[0].named_by.clone();
+    assert_eq!(named(&fitted), [Path::new("report.py")]);
+    std::fs::remove_file(tree.top.join("src/old_export.py")).expect("removed");
+    let now = running.look(&tree).await.expect("looked at");
+    let clash = now.fitted.as_ref().expect("it was fitted");
+    assert_eq!(now.made_of(&clash.not_marked[0]), MadeOf::Deleted);
+    let says = clash.not_marked[0].still_named();
+    assert_eq!(says.as_deref(), Some("report.py still names it."));
+    // It is about the files as they are.
+    write(&tree.top, "report.py", "x = 2\n");
+    let now = running.look(&tree).await.expect("looked at");
+    assert!(named(now.fitted.as_ref().expect("it was")).is_empty());
+}
+
+/// Git and the agent's shell name a file the same way there, whatever is above.
+#[tokio::test]
+async fn an_agent_in_a_lower_folder_reaches_the_files_that_it_is_told_of() {
+    let shop = Repository::new();
+    shop.write("web/shop/export.py", "x = 1\n");
+    shop.commit("a shop");
+    let inside = shop.top().join("web/shop");
+    let running = Running::over(WorktreesConfig::new(&inside, shop.all())).await;
+    let tree = running.make().await.expect("made");
+    assert_eq!(tree.folder, tree.top.join("web/shop"));
+    write(&tree.folder, "export.py", "x = 2\n");
+    std::fs::remove_file(inside.join("export.py")).expect("removed");
+    shop.write("web/menu.py", "import export\n");
+    shop.commit("a menu");
+
+    let fitted = running.fit(&tree).await.expect("fitted");
+    assert_eq!(fitted.clashed, [Path::new("web/shop/export.py")]);
+    let seen = fitted.as_seen_by_the_agent();
+    assert_eq!(seen.clashed, [Path::new("export.py")]);
+    let file = &seen.not_marked[0];
+    assert_eq!(file.named_by, [Path::new("../menu.py")]);
+    for one in [&file.path, &file.named_by[0]] {
+        assert!(tree.folder.join(one).exists(), "{}", one.display());
+    }
+    let own = format!("{}:./{}", seen.agents_side, file.path.display());
+    assert!(git_in(&tree.folder, &["show", &own]).contains("x = 2"));
 }
 
 #[tokio::test]
@@ -256,11 +314,13 @@ async fn a_file_that_one_side_renamed_and_the_other_deleted_is_named_by_both_nam
         path: "moved.txt".into(),
         on_branch: SideDid::RenamedTo("now.txt".into()),
         in_change: SideDid::Deleted,
+        named_by: Vec::new(),
     };
     let now = NotMarked {
         path: "now.txt".into(),
         on_branch: SideDid::RenamedFrom("moved.txt".into()),
         in_change: SideDid::NeverHadIt,
+        named_by: Vec::new(),
     };
     assert_eq!(fitted.not_marked, [was, now]);
 }

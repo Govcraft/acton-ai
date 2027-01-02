@@ -310,6 +310,36 @@ async fn a_file_that_one_side_deleted_is_named() {
     assert!(merged.contains(says), "{merged}");
 }
 
+/// While its agent has not answered, a file is as git left it, and nobody can
+/// say what becomes of it.
+#[tokio::test]
+async fn what_becomes_of_a_file_is_open_until_the_agent_has_answered() {
+    let server = MockServer::start(vec![
+        Round::tool_call("one", "read_file", json!({ "path": "shop.txt" })),
+        writes("shop.txt"),
+        Round::text("It is fresh now."),
+    ])
+    .await;
+    let place = place(&server);
+    place.run(&["project", "new", "Shop"]).await;
+    place.run(&["task", "new", "Freshen the shop"]).await;
+    git(&place.shop, &["rm", "--quiet", "shop.txt"]);
+    std::fs::write(place.shop.join("sign.txt"), "Look into shop.txt\n").expect("written");
+    git(&place.shop, &["add", "."]);
+    git(&place.shop, &["commit", "--quiet", "-m", "Close the shop"]);
+    // The model says nothing more.
+    place.refused(&["task", "fit", "1"]).await;
+    let told = server.requests()[3].to_string();
+    for said in ["run `rm shop.txt`", "sign.txt still names it."] {
+        assert!(told.contains(said), "{said}: {told}");
+    }
+    let shown = place.json(&["task", "show", "1"]).await;
+    let file = &shown["change"]["not_marked"][0];
+    assert_eq!(file["path"], "shop.txt", "{shown}");
+    assert!(file["now"].is_null(), "{shown}");
+    assert_eq!(file["still_named_by"], json!(["sign.txt"]), "{shown}");
+}
+
 /// An agent that leaves it at what the branch has may have given up too soon.
 #[tokio::test]
 async fn a_change_of_which_a_fit_left_nothing_can_be_put_back() {
@@ -472,8 +502,8 @@ async fn a_check_that_was_cut_off_is_said_before_a_merge() {
 #[tokio::test]
 async fn a_second_agent_looks_at_the_work() {
     let verdict = |verdict: &str, why: &str| {
-        // Two files are there at most.
-        let changes = [1, 2]
+        // The second file is not there at first.
+        let changes = ["milk.txt", "price.txt"]
             .map(|place| json!({ "place": place, "what": "It is for sale.", "asked": "yes" }));
         let says = json!({
             "changes": changes, "facts": [], "verdict": verdict, "why": why,

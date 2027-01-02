@@ -7,7 +7,6 @@ use super::change::{
     moment, Change, ChangedFile, ComesAfter, FileDiff, HowChanged, LeftOut, NotMade, NotMerged,
     Worktree, WorktreeError,
 };
-use super::fitted::Clash;
 use super::git::{as_git_reads, is_too_old, parts, path_of, Checkout, GitFailed};
 use super::kept::{write_whole, About, Began, Place};
 use crate::types::{ChangeId, WorktreeId};
@@ -556,6 +555,13 @@ impl Steps {
             }),
             None => None,
         };
+        let fitted = match &looked.about.clash {
+            Some(clash) => Some(
+                self.with_names(clash.shown(&looked.about.inside), &looked.change)
+                    .await,
+            ),
+            None => None,
+        };
         Ok(Change {
             id: looked.id.clone(),
             worktree: looked.about.id.clone(),
@@ -566,7 +572,7 @@ impl Steps {
             wants_signing: self.wants_signing().await,
             after,
             brings: looked.began.brings.clone(),
-            fitted: looked.about.clash.as_ref().map(Clash::shown),
+            fitted,
             has_other_version: looked.about.other.is_some(),
         })
     }
@@ -701,7 +707,7 @@ impl Steps {
             too_large: about.too_large.clone(),
             not_copied: about.not_copied.clone(),
             began_with: self.place.began(&about.id).unwrap_or_default().with,
-            fitted: about.clash.as_ref().map(Clash::shown),
+            fitted: about.clash.as_ref().map(|clash| clash.shown(&about.inside)),
             room: None,
         }
     }

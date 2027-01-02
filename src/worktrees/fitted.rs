@@ -72,8 +72,16 @@ pub(super) struct Move {
     to: Version,
 }
 
+/// The most files that are found to name another one.
+const MOST_NAMING: usize = 20;
+
+/// Names without their ending that many files have.
+const COMMON: [&str; 5] = ["__init__", "index", "main", "README", "test"];
+
 impl Clash {
-    pub(super) fn shown(&self) -> Fitted {
+    /// As a front end is told of it, where the person's folder is `inside` the
+    /// repository.
+    pub(super) fn shown(&self, inside: &Path) -> Fitted {
         Fitted {
             clashed: self.files.clone(),
             not_marked: self.by_side.iter().map(told).collect(),
@@ -81,6 +89,7 @@ impl Clash {
             side: self.sides[0].clone(),
             agents_side: self.sides[1].clone(),
             has_answer: self.has_answer,
+            inside: inside.to_path_buf(),
         }
     }
 
@@ -105,7 +114,20 @@ fn told(file: &NotMarked) -> NotMarked {
         path: file.path.clone(),
         on_branch: beside(&file.on_branch, &file.in_change),
         in_change: beside(&file.in_change, &file.on_branch),
+        named_by: Vec::new(),
     }
+}
+
+/// What other files call this one: its name, and that without its ending as
+/// an import has it, unless many have that one.
+fn names_of(file: &Path) -> Option<Vec<&str>> {
+    let name = file.file_name()?.to_str()?;
+    let stem = file.file_stem()?.to_str()?;
+    let says_which = stem != name && stem.len() > 3 && !COMMON.contains(&stem);
+    Some(match says_which {
+        true => vec![name, stem],
+        false => vec![name],
+    })
 }
 
 impl Steps {
@@ -124,7 +146,9 @@ impl Steps {
         let (tree, mut clash) = self.marked(looked, &tree).await?;
         clash.commits = self.commits_since(looked, &head, &clash.files).await?;
         let change = commit(&self.theirs, &tree, &[&head], "What an agent changed").await?;
-        let fitted = clash.shown();
+        let fitted = self
+            .with_names(clash.shown(&looked.about.inside), &change)
+            .await;
         let to = Version {
             branch: self.branch().await?,
             start: head.clone(),
@@ -143,7 +167,13 @@ impl Steps {
     pub(super) async fn swap_versions(&self, looked: &Looked) -> Result<Option<Fitted>, NotFitted> {
         let other = looked.about.other.clone();
         let other = other.ok_or(NotFitted::NoOtherVersion)?;
-        let fitted = other.clash.as_ref().map(Clash::shown);
+        let fitted = match &other.clash {
+            Some(clash) => Some(
+                self.with_names(clash.shown(&looked.about.inside), &other.change)
+                    .await,
+            ),
+            None => None,
+        };
         self.go_to(looked, other).await?;
         Ok(fitted)
     }
@@ -223,6 +253,7 @@ impl Steps {
             path: file.to_path_buf(),
             on_branch: did(&on_branch, file),
             in_change: did(&in_change, file),
+            named_by: Vec::new(),
         });
         Ok(all.collect())
     }
@@ -270,6 +301,25 @@ impl Steps {
         let said = asked.said().await?;
         let said = parts(&said.out).map(|line| String::from_utf8_lossy(line).into_owned());
         Ok(said.collect())
+    }
+
+    /// The same, with the files of `tree` that name one that a side deleted
+    /// or renamed. What git can't search is left out: nothing rests on this.
+    pub(super) async fn with_names(&self, mut fitted: Fitted, tree: &str) -> Fitted {
+        for file in &mut fitted.not_marked {
+            let is_missed = !file.on_branch.has_it() || !file.in_change.has_it();
+            if let (true, Some(names)) = (is_missed, names_of(&file.path)) {
+                let mut asked = vec!["grep", "-l", "-z", "-w", "-I", "-F"];
+                asked.extend(names.iter().flat_map(|name| ["-e", name]));
+                let said = self.theirs.git(asked).arg(tree).said().await;
+                let out = said.map(|said| said.out).unwrap_or_default();
+                let before = format!("{tree}:");
+                let found = parts(&out).filter_map(|one| one.strip_prefix(before.as_bytes()));
+                let found = found.map(path_of).filter(|one| *one != file.path);
+                file.named_by = found.take(MOST_NAMING).collect();
+            }
+        }
+        fitted
     }
 
     /// The files in `tree` in which a mark of this clash is left.

@@ -1,7 +1,7 @@
 //! What a front end is told about worktrees and what changed in them.
 
 use std::fmt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
@@ -118,6 +118,79 @@ pub struct Fitted {
     /// Whether an agent that knew of it has [answered](super::AgentAnswered)
     /// since.
     pub has_answer: bool,
+    /// The person's folder, by its way from the top of the repository. Empty
+    /// where it is the top. An agent works in that folder, and every file
+    /// here is named from the top: see
+    /// [`as_seen_by_the_agent`](Self::as_seen_by_the_agent).
+    pub inside: PathBuf,
+}
+
+impl Worktree {
+    /// The folder to work in, by its way from the top. Empty where it is the
+    /// top.
+    #[must_use]
+    pub fn inside(&self) -> PathBuf {
+        let inside = self.folder.strip_prefix(&self.top);
+        inside.map(Path::to_path_buf).unwrap_or_default()
+    }
+
+    /// A file that is named from the top, as an agent in the
+    /// [folder](Self::folder) names it: `../menu.py` for one above.
+    #[must_use]
+    pub fn named_in_folder(&self, file: &Path) -> PathBuf {
+        seen_from(&self.inside(), file)
+    }
+}
+
+impl Fitted {
+    /// The same, with every file named from the folder that the agent works
+    /// in, as its tools and its shell take it.
+    #[must_use]
+    pub fn as_seen_by_the_agent(&self) -> Self {
+        let seen = |file: &PathBuf| seen_from(&self.inside, file);
+        let did = |side: &SideDid| match side {
+            SideDid::RenamedTo(now) => SideDid::RenamedTo(seen(now)),
+            SideDid::RenamedFrom(was) => SideDid::RenamedFrom(seen(was)),
+            side => side.clone(),
+        };
+        let not_marked = self.not_marked.iter().map(|file| NotMarked {
+            path: seen(&file.path),
+            on_branch: did(&file.on_branch),
+            in_change: did(&file.in_change),
+            named_by: file.named_by.iter().map(seen).collect(),
+        });
+        Self {
+            clashed: self.clashed.iter().map(seen).collect(),
+            not_marked: not_marked.collect(),
+            inside: PathBuf::new(),
+            ..self.clone()
+        }
+    }
+}
+
+/// The way to `file` from the folder `from`. Both are named from the same
+/// place.
+pub(crate) fn seen_from(from: &Path, file: &Path) -> PathBuf {
+    let shared = from.components().zip(file.components());
+    let shared = shared.take_while(|(one, other)| one == other).count();
+    let up = from.components().skip(shared).map(|_| Component::ParentDir);
+    up.chain(file.components().skip(shared)).collect()
+}
+
+/// The other way: what somebody in the folder `from` calls `file`, named from
+/// the top.
+pub(crate) fn from_the_top(from: &Path, file: &Path) -> PathBuf {
+    let mut named = from.to_path_buf();
+    for part in file.components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                named.pop();
+            }
+            part => named.push(part),
+        }
+    }
+    named
 }
 
 /// A file that clashed, and in which git could not show it.
@@ -130,6 +203,30 @@ pub struct NotMarked {
     pub on_branch: SideDid,
     /// What the agent did to it.
     pub in_change: SideDid,
+    /// Other files that name it, where a side has no such file any more: an
+    /// import, or a mention in a text. Whoever deletes it has to look at
+    /// them. It is as the files are now, and no record has it.
+    #[serde(skip)]
+    pub named_by: Vec<PathBuf>,
+}
+
+/// The most files that are said to name another one.
+const MOST_SAID: usize = 5;
+
+impl NotMarked {
+    /// Which files [still name](Self::named_by) this one, in a sentence, as
+    /// in "report.py still names it." `None` where none does.
+    #[must_use]
+    pub fn still_named(&self) -> Option<String> {
+        let files: Vec<_> = self.named_by.iter().take(MOST_SAID).cloned().collect();
+        let more = self.named_by.len() - files.len();
+        Some(match (files.len(), more) {
+            (0, _) => return None,
+            (1, _) => format!("{} still names it.", names(&files)),
+            (_, 0) => format!("{} still name it.", names(&files)),
+            (_, more) => format!("{} and {more} more still name it.", names(&files)),
+        })
+    }
 }
 
 /// What one side of a clash did to a file since both had the same.

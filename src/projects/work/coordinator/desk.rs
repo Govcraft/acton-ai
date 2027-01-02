@@ -4,7 +4,7 @@
 //! [`Errand`]s, so there is nothing a model can call that merges, throws
 //! away, or changes a budget.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -26,7 +26,7 @@ use crate::projects::work::{CheckOutcome, TaskCheck};
 use crate::projects::FolderUnusable;
 use crate::tell;
 use crate::types::ChangeId;
-use crate::worktrees::{Change, ChangedFile, HowChanged, NotMerged};
+use crate::worktrees::{seen_from, Change, ChangedFile, HowChanged, MadeOf, NotMerged};
 
 /// The most of a change's text that one reading gives, in bytes.
 pub(in crate::projects::work) const MOST_OF_A_CHANGE: usize = 24_000;
@@ -39,6 +39,9 @@ const YOU_HEAR: &str = "You are told by yourself when it has answered. Don't loo
 /// What stands first in what is said of a task that has not answered. Keys are
 /// written in the order of their letters, and capitals come before the rest.
 const NOT_FINISHED: &str = "NOT_FINISHED";
+
+/// The same, for what the person has to hear before they take a task for done.
+const SAY_FIRST: &str = "SAY_FIRST";
 
 /// What that is for a model that reads the whole of such a task.
 const NO_RESULT_YET: &str = "It is not over. What is here is how far it is and no result, and a \
@@ -609,7 +612,7 @@ impl Way {
             return Ok(says);
         }
         says["where"] = json!(NOT_IN_THE_FOLDER);
-        says[files] = files_of(&change.files);
+        says[files] = files_of(&change.files, Path::new(""));
         says[text] = json!(self.text_of(number, &change).await);
         Ok(says)
     }
@@ -661,7 +664,10 @@ fn say_what_clashed(change: &Change, says: &mut Value) {
         let (theirs, agents) = (&file.on_branch, &file.in_change);
         let at = file.path.display();
         let now = change.made_of(file);
-        format!("{at}: the user's branch {theirs}, and the agent {agents}. Now {now}.")
+        let is_gone = matches!(now, MadeOf::Deleted | MadeOf::StaysAway);
+        let named = file.still_named().filter(|_| is_gone);
+        let named = named.map_or_else(String::new, |named| format!(" {named}"));
+        format!("{at}: the user's branch {theirs}, and the agent {agents}. Now {now}.{named}")
     });
     let became: Vec<String> = became.take(MOST_SHARED).collect();
     if !became.is_empty() {
@@ -774,7 +780,9 @@ fn has_it_from(task: &Task, other: &Task, view: &ProjectView) -> bool {
     false
 }
 
-pub(in crate::projects::work) fn files_of(files: &[ChangedFile]) -> Value {
+/// The files of a change, as they are called in the folder `inside` of the
+/// repository.
+pub(in crate::projects::work) fn files_of(files: &[ChangedFile], inside: &Path) -> Value {
     let files = files.iter().map(|file| {
         let how = match &file.how {
             HowChanged::Added => "added",
@@ -784,7 +792,7 @@ pub(in crate::projects::work) fn files_of(files: &[ChangedFile]) -> Value {
         };
         let (came, went) = file.lines.unwrap_or_default();
         json!({
-            "file": file.path.display().to_string(),
+            "file": seen_from(inside, &file.path).display().to_string(),
             "how": how,
             "lines_added": came,
             "lines_removed": went,
@@ -824,6 +832,8 @@ fn in_a_line(view: &TaskView) -> Value {
     }
     if is_under_way(&view.now) {
         says[NOT_FINISHED] = says["state"].clone();
+    } else if let Some(first) = to_be_said_first(&view.task) {
+        says[SAY_FIRST] = json!(first);
     }
     says
 }
@@ -892,6 +902,33 @@ fn state(view: &TaskView) -> String {
         }
     };
     now.to_string()
+}
+
+/// A sentence for the person, where the check of a task's work does not let
+/// them take it for right. In the middle of a longer line a model passes over
+/// that, and calls the work ready.
+fn to_be_said_first(task: &Task) -> Option<String> {
+    let has_answered = matches!(task.stage, TaskStage::Answered { .. });
+    let check = task.check.as_ref().filter(|_| has_answered)?;
+    let number = task.number;
+    match &check.outcome {
+        CheckOutcome::Failed(_) => Some(format!(
+            "The work of task {number} did not pass its check, which {}.",
+            check.outcome
+        )),
+        CheckOutcome::Undecided(_) => Some(format!(
+            "The work of task {number} is not checked: nobody has found it right. The check is {}.",
+            check.outcome
+        )),
+        CheckOutcome::Passed if check.command.is_none() => {
+            let agent = check.passed_by_agent()?;
+            Some(format!(
+                "Only an agent, {agent}, has found the work of task {number} right. It is a model \
+                 and can be wrong, and no command has checked the work."
+            ))
+        }
+        CheckOutcome::Passed | CheckOutcome::NothingToCheck => None,
+    }
 }
 
 /// Who found the work right, for a model that tells the person.
@@ -995,6 +1032,46 @@ mod tests {
         }
         let both = by(Some("make test"), Some("reviewer"));
         assert!(both.starts_with(", by the user's command `make test` and by the word of an"));
+    }
+
+    /// A model that was asked "is it ready?" said yes to work that nobody had
+    /// checked, because that stood in the middle of a line.
+    #[test]
+    fn what_keeps_work_from_being_right_is_said_first() {
+        let says = |stage: Value, check: Value| {
+            let task = json!({
+                "id": crate::types::ProjectTaskId::new(), "number": 3, "title": "Milk",
+                "words": "Add milk", "agent": null, "provider": "near", "writes": true,
+                "folder": "/shop", "worktree": null, "chat": "a", "conversation": null,
+                "made_at": 1, "stage": stage, "revision": 1, "check": check,
+            });
+            let task: Task = serde_json::from_value(task).expect("a task");
+            to_be_said_first(&task)
+        };
+        let answered = || json!({ "answered": { "said": "Done." } });
+        let by_agent = json!({ "agent": "reviewer", "provider": "near" });
+        let command = json!("make test");
+
+        let undecided = json!({ "outcome": { "undecided": "no_verdict" } });
+        let first = says(answered(), undecided.clone()).expect("nobody found it right");
+        assert!(first.contains("task 3 is not checked"), "{first}");
+        assert!(first.contains("did not say whether"), "{first}");
+        let failed = json!({ "outcome": { "failed": { "exited": 1 } }, "command": command });
+        let first = says(answered(), failed).expect("it failed");
+        assert!(first.contains("did not pass its check, which failed: the command ended"));
+        let agent = json!({ "outcome": "passed", "by_agent": by_agent });
+        let first = says(answered(), agent).expect("an agent is no proof");
+        assert!(first.starts_with("Only an agent, reviewer, has found"));
+
+        // The person's own command says it too.
+        let both = json!({ "outcome": "passed", "command": command, "by_agent": by_agent });
+        assert_eq!(says(answered(), both), None);
+        assert_eq!(
+            says(answered(), json!({ "outcome": "nothing_to_check" })),
+            None
+        );
+        assert_eq!(says(answered(), Value::Null), None);
+        assert_eq!(says(json!("thrown_away"), undecided), None);
     }
 
     #[test]

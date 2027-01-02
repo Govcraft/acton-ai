@@ -121,6 +121,7 @@ mod steps;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use change::{from_the_top, seen_from};
 pub(crate) use kept::write_whole;
 
 pub use actor::{

@@ -1142,11 +1142,14 @@ fn not_marked(change: &Change) -> Value {
         return Value::Null;
     };
     let files = fitted.not_marked.iter().map(|file| {
+        // While nobody has answered, the file is as git left it.
+        let now = fitted.has_answer.then(|| change.made_of(file).to_string());
         json!({
             "path": file.path,
             "your_branch": file.on_branch.to_string(),
             "the_agent": file.in_change.to_string(),
-            "now": change.made_of(file).to_string(),
+            "now": now,
+            "still_named_by": file.named_by,
         })
     });
     files.collect()
