@@ -361,23 +361,13 @@ impl ToolExecutorTrait for BashTool {
             ));
         }
 
-        // Basic safety check for obviously dangerous commands
-        let dangerous_patterns = [
-            "rm -rf /",
-            ":(){ :|:& };:",
-            "mkfs.",
-            "dd if=/dev/zero of=/dev/",
-        ];
-        for pattern in &dangerous_patterns {
-            if args.command.contains(pattern) {
-                return Err(ToolError::validation_failed(
-                    "bash",
-                    format!("command contains dangerous pattern: {pattern}"),
-                ));
-            }
+        match ruins_the_machine(&args.command) {
+            Some(what) => Err(ToolError::validation_failed(
+                "bash",
+                format!("the command is dangerous and was not run: it {what}"),
+            )),
+            None => Ok(()),
         }
-
-        Ok(())
     }
 
     fn requires_sandbox(&self) -> bool {
@@ -387,6 +377,44 @@ impl ToolExecutorTrait for BashTool {
     fn timeout(&self) -> Duration {
         Duration::from_secs(self.default_timeout)
     }
+}
+
+/// What a command does that nobody means, in words that follow "it".
+///
+/// A net for accidents, not a boundary: the approval and the sandbox are
+/// that. So it goes by whole words, and `rm -rf /tmp/build` is not taken for
+/// `rm -rf /`.
+fn ruins_the_machine(command: &str) -> Option<&'static str> {
+    let bare: String = command.chars().filter(|c| !c.is_whitespace()).collect();
+    if bare.contains(":(){:|:&};:") {
+        return Some("starts copies of itself without end");
+    }
+    let parts = command.split([';', '&', '|', '\n', '(', ')']);
+    parts.into_iter().find_map(|part| {
+        let mut words = part.split_whitespace().skip_while(|word| *word == "sudo");
+        let program = words.next()?;
+        let words: Vec<&str> = words.collect();
+        let on_a_device = |name: &str| {
+            let device = words.iter().find_map(|word| word.strip_prefix(name));
+            device.is_some_and(|device| !matches!(device, "null" | "zero" | "full" | "stdout"))
+        };
+        let recursive = |word: &&str| {
+            *word == "--recursive"
+                || (!word.starts_with("--") && word.starts_with('-') && word.contains(['r', 'R']))
+        };
+        match program {
+            "rm" if words.iter().any(recursive)
+                && words.iter().any(|word| matches!(*word, "/" | "/*")) =>
+            {
+                Some("deletes everything on the machine")
+            }
+            "dd" if on_a_device("of=/dev/") => Some("writes over a device"),
+            _ if program.starts_with("mkfs") && on_a_device("/dev/") => {
+                Some("makes a new file system on a device")
+            }
+            _ => None,
+        }
+    })
 }
 
 #[cfg(test)]
@@ -556,6 +584,32 @@ mod tests {
 
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("dangerous"));
+    }
+
+    #[test]
+    fn only_what_ruins_the_machine_is_refused() {
+        for command in [
+            "rm -rf /",
+            "cd /tmp && sudo rm -r -f /",
+            "rm -rf /*",
+            ":(){ :|:& };:",
+            "mkfs.ext4 /dev/sda1",
+            "dd if=/dev/zero of=/dev/sda bs=1M",
+        ] {
+            assert!(ruins_the_machine(command).is_some(), "{command}");
+        }
+        for command in [
+            "rm -rf /tmp/build",
+            "rm -rf ./target",
+            "rm /",
+            "grep -rn 'mkfs.' docs",
+            "mkfs.ext4 disk.img",
+            "dd if=/dev/zero of=/dev/null count=1",
+            "dd if=/dev/zero of=disk.img count=1",
+            "ls / | grep rm",
+        ] {
+            assert_eq!(ruins_the_machine(command), None, "{command}");
+        }
     }
 
     #[test]

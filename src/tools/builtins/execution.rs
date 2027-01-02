@@ -184,11 +184,17 @@ impl BuiltinExecutor {
     /// Why a call with these arguments is sure to be refused, when the
     /// arguments alone show it. `sent_before` is as for
     /// [`call_again`](Self::call_again), `None` where nobody counts.
+    ///
+    /// The tool's own check of its arguments comes first, as it does in
+    /// [`call`](Self::call).
     pub(crate) fn cannot_work(
         &self,
         args: &Value,
         sent_before: Option<usize>,
     ) -> Option<ToolError> {
+        if let Err(refused) = self.executor.validate_args(args) {
+            return Some(refused);
+        }
         if matches!(self.tool_name.as_str(), EDIT_FILE_TOOL | WRITE_FILE_TOOL) {
             let args = with_sent_before(args.clone(), sent_before);
             self.executor.cannot_work(&args)
@@ -218,6 +224,11 @@ impl BuiltinExecutor {
 
     /// Runs the tool against `args`, sandboxed when so configured.
     ///
+    /// The tool's own
+    /// [`validate_args`](crate::tools::ToolExecutorTrait::validate_args)
+    /// comes first, here and for every tool, so a check that a tool has only
+    /// there holds for the model's calls too. Nothing runs when it refuses.
+    ///
     /// The returned future is the same shape a
     /// [`Tool::call`](crate::tools::Tool::call) returns, so a wrapper tool
     /// can hand it straight back:
@@ -234,17 +245,21 @@ impl BuiltinExecutor {
     /// the sandboxed path — the name is not one the sandbox worker knows.
     #[must_use = "the tool does not run until the returned future is awaited"]
     pub fn call(&self, args: Value) -> ToolFuture {
+        let executor = Arc::clone(&self.executor);
         match &self.sandbox {
             Some(sandbox) => {
                 let sandbox = sandbox.clone();
                 let tool_name = self.tool_name.clone();
                 let root = self.root.clone();
-                Box::pin(async move { sandbox.execute_in(root.as_deref(), &tool_name, args).await })
+                Box::pin(async move {
+                    executor.validate_args(&args)?;
+                    sandbox.execute_in(root.as_deref(), &tool_name, args).await
+                })
             }
-            None => {
-                let executor = Arc::clone(&self.executor);
-                Box::pin(async move { executor.execute(args).await })
-            }
+            None => Box::pin(async move {
+                executor.validate_args(&args)?;
+                executor.execute(args).await
+            }),
         }
     }
 }
@@ -277,7 +292,8 @@ mod tests {
     #[tokio::test]
     async fn a_sandboxed_executor_routes_through_the_sandbox() {
         let sandbox = SandboxedExecution::new(Arc::new(StubSandboxFactory::new()));
-        let executor = BuiltinExecutor::new("bash", calculate_executor(), Some(sandbox));
+        let bash = BuiltinTools::all().get_executor("bash").expect("bash");
+        let executor = BuiltinExecutor::new("bash", bash, Some(sandbox));
 
         assert!(executor.is_sandboxed());
         let result = executor
@@ -288,6 +304,39 @@ mod tests {
         // went to the sandbox and not to the in-process executor.
         assert_eq!(result["code_preview"], json!("bash"));
         assert_eq!(result["status"], json!("stub"));
+    }
+
+    /// A tool whose only check is in `validate_args`, as the next one may be.
+    #[derive(Debug)]
+    struct ChecksOnlyThere;
+
+    impl crate::tools::ToolExecutorTrait for ChecksOnlyThere {
+        fn execute(&self, _args: Value) -> crate::tools::ToolExecutionFuture {
+            Box::pin(async { panic!("it ran") })
+        }
+
+        fn validate_args(&self, _args: &Value) -> Result<(), ToolError> {
+            Err(ToolError::validation_failed("any", "it is refused"))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_check_that_stands_only_in_validate_args_holds_for_every_call() {
+        let stub = || SandboxedExecution::new(Arc::new(StubSandboxFactory::new()));
+        for tool in ["edit_file", "write_file", "read_file", "glob"] {
+            for sandbox in [None, Some(stub())] {
+                let executor: Arc<BoxedToolExecutor> = Arc::new(Box::new(ChecksOnlyThere));
+                let executor = BuiltinExecutor::new(tool, executor, sandbox);
+
+                let once = executor.call(json!({})).await;
+                let again = executor.call_again(json!({}), 1).await;
+                for answer in [once, again] {
+                    let refused = answer.expect_err("a refusal").to_string();
+                    assert!(refused.contains("it is refused"), "{tool}: {refused}");
+                }
+                assert!(executor.cannot_work(&json!({}), Some(0)).is_some());
+            }
+        }
     }
 
     #[test]

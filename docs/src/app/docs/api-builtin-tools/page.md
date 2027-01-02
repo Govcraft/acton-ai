@@ -249,6 +249,7 @@ Makes targeted string replacements in a file.
 **Behavior:**
 - Path must be absolute, or relative to the directory the tool is confined to.
 - When `replace_all` is `false` (default), the `old_string` must appear exactly once in the file. If it appears multiple times, the tool returns an error that names the lines and suggests `replace_all: true` or more context.
+- `old_string` must not be empty: it would be found between all the characters of the file. The error says how to add text at the end instead, and that `write_file` fills an empty file.
 - `old_string` and `new_string` must be different. If they are the same, the error says that nothing would change and whether the file already has that text, with its line.
 - An edit that cannot be made is answered with what the file holds, so the model has something to act on instead of sending the call again. When `old_string` is not in the file, the error is one of these, in this order:
   - the lines that have the same text with different whitespace (indentation, tabs, line endings), quoted with their numbers;
@@ -422,7 +423,7 @@ Executes shell commands and captures output.
 - stdin is connected to `/dev/null` (no interactive input).
 - Output is captured and truncated at 1MB per stream (stdout/stderr).
 - If `cwd` is provided, it must be an existing directory: an absolute path, or one relative to the directory the tool is confined to.
-- Rejects obviously dangerous commands (`rm -rf /`, fork bombs, `mkfs`, `dd` to devices).
+- Refuses a few commands that nobody means: `rm -rf /`, a fork bomb, and `mkfs` or `dd` on a device. This catches accidents. It is no boundary: the approval and the sandbox are.
 - Marked as requiring sandbox (`sandboxed: true`).
 - Killed after the timeout expires.
 
