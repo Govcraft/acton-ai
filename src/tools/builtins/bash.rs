@@ -379,6 +379,13 @@ impl ToolExecutorTrait for BashTool {
     }
 }
 
+/// Whether what lies at `name` below `/dev` can be written to without a loss:
+/// it takes in everything, it is a stream, or it is a file in memory.
+fn holds_nothing_to_lose(name: &str) -> bool {
+    let streams = ["null", "zero", "full", "stdout", "stderr", "tty"];
+    streams.contains(&name) || name.starts_with("shm/") || name.starts_with("fd/")
+}
+
 /// What a command does that nobody means, in words that follow "it".
 ///
 /// A net for accidents, not a boundary: the approval and the sandbox are
@@ -396,7 +403,7 @@ fn ruins_the_machine(command: &str) -> Option<&'static str> {
         let words: Vec<&str> = words.collect();
         let on_a_device = |name: &str| {
             let device = words.iter().find_map(|word| word.strip_prefix(name));
-            device.is_some_and(|device| !matches!(device, "null" | "zero" | "full" | "stdout"))
+            device.is_some_and(|device| !holds_nothing_to_lose(device))
         };
         let recursive = |word: &&str| {
             *word == "--recursive"
@@ -606,6 +613,10 @@ mod tests {
             "mkfs.ext4 disk.img",
             "dd if=/dev/zero of=/dev/null count=1",
             "dd if=/dev/zero of=disk.img count=1",
+            "dd if=/dev/zero of=/dev/shm/x bs=1M count=1",
+            "echo hi | dd of=/dev/stderr",
+            "echo hi | dd of=/dev/tty",
+            "echo hi | dd of=/dev/fd/3",
             "ls / | grep rm",
         ] {
             assert_eq!(ruins_the_machine(command), None, "{command}");
