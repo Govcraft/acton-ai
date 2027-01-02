@@ -79,6 +79,21 @@ impl WriteFileArgs {
     }
 }
 
+/// What a call did with its file.
+enum Written {
+    /// The file has the text, and had another or none before.
+    Anew,
+    /// The file had this very text, and was left alone.
+    AsItWas,
+    /// The file stays as it is, and this is why.
+    Refused(String),
+}
+
+/// Said beside the result when the file had the text before the call. A model
+/// that is stuck can send the same file over and over, and a plain success
+/// gives it no reason to stop.
+const NOTHING_CHANGED: &str = "The file had exactly this text already. Nothing changed.";
+
 /// The tool's name, as the model calls it.
 pub(crate) const WRITE_FILE_TOOL: &str = "write_file";
 
@@ -241,19 +256,27 @@ impl ToolExecutorTrait for WriteFileTool {
                 };
                 seen.put_into(&mut result);
             }
-            let unread = super::at_spot(&validator, &validated_path, move |spot| {
+            let written = super::at_spot(&validator, &validated_path, move |spot| {
                 let content = args.content.as_bytes();
-                match args.known {
-                    Some(_) => spot.write_unless(content, |now| args.unread(now)),
-                    None => spot.write(content).map(|()| None),
+                if spot.holds(content) {
+                    return Ok(Written::AsItWas);
                 }
+                let refused = match args.known {
+                    Some(_) => spot.write_unless(content, |now| args.unread(now))?,
+                    None => spot.write(content).map(|()| None)?,
+                };
+                Ok(refused.map_or(Written::Anew, Written::Refused))
             })
             .await
             .map_err(|e| refused(&validated_path, "failed to write file", &e))?;
-            match unread {
-                Some(why) => Err(ToolError::execution_failed("write_file", why)),
-                None => Ok(result),
+            match written {
+                Written::Refused(why) => {
+                    return Err(ToolError::execution_failed("write_file", why))
+                }
+                Written::AsItWas => result["note"] = json!(NOTHING_CHANGED),
+                Written::Anew => {}
             }
+            Ok(result)
         })
     }
 
@@ -279,6 +302,27 @@ impl ToolExecutorTrait for WriteFileTool {
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[tokio::test]
+    async fn a_file_that_had_the_text_already_is_left_alone_and_the_answer_says_so() {
+        let dir = TempDir::new().expect("a folder");
+        let path = dir.path().join("empty.txt");
+        let tool = WriteFileTool::new();
+        // An empty file that is made is something new.
+        for content in ["", "one\n"] {
+            let args = json!({ "path": path, "content": content });
+            let first = tool.execute(args.clone()).await.expect("written");
+            assert_eq!(first.get("note"), None, "{first}");
+            let when = || std::fs::metadata(&path).and_then(|about| about.modified());
+            let before = when().expect("a time");
+
+            let again = tool.execute(args).await.expect("a success");
+
+            assert_eq!(again["note"], json!(NOTHING_CHANGED));
+            assert_eq!(again["success"], json!(true));
+            assert_eq!(when().expect("a time"), before);
+        }
+    }
 
     #[tokio::test]
     async fn write_file_basic() {

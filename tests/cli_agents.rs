@@ -534,6 +534,10 @@ async fn an_agent_is_not_told_of_tools_it_may_not_use() {
     place.run(&["chat", "-m", "hello"]).await;
     let any = local.requests()[0]["messages"][0]["content"].to_string();
     assert!(any.contains("call memory_update or memory_forget"), "{any}");
+    // One message has nothing to leave.
+    let sent = local.requests()[0].to_string();
+    assert!(sent.contains("memory_update"), "{sent}");
+    assert!(!sent.contains("exit_conversation"), "{sent}");
     assert!(any.contains("You have tools. Use them correctly."), "{any}");
 
     let reader = make("reader", "read_file").await;

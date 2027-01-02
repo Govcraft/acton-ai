@@ -53,6 +53,13 @@ impl Spot {
         Ok(text)
     }
 
+    /// Whether the file has `text` and nothing else.
+    pub(crate) fn holds(&self, text: &[u8]) -> bool {
+        let about = self.open().and_then(|file| file.metadata());
+        about.is_ok_and(|about| about.len() == text.len() as u64)
+            && self.read().is_ok_and(|now| now == text)
+    }
+
     /// Makes the folders that the file will be in, where they are missing.
     pub(crate) fn make_folders(&self) -> io::Result<()> {
         self.folder(true).map(|_| ())

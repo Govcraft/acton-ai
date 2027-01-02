@@ -420,6 +420,8 @@ async fn a_failed_turn_leaves_the_chat_open_and_a_goodbye_ends_it() {
     assert!(words(&drawn).contains("it does not want to"), "{drawn}");
     let requests = server.requests();
     assert_eq!(requests.len(), 5, "{drawn}");
+    let tools = requests[0]["tools"].to_string();
+    assert!(tools.contains("exit_conversation"), "{tools}");
     let after_clear = requests[2]["messages"].to_string();
     assert!(!after_clear.contains("One."), "{after_clear}");
     assert_eq!(tool_results(&requests[4]).len(), 1);
