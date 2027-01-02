@@ -17,6 +17,13 @@ const ANOTHER_VERSION: &str = "[Another version of your change.]";
 /// What stands before the commit that tells one clash from another.
 const SIDE: &str = "What the branch has is commit ";
 
+/// The most of a file's difference that an agent is shown.
+const MOST_LINES: usize = 60;
+const MOST_BYTES: usize = 4_000;
+
+/// The most files whose difference it is shown.
+const MOST_SHOWN: usize = 5;
+
 /// The most files that are named in it.
 const MOST_NAMED: usize = 50;
 
@@ -85,6 +92,32 @@ fn whose(file: &NotMarked, fitted: &Fitted) -> String {
     says
 }
 
+/// What the branch changed in a file that the agent's change has no more. An
+/// agent that moved its code took it over as it knew it, and the branch's fix
+/// was gone.
+fn brought_in(file: &NotMarked, side: &str) -> Option<String> {
+    let diff = file.branch_diff.as_ref()?;
+    let hunks = diff.hunks()?;
+    let mut room = MOST_BYTES;
+    let shown = hunks.lines().take(MOST_LINES).take_while(|line| {
+        room = room.saturating_sub(line.len() + 1);
+        room > 0
+    });
+    let shown: Vec<_> = shown.collect();
+    let at = file.path.display().to_string();
+    let mut says = format!("In {at}:\n\n");
+    for line in &shown {
+        says.push_str(&format!("    {line}\n"));
+    }
+    if diff.is_cut || shown.len() < hunks.lines().count() {
+        says.push_str(&format!(
+            "\nThere is more: `git diff {side}~1 {side} -- {}` shows all of it.\n",
+            in_a_shell(&at)
+        ));
+    }
+    Some(says)
+}
+
 /// Whether one side made the file, so that the other has nothing to delete.
 fn made_by_one(file: &NotMarked) -> bool {
     [&file.on_branch, &file.in_change].contains(&&SideDid::NeverHadIt)
@@ -149,6 +182,19 @@ pub(super) fn told(fitted: &Fitted) -> String {
             list(&fitted.not_marked, |file| whose(file, fitted))
         ));
     }
+    let brought = fitted.not_marked.iter();
+    let brought: Vec<_> = brought
+        .take(MOST_SHOWN)
+        .filter_map(|file| brought_in(file, &fitted.side))
+        .collect();
+    if !brought.is_empty() {
+        says.push_str(&format!(
+            "\n\nThis is what the branch changed since you began, in files that you have no more. \
+             It has to stay. Where you moved the code to another file, make the same change \
+             there.\n\n{}",
+            brought.join("\n")
+        ));
+    }
     if names_one_outside(fitted) {
         says.push_str(
             "\n\nA file whose name begins with `../` is outside the folder that you work in, and \
@@ -165,9 +211,12 @@ pub(super) fn told(fitted: &Fitted) -> String {
     says.push_str(
         "\n\nPut it right, so that both changes do what they are for, and leave no mark behind. \
          Add to a file that is there with `edit_file`. Don't write it anew: what you leave out \
-         is lost. Where only one of them can stay, keep what the branch has, unless your task can't be \
-         done then. When you are done, run all of the project's tests if you can, and not only \
-         those of the files you changed: what the branch brought may use them. Say at the end what you chose in each place.",
+         is lost. Where only one of them can stay, keep what the branch has, unless your task \
+         can't be done then. When you are done, run all of the project's tests if you can, and not \
+         only those of the files you changed: what the branch brought may use them. When a test \
+         fails that the branch brought or changed, change your code and not what that test \
+         expects. Where it only names what you moved, have it name the new place. Say at the end \
+         what you chose in each place.",
     );
     says
 }
@@ -239,6 +288,7 @@ pub(crate) fn news(history: &[Message], asks: &str, fitted: Option<&Fitted>) -> 
 mod tests {
     use super::*;
     use crate::memory::note::wrap;
+    use crate::worktrees::FileDiff;
 
     fn clash(side: &str) -> Fitted {
         Fitted {
@@ -250,9 +300,11 @@ mod tests {
                 on_branch: SideDid::Deleted,
                 in_change: SideDid::Changed,
                 named_by: vec!["shop.txt".into()],
+                branch_diff: None,
             }],
             commits: Vec::new(),
             has_answer: false,
+            branch_tests: Vec::new(),
             inside: PathBuf::new(),
         }
     }
@@ -281,6 +333,7 @@ mod tests {
                 on_branch,
                 in_change,
                 named_by: Vec::new(),
+                branch_diff: None,
             }];
             told(&fitted)
         };
@@ -303,6 +356,40 @@ mod tests {
         fitted.clashed = vec!["chai.txt".into()];
         let old = told(&fitted);
         assert!(old.contains("Nothing is there by this name."), "{old}");
+    }
+
+    #[test]
+    fn an_agent_sees_what_the_branch_changed_in_a_file_that_it_deleted() {
+        let mut fitted = clash("a1");
+        assert!(!told(&fitted).contains("It has to stay"));
+        let file = &mut fitted.not_marked[0];
+        (file.on_branch, file.in_change) = (SideDid::Changed, SideDid::Deleted);
+        file.branch_diff = Some(FileDiff {
+            text: "diff --git a/tea.txt b/tea.txt\n--- a/tea.txt\n+++ b/tea.txt\n@@ -1 +1 @@\n-old\n+fresh\n"
+                .into(),
+            is_cut: false,
+        });
+        let says = told(&fitted);
+        let shown = "make the same change there.\n\nIn tea.txt:\n\n    @@ -1 +1 @@\n    -old\n    \
+                     +fresh\n";
+        assert!(says.contains(shown), "{says}");
+        assert!(!says.contains("There is more"), "{says}");
+        assert!(
+            says.contains("change your code and not what that test expects"),
+            "{says}"
+        );
+
+        let long = format!("@@ -1 +1 @@\n{}", "+a line\n".repeat(200));
+        fitted.not_marked[0].branch_diff = Some(FileDiff {
+            text: long.into(),
+            is_cut: false,
+        });
+        let says = told(&fitted);
+        assert_eq!(says.matches("+a line").count(), MOST_LINES - 1);
+        assert!(
+            says.contains("`git diff a1~1 a1 -- tea.txt` shows all"),
+            "{says}"
+        );
     }
 
     /// Its shell starts in the person's folder, which may be one inside the

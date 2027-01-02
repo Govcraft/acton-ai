@@ -651,7 +651,7 @@ async fn it_hears_when_a_refused_merge_would_work_by_now() {
     assert!(news.contains(r#""fits_now":true"#), "{news}");
     assert!(!news.contains("does_not_fit"), "{news}");
     assert!(
-        news.contains("Nobody has checked the work of task 1."),
+        news.contains("Not checked by anyone: nobody has looked at the work of task 1."),
         "{news}"
     );
     app.ends().await;

@@ -1,6 +1,6 @@
 //! What a terminal says about tasks and what they changed.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::accounting::Allowance;
 use crate::approval::make_safe;
@@ -326,9 +326,27 @@ pub(super) fn began(change: &Change) -> impl Iterator<Item = String> + '_ {
         let both = format!("{does} Both had changed {}.", files.join(", "));
         let unseen = fitted.not_marked.iter();
         let unseen = unseen.map(|file| one_sided(file, fitted.has_answer, change));
-        std::iter::once(both).chain(unseen)
+        std::iter::once(both)
+            .chain(unseen)
+            .chain(tests_changed(&fitted.branch_tests))
     });
     since.chain(brings).chain(fitted)
+}
+
+/// That the fitted change takes lines from tests that the branch brought. A
+/// check passes too where the agent changed what they expect.
+fn tests_changed(tests: &[PathBuf]) -> Option<String> {
+    let mut named: Vec<_> = tests.iter().take(MOST_NAMED).map(|it| name(it)).collect();
+    if tests.len() > MOST_NAMED {
+        named.push(format!("{} more", tests.len() - MOST_NAMED));
+    }
+    (!named.is_empty()).then(|| {
+        format!(
+            "It changes lines of tests that your branch brought or changed: {}. See whether they \
+             still expect what you want.",
+            named.join(", ")
+        )
+    })
 }
 
 /// What became of a file that clashed where git could not show it. Nothing in
@@ -389,7 +407,13 @@ pub(super) fn kept_by(tasks: &[u32]) -> Option<String> {
 pub(super) fn after(number: u32, change: &Change) -> Option<String> {
     let program = program_name();
     if change.files.is_empty() {
-        let closes = format!("`{program} task close {number}` is done with it");
+        let closes = match change.ignored {
+            None => format!("`{program} task close {number}` is done with it"),
+            Some(_) => format!(
+                "`{program} task close {number} --lose-ignored` is done with it, with the files \
+                 that git ignores"
+            ),
+        };
         // An agent that fitted its change may have dropped it too soon.
         return Some(match change.fitted.is_some() && change.has_other_version {
             true => format!(
@@ -402,10 +426,15 @@ pub(super) fn after(number: u32, change: &Change) -> Option<String> {
     Some(match &change.fits {
         Ok(into) => {
             let branch = line_of(&into.branch);
-            format!(
-                "`{program} task diff {number}` shows the lines, and `{program} task merge \
-                 {number}` commits them on {branch}."
-            )
+            let merges = format!("`{program} task merge {number}");
+            let merges = match change.ignored {
+                None => format!("{merges}` commits them on {branch}"),
+                Some(_) => format!(
+                    "{merges} --lose-ignored` commits them on {branch}, without the files that \
+                     git ignores"
+                ),
+            };
+            format!("`{program} task diff {number}` shows the lines, and {merges}.")
         }
         Err(_) => {
             let why = not_fitting(number, change);

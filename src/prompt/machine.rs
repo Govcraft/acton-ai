@@ -1492,7 +1492,11 @@ impl TurnMachine {
                 );
                 return Step::fail(ActonAIError::no_progress(repeats));
             }
-            Verdict::Repeating { repeats, left } => {
+            Verdict::Repeating {
+                what,
+                repeats,
+                left,
+            } => {
                 tracing::warn!(
                     repeats,
                     left,
@@ -1502,9 +1506,10 @@ impl TurnMachine {
                 // In the result itself: it is read with the call it answers,
                 // and it adds no message of a role some chat templates would
                 // refuse after a tool result.
+                let note = repeat_note(what, repeats, left);
                 match answers.last_mut() {
-                    Some(answer) => answer.content.push_text(repeat_note(repeats, left)),
-                    None => answers.push(Message::user(repeat_note(repeats, left).trim_start())),
+                    Some(answer) => answer.content.push_text(note),
+                    None => answers.push(Message::user(note.trim_start())),
                 }
                 notices.push(Notice::Repeating { repeats, left });
             }
@@ -2181,7 +2186,7 @@ mod tests {
         look_once(&mut machine, "same");
         machine.step(Event::Heard(Vec::new()));
         admit(&mut machine);
-        assert!(failure(look_once(&mut machine, "same")).contains("same"));
+        assert!(failure(look_once(&mut machine, "same")).contains("no progress"));
     }
 
     /// What a step says of the turn's tool work.

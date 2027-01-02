@@ -1513,7 +1513,7 @@ impl ActonAIError {
                 write!(
                     f,
                     "the run was stopped because it was making no progress: the model \
-                     repeated the same tool calls and got the same results \
+                     repeated tool calls that changed nothing and told it nothing new, \
                      {repeated_rounds} rounds in a row"
                 )
             }

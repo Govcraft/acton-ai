@@ -205,6 +205,10 @@ pub enum TaskCommand {
         /// Commit nothing: your files get the change, and you commit it.
         #[arg(long)]
         as_edits: bool,
+        /// Lose the files in its worktree that git ignores. Without this it is
+        /// refused while there are any, and they are named.
+        #[arg(long)]
+        lose_ignored: bool,
     },
     /// Keep what a task changed as a branch, for later. The task is done
     /// then.
@@ -217,6 +221,10 @@ pub enum TaskCommand {
         /// and below that what was asked.
         #[arg(long, short, value_name = "TEXT")]
         message: Option<String>,
+        /// Lose the files in its worktree that git ignores. Without this it is
+        /// refused while there are any, and they are named.
+        #[arg(long)]
+        lose_ignored: bool,
     },
     /// Have a task's agent fit its change to your branch, where both changed
     /// the same places. The change becomes another one: look at it before you
@@ -244,6 +252,10 @@ pub enum TaskCommand {
     Close {
         /// Its number, as `list` gives it.
         task: u32,
+        /// Lose the files in its worktree that git ignores. Without this it is
+        /// refused while there are any, and they are named.
+        #[arg(long)]
+        lose_ignored: bool,
     },
     /// Let a task use more or less than before. A limit that you don't name
     /// stays as it is.
@@ -393,14 +405,20 @@ impl Command<'_> {
                 task,
                 message,
                 as_edits,
-            } => self.merge(*task, message.as_deref(), *as_edits).await,
+                lose_ignored,
+            } => {
+                let message = message.as_deref();
+                self.merge(*task, message, *as_edits, *lose_ignored).await
+            }
             TaskCommand::Keep {
                 task: number,
                 branch,
                 message,
+                lose_ignored,
             } => {
                 let task = self.task(*number).await?.task;
                 let change = self.change(*number).await?;
+                loses_none(*number, &change, *lose_ignored)?;
                 self.about_what_is_left(&change)?;
                 let how = Settle::KeepAsBranch {
                     change: change.id.clone(),
@@ -426,7 +444,7 @@ impl Command<'_> {
                 }
             }
             TaskCommand::ThrowAway { task, force } => self.throw_away(*task, *force).await,
-            TaskCommand::Close { task } => self.close(*task).await,
+            TaskCommand::Close { task, lose_ignored } => self.close(*task, *lose_ignored).await,
             TaskCommand::Limit {
                 task: number,
                 budget,
@@ -682,6 +700,7 @@ impl Command<'_> {
         number: u32,
         message: Option<&str>,
         as_edits: bool,
+        lose_ignored: bool,
     ) -> Result<(), CliError> {
         let task = self.task(number).await?.task;
         let change = self.change(number).await?;
@@ -706,6 +725,7 @@ impl Command<'_> {
             }
             return Err(CliError::request(not_fitting(number, &change)));
         };
+        loses_none(number, &change, lose_ignored)?;
         let untested = self.untested(&task, &change);
         for line in began(&change).chain(untested) {
             self.output.status(&line)?;
@@ -776,15 +796,11 @@ impl Command<'_> {
 
     /// Closes a task that changed nothing. Files that git ignores are no
     /// change, and would go without a word.
-    async fn close(&self, number: u32) -> Result<(), CliError> {
+    async fn close(&self, number: u32, lose_ignored: bool) -> Result<(), CliError> {
         let looked = self.desk.ask(LookAtTask { number }).await?.result;
         let change = looked.ok().filter(|change| change.files.is_empty());
-        if let Some(ignored) = change.as_deref().and_then(ignored_until_then) {
-            return Err(CliError::request(format!(
-                "task {number} is not closed. {ignored} `{} task throw-away {number} --force` is \
-                 done with it then.",
-                program_name()
-            )));
+        if let Some(change) = change {
+            loses_none(number, &change, lose_ignored)?;
         }
         self.settle(number, Settle::Close).await
     }
@@ -1180,6 +1196,18 @@ pub(super) fn told(view: &TaskView) -> Value {
     })
 }
 
+/// Refuses what deletes the task's worktree while that has files that git
+/// ignores, unless the person said that they can go. No page shows them
+/// before, as the app's does.
+fn loses_none(number: u32, change: &Change, lose_ignored: bool) -> Result<(), CliError> {
+    match ignored_until_then(change).filter(|_| !lose_ignored) {
+        None => Ok(()),
+        Some(ignored) => Err(CliError::request(format!(
+            "nothing is done with task {number} yet. {ignored} Then add `--lose-ignored`."
+        ))),
+    }
+}
+
 /// What became of the files that clashed where git could not show it, as
 /// `--json` prints it. `null` for a change that was not fitted.
 fn not_marked(change: &Change) -> Value {
@@ -1232,6 +1260,7 @@ fn told_change(change: &Change) -> Value {
         "clashed": change.fitted.as_ref().map(|fitted| &fitted.clashed),
         "clash_answered": change.fitted.as_ref().map(|fitted| fitted.has_answer),
         "not_marked": not_marked(change),
+        "branch_tests_changed": change.fitted.as_ref().map(|fitted| &fitted.branch_tests),
         "brings": change.brings.iter().map(|one| &one.made_for).collect::<Vec<_>>(),
     })
 }

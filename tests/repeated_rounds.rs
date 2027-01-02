@@ -168,8 +168,8 @@ async fn a_model_that_keeps_making_the_same_refused_edit_is_told_and_then_stoppe
         last.starts_with("Error:") && last.contains("must be different"),
         "{last}"
     );
-    assert!(last.contains("Do not make the same call again"), "{last}");
-    assert!(last.contains("after 1 more repeated round."), "{last}");
+    assert!(last.contains("Do not send such an edit again"), "{last}");
+    assert!(last.contains("after 1 more such edit."), "{last}");
 
     // Anyone listening heard each note as it was given.
     assert_eq!(
