@@ -4171,6 +4171,11 @@ impl ActonAIBuilder {
     /// they are holding the turns this can only count. A typical `main` awaits
     /// its work and then calls [`ActonAI::shutdown`].
     ///
+    /// A second `SIGTERM` does end it, at once and with exit code 143: whoever
+    /// sends it does not want to wait for the turns. Listen for
+    /// [`EndSignal::TerminateAgain`](crate::ending::EndSignal::TerminateAgain)
+    /// to save something first and end the program yourself.
+    ///
     /// Independent of [`introspection`](Self::introspection): a process can
     /// drain on `SIGTERM` without opening a socket, and vice versa. Unix only;
     /// elsewhere it is accepted and does nothing, because there is no
@@ -7712,7 +7717,8 @@ fn validate_custom_tool_names(
     Ok(())
 }
 
-/// Flips the gate to draining when `SIGTERM` arrives.
+/// Flips the gate to draining when `SIGTERM` arrives, and has the program end
+/// when it arrives again.
 ///
 /// Holds only the gate, never the runtime: a task holding an `ActonAI` would
 /// keep the `Arc` alive for the life of the process and quietly defeat every
@@ -7733,13 +7739,21 @@ fn spawn_sigterm_drain(admission: crate::introspection::AdmissionGate) {
         };
 
         tokio::spawn(async move {
-            // One shot: a second SIGTERM means the operator has stopped asking
-            // politely, and the default disposition — terminate — is the right
-            // answer to that. Staying installed would swallow it.
-            if term.recv().await.is_some() {
-                let state = admission.drain();
-                crate::introspection::sd_notify::notify_stopping();
-                tracing::info!(%state, "SIGTERM received; no longer admitting new turns");
+            if term.recv().await.is_none() {
+                return;
+            }
+            let state = admission.drain();
+            crate::introspection::sd_notify::notify_stopping();
+            tracing::info!(%state, "SIGTERM received; no longer admitting new turns");
+
+            // Tokio keeps the handler for as long as the program runs, so a
+            // second SIGTERM would be swallowed if nobody listened for it.
+            // Each runtime of the process hears it, and one of them passes it
+            // on, so that it is not taken for a third.
+            static PASSES_IT_ON: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+            let _passes_it_on = PASSES_IT_ON.lock().await;
+            while term.recv().await.is_some() {
+                crate::ending::asked_again();
             }
         });
     }

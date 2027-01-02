@@ -85,17 +85,25 @@ pub fn stop_commands() {
     acton_sandbox::stop_all();
 }
 
-/// The signals that end a command: Ctrl+C and closing the terminal.
-/// `SIGTERM` is not here because the runtime answers it by finishing the
-/// turns it has.
+/// The signals that end a command: Ctrl+C, closing the terminal, and a
+/// second `SIGTERM`. The runtime answers the first by finishing the turns it
+/// has.
 #[cfg(unix)]
-const ENDING_A_COMMAND: &[EndSignal] = &[EndSignal::Interrupt, EndSignal::HangUp];
+const ENDING_A_COMMAND: &[EndSignal] = &[
+    EndSignal::Interrupt,
+    EndSignal::HangUp,
+    EndSignal::TerminateAgain,
+];
 
 /// The signals that end the interactive chat, where Ctrl+C stops the turn.
 /// A person may be long gone when the system asks it to end, so it does not
-/// wait for them.
+/// wait for them. Asked again, it still saves first.
 #[cfg(unix)]
-const ENDING_A_CHAT: &[EndSignal] = &[EndSignal::HangUp, EndSignal::Terminate];
+const ENDING_A_CHAT: &[EndSignal] = &[
+    EndSignal::HangUp,
+    EndSignal::Terminate,
+    EndSignal::TerminateAgain,
+];
 
 #[cfg(unix)]
 fn is_interactive_chat(command: &Commands, stdin_is_tty: bool) -> bool {
@@ -225,9 +233,13 @@ fn listen(
             end_now();
         });
         let _ = ended.send(code).await;
-        if again {
+        // It goes on listening either way: a second SIGTERM that nobody
+        // listens for ends the program in the middle of its saving.
+        loop {
             signals.next().await;
-            end_now();
+            if again {
+                end_now();
+            }
         }
     });
 }

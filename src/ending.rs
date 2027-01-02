@@ -21,6 +21,9 @@
 //! # }
 //! ```
 
+use std::sync::LazyLock;
+use tokio::sync::watch;
+
 /// A signal that ends a program unless it does something else with it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
@@ -31,6 +34,15 @@ pub enum EndSignal {
     HangUp,
     /// The system or another program asks it to end: `SIGTERM`.
     Terminate,
+    /// It was asked with a `SIGTERM` and is asked again, while a runtime with
+    /// [`drain_on_sigterm`] finishes its turns. Whoever asks twice does not
+    /// want to wait for those.
+    ///
+    /// A program that listens for it ends itself, and can save first. One
+    /// that doesn't is ended at once. Without such a runtime it never comes.
+    ///
+    /// [`drain_on_sigterm`]: crate::facade::ActonAIBuilder::drain_on_sigterm
+    TerminateAgain,
 }
 
 impl EndSignal {
@@ -39,7 +51,7 @@ impl EndSignal {
         match self {
             Self::HangUp => 1,
             Self::Interrupt => 2,
-            Self::Terminate => 15,
+            Self::Terminate | Self::TerminateAgain => 15,
         }
     }
 
@@ -55,6 +67,26 @@ impl EndSignal {
 #[derive(Debug)]
 pub struct EndSignals {
     heard: Vec<(EndSignal, system::Listener)>,
+    /// Where [`TerminateAgain`](EndSignal::TerminateAgain) is listened for.
+    again: Option<watch::Receiver<()>>,
+}
+
+/// Changes each time the program is asked to end although it was before.
+static ASKED_AGAIN: LazyLock<watch::Sender<()>> = LazyLock::new(|| watch::Sender::new(()));
+
+/// Has whoever listens for [`TerminateAgain`](EndSignal::TerminateAgain) end
+/// the program, or ends it when nobody does.
+///
+/// The system would have: a signal that is listened for once has lost its
+/// usual effect for as long as the program runs.
+#[cfg(unix)]
+pub(crate) fn asked_again() {
+    if ASKED_AGAIN.receiver_count() == 0 {
+        // They run in groups of their own, which the signal didn't reach.
+        acton_sandbox::stop_all();
+        std::process::exit(EndSignal::TerminateAgain.exit_code());
+    }
+    ASKED_AGAIN.send_replace(());
 }
 
 impl EndSignals {
@@ -75,9 +107,13 @@ impl EndSignals {
     /// Outside a Tokio runtime.
     #[must_use]
     pub fn listen(signals: &[EndSignal]) -> Self {
-        let listening = |signal: &EndSignal| Some((*signal, system::listen(*signal)?));
+        let (again, signals): (Vec<EndSignal>, Vec<_>) = signals
+            .iter()
+            .partition(|signal| **signal == EndSignal::TerminateAgain);
+        let listening = |signal: EndSignal| Some((signal, system::listen(signal)?));
         Self {
-            heard: signals.iter().filter_map(listening).collect(),
+            heard: signals.into_iter().filter_map(listening).collect(),
+            again: (!again.is_empty()).then(|| ASKED_AGAIN.subscribe()),
         }
     }
 
@@ -86,13 +122,26 @@ impl EndSignals {
     ///
     /// Letting go of it before it ends loses no signal.
     pub async fn next(&mut self) -> EndSignal {
-        std::future::poll_fn(|cx| {
-            let mut heard = self.heard.iter_mut();
+        let Self { heard, again } = self;
+        let once = std::future::poll_fn(|cx| {
+            let mut heard = heard.iter_mut();
             heard
                 .find_map(|(signal, listener)| listener.poll(cx).then_some(*signal))
                 .map_or(std::task::Poll::Pending, std::task::Poll::Ready)
-        })
-        .await
+        });
+        let again = async {
+            if let Some(again) = again {
+                // Its sender lives as long as the program.
+                if again.changed().await.is_ok() {
+                    return EndSignal::TerminateAgain;
+                }
+            }
+            std::future::pending().await
+        };
+        tokio::select! {
+            signal = once => signal,
+            signal = again => signal,
+        }
     }
 }
 
@@ -188,6 +237,7 @@ mod tests {
         assert_eq!(EndSignal::HangUp.exit_code(), 129);
         assert_eq!(EndSignal::Interrupt.exit_code(), 130);
         assert_eq!(EndSignal::Terminate.exit_code(), 143);
+        assert_eq!(EndSignal::TerminateAgain.exit_code(), 143);
     }
 
     #[cfg(unix)]

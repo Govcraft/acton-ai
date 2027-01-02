@@ -58,7 +58,7 @@ acton-ai resume --socket /run/my-agent/control.sock          # take them again
 acton-ai drain  --socket /run/my-agent/control.sock --wait   # and wait for the last one
 ```
 
-`status` includes active turns and tool calls, provider circuit breakers, MCP server restarts, token usage, and costs. A pause leaves active turns running. A drain stops new admissions and lets existing turns finish. Callers can detect a rejected turn with `ActonAIError::is_turns_not_admitted`.
+`status` includes active turns and tool calls, provider circuit breakers, MCP server restarts, token usage, and costs. A pause leaves active turns running. A drain stops new admissions and lets existing turns finish. With `drain_on_sigterm`, a second `SIGTERM` doesn't wait for them: it ends the process at once with exit code 143. A program that has something to save first listens for `EndSignal::TerminateAgain` from `acton_ai::ending` and ends itself. Callers can detect a rejected turn with `ActonAIError::is_turns_not_admitted`.
 
 To enable the socket in configuration, use an owner-only mode and a directory your service can write to.
 

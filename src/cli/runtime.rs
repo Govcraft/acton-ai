@@ -7,7 +7,9 @@
 //! Every command built on [`CliRuntime`] drains on `SIGTERM`: the turn already
 //! running finishes, and no new one starts. `run-job` therefore completes its
 //! single prompt and exits 0, and `heartbeat` finishes the entry in hand and
-//! reports the rest as deferred rather than failed.
+//! reports the rest as deferred rather than failed. A second `SIGTERM` ends
+//! the command as Ctrl+C does, with exit code 143: what an answer or a run has
+//! come to is kept.
 //!
 //! It also sends `READY=1` once the runtime is up and `STOPPING=1` when the
 //! signal arrives, so a `Type=notify` unit can tell "started" from "serving"
