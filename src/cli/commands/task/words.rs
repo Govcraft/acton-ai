@@ -296,6 +296,7 @@ fn one_sided(file: &NotMarked, has_answer: bool, change: &Change) -> String {
     let now = match change.made_of(file) {
         MadeOf::StaysAway => "It stays away.",
         MadeOf::ComesBack => "This change brings it back.",
+        MadeOf::New => "This change adds it.",
         MadeOf::AsOnBranch => "It stays as your branch has it.",
         MadeOf::Deleted => "This change deletes it.",
         _ => "This change has another version of it.",

@@ -269,6 +269,11 @@ async fn a_file_that_one_side_deleted_is_named() {
         Round::tool_call("one", "read_file", json!({ "path": "shop.txt" })),
         writes("shop.txt"),
         Round::text("It is fresh now."),
+        Round::text("Hm, which one? ").with_tool_call(
+            "two",
+            "read_file",
+            json!({ "path": "shop.txt" }),
+        ),
         Round::text("I kept shop.txt."),
     ])
     .await;
@@ -290,6 +295,17 @@ async fn a_file_that_one_side_deleted_is_named() {
     let change = place.json(&["task", "show", "1"]).await.to_string();
     assert!(change.contains(r#""now":"it comes back""#), "{change}");
     assert!(change.contains(r#""clash_answered":true"#), "{change}");
+    // Before they merge it, and not only while it merges.
+    let shown = place.run(&["task", "show", "1"]).await;
+    assert!(shown.contains(says), "{shown}");
+    assert!(
+        shown.contains("It answered:\nI kept shop.txt.\n"),
+        "{shown}"
+    );
+    let lines = place.run(&["task", "diff", "1"]).await;
+    assert!(lines.contains(says), "{lines}");
+    let lines = place.json(&["task", "diff", "1"]).await;
+    assert_eq!(lines["not_marked"][0]["now"], "it comes back");
     let merged = place.run(&["task", "merge", "1"]).await;
     assert!(merged.contains(says), "{merged}");
 }

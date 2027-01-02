@@ -14,7 +14,7 @@
 //! worktree's record says where the files go. The next step with a worktree
 //! whose files are on their way writes them anew.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -76,7 +76,7 @@ impl Clash {
     pub(super) fn shown(&self) -> Fitted {
         Fitted {
             clashed: self.files.clone(),
-            not_marked: self.by_side.clone(),
+            not_marked: self.by_side.iter().map(told).collect(),
             commits: self.commits.clone(),
             side: self.sides[0].clone(),
             agents_side: self.sides[1].clone(),
@@ -90,6 +90,21 @@ impl Clash {
         let is_new = self.sides[0] == side && !self.has_answer;
         self.has_answer |= is_new;
         is_new
+    }
+}
+
+/// What each side did to a file. Where one side made it, the other never had
+/// it. The record says only that it did nothing, which older programs read.
+fn told(file: &NotMarked) -> NotMarked {
+    let is_made = |side: &SideDid| matches!(side, SideDid::Added | SideDid::RenamedFrom(_));
+    let beside = |side: &SideDid, other: &SideDid| match side {
+        SideDid::Nothing if is_made(other) => SideDid::NeverHadIt,
+        side => side.clone(),
+    };
+    NotMarked {
+        path: file.path.clone(),
+        on_branch: beside(&file.on_branch, &file.in_change),
+        in_change: beside(&file.in_change, &file.on_branch),
     }
 }
 
@@ -180,7 +195,8 @@ impl Steps {
     }
 
     /// What each side did to each of `files`, where the branch has the tree
-    /// `branch`.
+    /// `branch`. Git names a file that one side renamed by its new name only.
+    /// So the old one is there too where the other side did something to it.
     async fn by_side(
         &self,
         looked: &Looked,
@@ -190,14 +206,25 @@ impl Steps {
         if files.is_empty() {
             return Ok(Vec::new());
         }
-        let mut on_branch = self.did(&looked.start, branch).await?;
-        let mut in_change = self.did(&looked.start, &looked.change).await?;
-        let files = files.iter().map(|file| NotMarked {
-            path: file.clone(),
-            on_branch: on_branch.remove(file).unwrap_or(SideDid::Nothing),
-            in_change: in_change.remove(file).unwrap_or(SideDid::Nothing),
+        let on_branch = self.did(&looked.start, branch).await?;
+        let in_change = self.did(&looked.start, &looked.change).await?;
+        let mut all: BTreeSet<&Path> = files.iter().map(PathBuf::as_path).collect();
+        for file in files {
+            for (one, other) in [(&on_branch, &in_change), (&in_change, &on_branch)] {
+                if let Some(SideDid::RenamedFrom(was)) = one.get(file) {
+                    all.extend(other.contains_key(was).then_some(was.as_path()));
+                }
+            }
+        }
+        let did = |side: &HashMap<PathBuf, SideDid>, file: &Path| {
+            side.get(file).cloned().unwrap_or(SideDid::Nothing)
+        };
+        let all = all.into_iter().map(|file| NotMarked {
+            path: file.to_path_buf(),
+            on_branch: did(&on_branch, file),
+            in_change: did(&in_change, file),
         });
-        Ok(files.collect())
+        Ok(all.collect())
     }
 
     /// What was done to each file from `before` to `now`.

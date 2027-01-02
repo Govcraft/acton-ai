@@ -139,6 +139,8 @@ pub struct NotMarked {
 pub enum SideDid {
     /// Nothing.
     Nothing,
+    /// There never was such a file there. The other side made it.
+    NeverHadIt,
     /// It changed what is in it.
     Changed,
     /// It is new there.
@@ -155,7 +157,7 @@ impl SideDid {
     /// Whether that side still has the file by this name.
     #[must_use]
     pub const fn has_it(&self) -> bool {
-        !matches!(self, Self::Deleted | Self::RenamedTo(_))
+        !matches!(self, Self::NeverHadIt | Self::Deleted | Self::RenamedTo(_))
     }
 }
 
@@ -164,6 +166,7 @@ impl fmt::Display for SideDid {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Nothing => f.write_str("left it as it was"),
+            Self::NeverHadIt => f.write_str("never had it"),
             Self::Changed => f.write_str("changed it"),
             Self::Added => f.write_str("added it"),
             Self::Deleted => f.write_str("deleted it"),
@@ -182,6 +185,8 @@ pub enum MadeOf {
     StaysAway,
     /// The branch has no such file, and the change brings it back.
     ComesBack,
+    /// The branch never had such a file, and the change adds it.
+    New,
     /// It is as the branch has it. What the agent did to it is not in it.
     AsOnBranch,
     /// The change has another version of it.
@@ -196,6 +201,7 @@ impl fmt::Display for MadeOf {
         f.write_str(match self {
             Self::StaysAway => "it stays away",
             Self::ComesBack => "it comes back",
+            Self::New => "it is new",
             Self::AsOnBranch => "it stays as the branch has it",
             Self::Another => "it is another version than the branch has",
             Self::Deleted => "it is deleted",
@@ -217,10 +223,10 @@ impl Change {
         let is_there = |one: &ChangedFile| one.path == *path && one.how != HowChanged::Deleted;
         let was_there = file.on_branch.has_it();
         if self.files.iter().any(is_there) {
-            return if was_there {
-                MadeOf::Another
-            } else {
-                MadeOf::ComesBack
+            return match file.on_branch {
+                SideDid::NeverHadIt => MadeOf::New,
+                _ if was_there => MadeOf::Another,
+                _ => MadeOf::ComesBack,
             };
         }
         if self.files.iter().any(is_gone) {

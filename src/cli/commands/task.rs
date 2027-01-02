@@ -584,7 +584,7 @@ impl Command<'_> {
         match change {
             Some(Ok(change)) => {
                 self.output.write_line("")?;
-                for line in changed(&change.files) {
+                for line in changed(&change.files).into_iter().chain(began(&change)) {
                     self.output.write_line(&line)?;
                 }
                 if let Some(next) = after(number, &change) {
@@ -619,6 +619,13 @@ impl Command<'_> {
         if files.is_empty() {
             self.output.status("It changed no files.")?;
         }
+        let is_json = self.output.mode() == OutputMode::Json;
+        if !is_json {
+            // Beside the lines, which another program may read.
+            for line in began(&change) {
+                self.output.status(&line)?;
+            }
+        }
         let is_seen = OutputWriter::stdout_is_tty();
         let mut told = Vec::new();
         for file in files {
@@ -629,7 +636,7 @@ impl Command<'_> {
             };
             let read = self.desk.ask(read).await?.result;
             let diff = read.map_err(|why| self.refused(Some(number), &why))?;
-            if self.output.mode() == OutputMode::Json {
+            if is_json {
                 told.push(json!({
                     "path": file.path, "diff": &*diff.text, "is_cut": diff.is_cut,
                 }));
@@ -649,9 +656,10 @@ impl Command<'_> {
                     .status(&format!("{name} has more changes than are shown."))?;
             }
         }
-        if self.output.mode() == OutputMode::Json {
-            self.output
-                .write_json(&json!({ "task": number, "files": told }))?;
+        if is_json {
+            self.output.write_json(&json!({
+                "task": number, "files": told, "not_marked": not_marked(&change),
+            }))?;
         }
         Ok(())
     }
@@ -1127,6 +1135,23 @@ pub(super) fn told(view: &TaskView) -> Value {
     })
 }
 
+/// What became of the files that clashed where git could not show it, as
+/// `--json` prints it. `null` for a change that was not fitted.
+fn not_marked(change: &Change) -> Value {
+    let Some(fitted) = &change.fitted else {
+        return Value::Null;
+    };
+    let files = fitted.not_marked.iter().map(|file| {
+        json!({
+            "path": file.path,
+            "your_branch": file.on_branch.to_string(),
+            "the_agent": file.in_change.to_string(),
+            "now": change.made_of(file).to_string(),
+        })
+    });
+    files.collect()
+}
+
 /// A change as `--json` prints it.
 fn told_change(change: &Change) -> Value {
     let files = change.files.iter().map(|file| {
@@ -1153,18 +1178,7 @@ fn told_change(change: &Change) -> Value {
         "comes_after": change.after.as_ref().map(|after| &after.made_for),
         "clashed": change.fitted.as_ref().map(|fitted| &fitted.clashed),
         "clash_answered": change.fitted.as_ref().map(|fitted| fitted.has_answer),
-        "not_marked": change.fitted.as_ref().map(|fitted| {
-            let files = fitted.not_marked.iter();
-            let files = files.map(|file| {
-                json!({
-                    "path": file.path,
-                    "your_branch": file.on_branch.to_string(),
-                    "the_agent": file.in_change.to_string(),
-                    "now": change.made_of(file).to_string(),
-                })
-            });
-            files.collect::<Vec<_>>()
-        }),
+        "not_marked": not_marked(change),
         "brings": change.brings.iter().map(|one| &one.made_for).collect::<Vec<_>>(),
     })
 }
