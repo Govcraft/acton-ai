@@ -55,6 +55,9 @@ pub(super) struct Making<'a> {
     pub(super) going: Going,
     /// What else the command line asked for.
     pub(super) flags: AskedFor,
+    /// Whether the chat takes more than one message, so that there is
+    /// something to leave.
+    pub(super) goes_on: bool,
     /// What `/settings` lists. `None` with nobody at the terminal.
     pub(super) listed: Option<&'a Listed>,
     /// Whether the system prompt has the project's instruction files. With
@@ -827,8 +830,10 @@ impl Making<'_> {
 
     /// The conversation that goes on where `opened` was left.
     ///
-    /// The exit tool is always there, because the interactive loop depends
-    /// on the model being able to end the chat with it.
+    /// The exit tool is there where the chat goes on: the interactive loop
+    /// depends on the model being able to end the chat with it. One message
+    /// has nothing to leave, and a small model ended such an answer with the
+    /// call written out as text.
     async fn conversation(
         &self,
         opened: &OpenedChat,
@@ -842,8 +847,10 @@ impl Making<'_> {
             .system(system)
             .sampling(settings.sampling())
             .wait_for_room()
-            .read_before_replacing()
-            .with_exit_tool();
+            .read_before_replacing();
+        if self.goes_on {
+            conv = conv.with_exit_tool();
+        }
         // Always there, so that asking for a plan changes nothing at the
         // start of what the model is sent.
         conv = PresentPlan::install(conv)?;

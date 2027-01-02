@@ -173,17 +173,33 @@ fn writes(call: &ToolCall) -> bool {
 /// time. So is whatever the model said alongside the calls, which a stuck
 /// model rewords freely. Arguments are compared as JSON values, so the order
 /// of an object's keys does not matter. What an edit of nothing got is left out
-/// too.
+/// too, and so is the note to a file that was written again as it was: it is
+/// the one difference between the first such write and the second.
 fn fingerprint(round: &[(&ToolCall, &str)]) -> u64 {
     let mut hasher = DefaultHasher::new();
     for (call, result) in round {
         call.name.hash(&mut hasher);
         call.arguments.hash(&mut hasher);
-        if !is_edit_of_nothing(call) {
-            result.hash(&mut hasher);
+        if is_edit_of_nothing(call) {
+            continue;
+        }
+        match without_note(call, result) {
+            Some(result) => result.hash(&mut hasher),
+            None => result.hash(&mut hasher),
         }
     }
     hasher.finish()
+}
+
+/// What `write_file` answered, without its note. `None` for any other tool,
+/// and for a write that failed.
+fn without_note(call: &ToolCall, result: &str) -> Option<String> {
+    if call.name != WRITE_FILE_TOOL {
+        return None;
+    }
+    let mut answer: serde_json::Value = serde_json::from_str(result).ok()?;
+    answer.as_object_mut()?.remove("note");
+    Some(answer.to_string())
 }
 
 /// What the model is told when its turn is repeating itself.
@@ -329,6 +345,30 @@ mod tests {
             (of_nothing("z"), "the same text"),
         ];
         assert_eq!(verdicts(1, &rounds), [Verdict::Moving; 5]);
+    }
+
+    #[test]
+    fn a_file_written_again_as_it_was_counts_from_the_first_time() {
+        let write = || call("write_file", json!({"path": "a.py", "content": "x = 1\n"}));
+        let rounds = [
+            (write(), r#"{"bytes_written":6,"path":"a.py"}"#),
+            (
+                write(),
+                r#"{"bytes_written":6,"note":"As it was.","path":"a.py"}"#,
+            ),
+            (
+                write(),
+                r#"{"bytes_written":6,"note":"As it was.","path":"a.py"}"#,
+            ),
+        ];
+        assert_eq!(
+            verdicts(4, &rounds),
+            [
+                Verdict::Moving,
+                Verdict::Moving,
+                repeating(Repeated::Calls, 2, 2),
+            ]
+        );
     }
 
     #[test]

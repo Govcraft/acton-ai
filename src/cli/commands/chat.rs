@@ -413,6 +413,7 @@ pub async fn execute<'a>(
             sampling: args.sampling.params(args.extra_body.as_ref()),
         },
         flags,
+        goes_on: interactive,
         listed: listed.as_ref(),
         tells_of_files: agents.is_none(),
         // Each turn is recorded as a run is, unless that is turned off: the

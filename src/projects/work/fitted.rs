@@ -175,7 +175,8 @@ pub(super) fn told(fitted: &Fitted) -> String {
             "\n\nThese clash too, and nothing in them shows it. Each was left as one side has \
              it:\n\n{}\nA file that one side deleted was mostly deleted on purpose, so find out why before you keep it. \
              Before you delete one, look at the files that still name it, and search for others that \
-             use it. Where one does, keep the file, or change what uses it, and say so. Without the \
+             use it. Where one does, keep the file, or change what uses it, and say so. Where your own work \
+             needs something from it, move that into a file that stays before you delete it. Without the \
              `bash` tool you can't delete: leave the file then, and say that it is to go. Name \
              each of these files in your answer, and say what you did with it: the user can't see \
              it in the files.",
@@ -210,10 +211,13 @@ pub(super) fn told(fitted: &Fitted) -> String {
     }
     says.push_str(
         "\n\nPut it right, so that both changes do what they are for, and leave no mark behind. \
+         What your task asked for still has to be there when you are done: that the branch took \
+         away something you used is no reason to take your own work out. \
          Add to a file that is there with `edit_file`. Don't write it anew: what you leave out \
          is lost. Where only one of them can stay, keep what the branch has, unless your task \
-         can't be done then. When you are done, run all of the project's tests if you can, and not \
-         only those of the files you changed: what the branch brought may use them. When a test \
+         can't be done then. After your last change, run all of the project's tests if you can, and not \
+         only those of the files you changed: what the branch brought may use them. To delete a \
+         file is a change too, so run them again after it. When a test \
          fails that the branch brought or changed, change your code and not what that test \
          expects. Where it only names what you moved, have it name the new place. Say at the end \
          what you chose in each place.",
