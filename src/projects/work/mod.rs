@@ -128,6 +128,7 @@ mod files;
 mod fitted;
 mod from_task;
 mod messages;
+mod places;
 pub(crate) mod reports;
 mod runs;
 mod steps;

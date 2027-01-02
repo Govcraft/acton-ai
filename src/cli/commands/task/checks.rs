@@ -72,6 +72,22 @@ pub(in crate::cli::commands) fn of_check(
             let why = make_safe(&said.why).to_string();
             lines.extend(why.lines().map(|line| format!("  {line}")));
         }
+        if !said.taken_back.is_empty() {
+            lines.push(
+                "It first said that the task did not ask for this, and took that back when it \
+                 was asked again. Look at it yourself:"
+                    .to_string(),
+            );
+            let places = said.taken_back.iter();
+            lines.extend(places.map(|place| format!("  {}", line_of(place))));
+        }
+        if said.by_file {
+            lines.push(
+                "The change is long, so it was asked about whole files, and not about each \
+                 place. It looked less closely."
+                    .to_string(),
+            );
+        }
     }
     lines.extend(said(check, printed, number));
     let is_known = !matches!(
@@ -114,7 +130,10 @@ fn by(check: &TaskCheck) -> String {
         .command
         .as_ref()
         .map(|_| format!("`{}`", command(check)));
-    let agent = check.by_agent.as_ref().map(|said| line_of(&said.agent));
+    let agent = check
+        .by_agent
+        .as_ref()
+        .map(|said| format!("the agent {}", line_of(&said.agent)));
     let wrong = matches!(check.outcome, CheckOutcome::Failed(CheckFailure::SaidSo));
     match (command, agent) {
         (None, Some(agent)) if wrong => format!("{agent} says that it is not right"),
@@ -237,6 +256,9 @@ pub(in crate::cli::commands) fn told_check(check: &TaskCheck, now: Option<&Chang
             "agent": said.agent,
             "provider": said.provider,
             "why": said.why,
+            "taken_back": said.taken_back,
+            "by_file": said.by_file,
+            "used_tokens": said.spent.total_tokens(),
         })),
         "printed": check.printed,
         "printed_without": check.printed_without,

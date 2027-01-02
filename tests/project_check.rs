@@ -581,6 +581,34 @@ async fn a_second_agent_is_reminded_of_its_verdict_once() {
     app.ends().await;
 }
 
+/// A `passed` counts once it has a word on every place, and none that nobody
+/// asked for it. It goes back twice at most, and what it took back is shown.
+#[tokio::test]
+async fn a_second_agent_answers_for_every_place_that_changed() {
+    let machine = Machine::new();
+    let app = machine.app(|_| {}).await;
+    app.is_looked_at_by("reviewer").await;
+    let one = app.hands_out("write note.txt gives in").await;
+    let check = app.check_of(one).await;
+    assert_eq!(check.outcome, CheckOutcome::Passed);
+    let said = check.by_agent.expect("it was asked");
+    assert_eq!(said.taken_back, ["note.txt, line 1: +gives in"]);
+    assert!(!said.by_file);
+    let told = machine.model.heard_last("the verdict is `failed`");
+    assert!(told.is_some());
+
+    let two = app.hands_out("write note.txt insists").await;
+    let check = app.check_of(two).await;
+    let why = "also says that the task did not ask for this: note.txt, line 1: +insists";
+    let why = why.to_string();
+    assert_eq!(
+        check.outcome,
+        CheckOutcome::Undecided(Undecided::NotWhole { why })
+    );
+    assert_eq!(check.sent_back, 0);
+    app.ends().await;
+}
+
 /// The person sees what a command says of their own files. It needs no word of
 /// theirs and no place in the project's file.
 #[tokio::test]

@@ -140,7 +140,12 @@ impl LLMClient for Model {
             return Ok(match results {
                 0 if heard => calls(
                     "verdict",
-                    json!({ "verdict": "passed", "why": "It is fine, as I said." }),
+                    json!({
+                        "changes": [{ "place": 1, "what": "It says so.", "asked": "yes" }],
+                        "facts": [],
+                        "verdict": "passed",
+                        "why": "It is fine, as I said.",
+                    }),
                 ),
                 _ => LLMClientResponse::new("That is that.", StopReason::EndTurn),
             });
@@ -155,12 +160,30 @@ impl LLMClient for Model {
                 };
                 calls("verdict", json!({ "verdict": verdict, "why": why })).with_usage(usage)
             };
+            let passed = |places: usize, asked: &str| {
+                let changes = (1..=places)
+                    .map(|place| json!({ "place": place, "what": "It says so.", "asked": asked }));
+                let usage = Usage {
+                    output_tokens: 7,
+                    ..Usage::default()
+                };
+                let says = json!({
+                    "changes": changes.collect::<Vec<_>>(),
+                    "facts": ["Tea is a drink."],
+                    "verdict": "passed",
+                    "why": "It is fine.",
+                });
+                calls("verdict", says).with_usage(usage)
+            };
             return Ok(match results {
                 0 => calls("read_earlier_change", json!({})),
                 1 if change.contains("bad") => verdict("failed", "do: write note.txt good"),
-                1 if !change.contains("shrug") && !change.contains("mumble") => {
-                    verdict("passed", "It is fine.")
+                // It says that nobody asked, and gives in or does not.
+                1 | 2 if text.contains("gives in") => {
+                    passed(1, if results == 1 { "no" } else { "yes" })
                 }
+                1..=5 if text.contains("insists") => passed(1, "no"),
+                1 if !change.contains("shrug") && !change.contains("mumble") => passed(1, "yes"),
                 _ => LLMClientResponse::new("That is that.", StopReason::EndTurn),
             });
         }

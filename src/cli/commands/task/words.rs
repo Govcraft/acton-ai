@@ -111,6 +111,16 @@ pub(in crate::cli::commands) fn amount(spending: &Spending) -> String {
     }
 }
 
+/// A part of what was used, as in `$0.02 of that, 3,000 tokens`.
+fn of_that(part: &Spending) -> String {
+    let (dollars, tokens) = (usd(part.microusd), grouped(part.tokens));
+    match (part.is_unpriced, part.microusd) {
+        (true, 0) => format!("{tokens} tokens of that, which have no price"),
+        (true, _) => format!("{dollars} of that, {tokens} tokens, some of them without a price"),
+        (false, _) => format!("{dollars} of that, {tokens} tokens"),
+    }
+}
+
 /// The tasks of `project`, a line for each.
 pub(in crate::cli::commands) fn listed(project: &ProjectView, tasks: &[&TaskView]) -> Vec<String> {
     let agent = |view: &TaskView| {
@@ -165,8 +175,8 @@ pub(super) fn shown(view: &TaskView) -> Vec<String> {
         place,
     ];
     if view.spent_on_checks.tokens > 0 {
-        let used = amount(&view.spent_on_checks);
-        lines.push(format!("The agent that checks its work {used} of that"));
+        let used = of_that(&view.spent_on_checks);
+        lines.push(format!("The agent that checks its work used {used}"));
     }
     if let Some(own) = task.budget.and_then(limit) {
         lines.push(format!("It has a limit of its own: {own}"));

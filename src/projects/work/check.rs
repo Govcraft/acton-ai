@@ -201,6 +201,12 @@ pub enum Undecided {
     SameAgent,
     /// The second agent ended without saying whether the work is right.
     NoVerdict,
+    /// The second agent says that the work is right, and not all that this
+    /// takes, also when it was asked again.
+    NotWhole {
+        /// What is missing, as in "says nothing of a place that changed".
+        why: String,
+    },
     /// The task works in the project's folder itself, where the files of
     /// others are too.
     NoWorktree,
@@ -271,6 +277,9 @@ impl fmt::Display for Undecided {
             Self::NoVerdict => {
                 f.write_str("the second agent did not say whether the work is right")
             }
+            Self::NotWhole { why } => {
+                write!(f, "the second agent says that the work is right, and {why}")
+            }
             Self::NoWorktree => f.write_str("the task works in the project's folder itself"),
         }
     }
@@ -302,6 +311,16 @@ impl TaskCheck {
 
     pub(super) fn stopped(by: &CheckBy) -> Self {
         Self::undecided(by.command(), Undecided::Stopped)
+    }
+
+    /// The second agent, where the work passed by its word: a model found it
+    /// right. `None` where the person's command alone did, and for a check
+    /// that did not pass.
+    #[must_use]
+    pub fn passed_by_agent(&self) -> Option<&str> {
+        let said = self.by_agent.as_ref();
+        let said = said.filter(|_| self.outcome == CheckOutcome::Passed);
+        said.map(|said| said.agent.as_str())
     }
 
     /// What the agent is told when this failed. Whatever a command printed is
@@ -525,15 +544,9 @@ impl Checks {
         let mut check = TaskCheck::new(command, CheckOutcome::Passed);
         check.of = Some(was.id.clone());
         self.has_not_finished(&check, None).await;
-        let mut now = was;
         if let (Some(command), Some(shown)) = (command, shown) {
-            now = match self
-                .by_command(command, shown, &worktree, now, &mut check)
-                .await?
-            {
-                Some(now) => now,
-                None => return Ok(check),
-            };
+            self.by_command(command, shown, &worktree, was, &mut check)
+                .await?;
         }
         if let (CheckOutcome::Passed, Some(checker)) = (&check.outcome, self.by.checker.clone()) {
             let view = self.runs.session.view();
@@ -541,7 +554,6 @@ impl Checks {
                 task: &task,
                 checker: &checker,
                 worktree: &worktree,
-                change: &now,
                 said: &last_said(&view),
                 command: command.map(|command| (command, check.printed.as_str())),
             };
@@ -553,8 +565,7 @@ impl Checks {
         Ok(check)
     }
 
-    /// Runs the command, and notes in `check` what came of it. Gives the
-    /// change as it is afterwards, or `None` when nobody need look further.
+    /// Runs the command, and notes in `check` what came of it.
     async fn by_command(
         &mut self,
         command: &str,
@@ -562,7 +573,7 @@ impl Checks {
         worktree: &WorktreeId,
         was: Arc<Change>,
         check: &mut TaskCheck,
-    ) -> Result<Option<Arc<Change>>, Stopped> {
+    ) -> Result<(), Stopped> {
         let store = self.setup.how.agreed.clone();
         let trouble = |why: String| {
             let why = short(&why);
@@ -572,11 +583,11 @@ impl Checks {
             Ok(Some(Answer::Use)) => {}
             Ok(_) => {
                 check.outcome = CheckOutcome::Undecided(Undecided::NotAgreed);
-                return Ok(None);
+                return Ok(());
             }
             Err(why) => {
                 check.outcome = trouble(why);
-                return Ok(None);
+                return Ok(());
             }
         }
         check.of = None;
@@ -584,7 +595,7 @@ impl Checks {
             Ok(ran) => ran,
             Err(why) => {
                 check.outcome = trouble(why);
-                return Ok(None);
+                return Ok(());
             }
         };
         check.outcome = outcome_of(ran.end, self.by.minutes);
@@ -593,7 +604,7 @@ impl Checks {
             Ok(now) => now,
             Err(why) => {
                 check.outcome = trouble(why.to_string());
-                return Ok(None);
+                return Ok(());
             }
         };
         check.wrote = written_between(&was, &now);
@@ -605,7 +616,7 @@ impl Checks {
                 self.without(command, worktree, failed, check).await?;
             }
         }
-        Ok(Some(now))
+        Ok(())
     }
 
     /// Notes how far this is, for when the program is killed before it ends.

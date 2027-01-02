@@ -869,13 +869,12 @@ fn state(view: &TaskView) -> String {
                 }
                 TaskStage::Failed { why } => format!("failed: {why}"),
                 TaskStage::Answered { .. } => match &view.task.check {
-                    Some(check) => {
-                        format!(
-                            "answered. The project's check of its work: {}{}",
-                            check.outcome,
-                            why_said(check)
-                        )
-                    }
+                    Some(check) => format!(
+                        "answered. The project's check of its work: {}{}{}",
+                        check.outcome,
+                        passed_by(check),
+                        why_said(check)
+                    ),
                     None => "answered".to_string(),
                 },
                 TaskStage::Merged {
@@ -895,13 +894,49 @@ fn state(view: &TaskView) -> String {
     now.to_string()
 }
 
+/// Who found the work right, for a model that tells the person.
+fn passed_by(check: &TaskCheck) -> String {
+    if check.outcome != CheckOutcome::Passed {
+        return String::new();
+    }
+    let command = check.command.as_ref();
+    match (check.passed_by_agent(), command) {
+        (Some(agent), Some(command)) => format!(
+            ", by the user's command `{command}` and by the word of an agent, {agent}, which is \
+             no proof"
+        ),
+        (Some(agent), None) => {
+            format!(", by the word of an agent, {agent}, which is no proof. No command ran")
+        }
+        (None, Some(command)) => format!(", by the user's command `{command}`"),
+        (None, None) => String::new(),
+    }
+}
+
 /// What a second agent gave as its reason, for a model that reads it.
 fn why_said(check: &TaskCheck) -> String {
-    let said = check.by_agent.as_ref().filter(|said| !said.why.is_empty());
-    said.map_or_else(String::new, |said| {
+    let Some(said) = &check.by_agent else {
+        return String::new();
+    };
+    let mut says = String::new();
+    if !said.why.is_empty() {
         let why: String = said.why.chars().take(MOST_WHY).collect();
-        format!(". {} said why: {why}", said.agent)
-    })
+        says.push_str(&format!(". {} said why: {why}", said.agent));
+    }
+    if !said.taken_back.is_empty() {
+        says.push_str(&format!(
+            ". It first said that the task did not ask for this, and took that back when it was \
+             asked again, so the user has to look at it: {}",
+            said.taken_back.join("; ")
+        ));
+    }
+    if said.by_file {
+        says.push_str(
+            ". The change is long, so it was asked about whole files and not about each place, \
+             and looked less closely",
+        );
+    }
+    says
 }
 
 /// What the project's command printed last, where it did not pass. An agent
@@ -930,6 +965,37 @@ fn spent(spending: &Spending) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn it_is_said_who_found_the_work_right() {
+        let by = |command: Option<&str>, agent: Option<&str>| {
+            let mut check = json!({ "outcome": "passed", "command": command });
+            if let Some(agent) = agent {
+                check["by_agent"] = json!({
+                    "agent": agent,
+                    "provider": "near",
+                    "why": "It works.",
+                    "taken_back": ["a.py, line 9: +round(x)"],
+                    "by_file": true,
+                });
+            }
+            let check: TaskCheck = serde_json::from_value(check).expect("a check");
+            format!("{}{}", passed_by(&check), why_said(&check))
+        };
+        let command = by(Some("make test"), None);
+        assert_eq!(command, ", by the user's command `make test`");
+        let agent = by(None, Some("reviewer"));
+        for part in [
+            "by the word of an agent, reviewer, which is no proof. No command ran",
+            "reviewer said why: It works.",
+            "the user has to look at it: a.py, line 9: +round(x)",
+            "about whole files and not about each place",
+        ] {
+            assert!(agent.contains(part), "{part}: {agent}");
+        }
+        let both = by(Some("make test"), Some("reviewer"));
+        assert!(both.starts_with(", by the user's command `make test` and by the word of an"));
+    }
 
     #[test]
     fn what_a_check_printed_is_read_where_it_did_not_pass() {

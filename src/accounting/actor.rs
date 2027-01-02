@@ -203,6 +203,13 @@ impl SpendCarried {
         self
     }
 
+    /// All tokens, of every provider.
+    #[must_use]
+    pub fn total_tokens(&self) -> u64 {
+        let used = self.providers.values().map(Usage::total_tokens);
+        used.fold(0, u64::saturating_add)
+    }
+
     /// Adds what `other` holds.
     pub(crate) fn add(&mut self, other: &Self) {
         for (name, usage) in &other.providers {
