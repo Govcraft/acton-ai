@@ -306,3 +306,39 @@ async fn one_that_only_reads_sees_the_change_line_by_line() {
     .await;
     app.ends().await;
 }
+
+/// The names that it gets are those that its tools take.
+#[tokio::test]
+async fn one_in_a_lower_folder_gets_the_names_of_the_files_from_there() {
+    let machine = Machine::new();
+    let counter = machine.shop().join("counter");
+    std::fs::create_dir(&counter).expect("made");
+    std::fs::write(counter.join("till.txt"), "empty\n").expect("written");
+    git(&machine.shop(), &["add", "."]);
+    git(&machine.shop(), &["commit", "--quiet", "-m", "a counter"]);
+    let app = machine.app(|project| project.folders = vec![counter]).await;
+    app.hands_out("write milk.txt fresh").await;
+    app.answered(1).await;
+    let files = ["milk.txt", "./milk.txt", "counter/milk.txt"];
+    for (number, file) in (2..).zip(files) {
+        let one = format!(r#"call read_earlier_change {{"file":"{file}"}}"#);
+        app.from(1, &one, false).await.expect("it is handed out");
+        let stage = app.answered(number).await.stage;
+        let TaskStage::Answered { said } = stage else {
+            panic!("no answer: {stage:?}");
+        };
+        for part in [
+            "+fresh",
+            r#""file":"milk.txt""#,
+            "Your folder is counter in it",
+        ] {
+            assert!(said.contains(part), "{part}: {said}");
+        }
+    }
+    let system = {
+        let asked = machine.model.asked.lock().expect("a lock");
+        asked.last().expect("it was asked").0.clone()
+    };
+    assert!(system.contains("- \"milk.txt\"\n"), "{system}");
+    app.ends().await;
+}

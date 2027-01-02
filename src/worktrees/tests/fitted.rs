@@ -213,6 +213,34 @@ async fn what_still_names_a_deleted_file_is_said() {
     assert!(named(now.fitted.as_ref().expect("it was")).is_empty());
 }
 
+/// Git and the agent's shell name a file the same way there, whatever is above.
+#[tokio::test]
+async fn an_agent_in_a_lower_folder_reaches_the_files_that_it_is_told_of() {
+    let shop = Repository::new();
+    shop.write("web/shop/export.py", "x = 1\n");
+    shop.commit("a shop");
+    let inside = shop.top().join("web/shop");
+    let running = Running::over(WorktreesConfig::new(&inside, shop.all())).await;
+    let tree = running.make().await.expect("made");
+    assert_eq!(tree.folder, tree.top.join("web/shop"));
+    write(&tree.folder, "export.py", "x = 2\n");
+    std::fs::remove_file(inside.join("export.py")).expect("removed");
+    shop.write("web/menu.py", "import export\n");
+    shop.commit("a menu");
+
+    let fitted = running.fit(&tree).await.expect("fitted");
+    assert_eq!(fitted.clashed, [Path::new("web/shop/export.py")]);
+    let seen = fitted.as_seen_by_the_agent();
+    assert_eq!(seen.clashed, [Path::new("export.py")]);
+    let file = &seen.not_marked[0];
+    assert_eq!(file.named_by, [Path::new("../menu.py")]);
+    for one in [&file.path, &file.named_by[0]] {
+        assert!(tree.folder.join(one).exists(), "{}", one.display());
+    }
+    let own = format!("{}:./{}", seen.agents_side, file.path.display());
+    assert!(git_in(&tree.folder, &["show", &own]).contains("x = 2"));
+}
+
 #[tokio::test]
 async fn whose_file_is_there_is_said_where_git_marks_nothing() {
     let shop = Repository::new();

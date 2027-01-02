@@ -1883,13 +1883,15 @@ impl Setup {
         let folder = if has_own_folder {
             let worktree = self.worktree(task).await?;
             lost_files = worktree.lost_files;
-            began_with = worktree.began_with;
-            self.fitted.send_replace(worktree.fitted);
+            let seen = |file: &PathBuf| worktree.named_in_folder(file);
+            began_with = worktree.began_with.iter().map(seen).collect();
             earlier = task.from_task.map(|of| EarlierChange {
                 of,
                 worktree: worktree.id.clone(),
+                inside: worktree.inside(),
                 worktrees: self.worktrees.clone(),
             });
+            self.fitted.send_replace(worktree.fitted);
             if task.worktree.as_ref() != Some(&worktree.id) {
                 *task = self.keep(Changed::Worktree(worktree.id)).await?;
             }

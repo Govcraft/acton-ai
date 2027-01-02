@@ -79,7 +79,9 @@ const MOST_NAMING: usize = 20;
 const COMMON: [&str; 5] = ["__init__", "index", "main", "README", "test"];
 
 impl Clash {
-    pub(super) fn shown(&self) -> Fitted {
+    /// As a front end is told of it, where the person's folder is `inside` the
+    /// repository.
+    pub(super) fn shown(&self, inside: &Path) -> Fitted {
         Fitted {
             clashed: self.files.clone(),
             not_marked: self.by_side.iter().map(told).collect(),
@@ -87,6 +89,7 @@ impl Clash {
             side: self.sides[0].clone(),
             agents_side: self.sides[1].clone(),
             has_answer: self.has_answer,
+            inside: inside.to_path_buf(),
         }
     }
 
@@ -143,7 +146,9 @@ impl Steps {
         let (tree, mut clash) = self.marked(looked, &tree).await?;
         clash.commits = self.commits_since(looked, &head, &clash.files).await?;
         let change = commit(&self.theirs, &tree, &[&head], "What an agent changed").await?;
-        let fitted = self.with_names(clash.shown(), &change).await;
+        let fitted = self
+            .with_names(clash.shown(&looked.about.inside), &change)
+            .await;
         let to = Version {
             branch: self.branch().await?,
             start: head.clone(),
@@ -163,7 +168,10 @@ impl Steps {
         let other = looked.about.other.clone();
         let other = other.ok_or(NotFitted::NoOtherVersion)?;
         let fitted = match &other.clash {
-            Some(clash) => Some(self.with_names(clash.shown(), &other.change).await),
+            Some(clash) => Some(
+                self.with_names(clash.shown(&looked.about.inside), &other.change)
+                    .await,
+            ),
             None => None,
         };
         self.go_to(looked, other).await?;

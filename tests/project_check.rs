@@ -620,6 +620,26 @@ async fn a_fitted_change_is_checked_with_what_the_branch_has() {
     app.ends().await;
 }
 
+/// The second agent names a file as its tools take it, and so does the person
+/// whose folder it is.
+#[tokio::test]
+async fn places_are_named_from_the_projects_own_folder() {
+    let machine = Machine::new();
+    let counter = machine.shop().join("counter");
+    std::fs::create_dir(&counter).expect("made");
+    std::fs::write(counter.join("till.txt"), "empty\n").expect("written");
+    git(&machine.shop(), &["add", "."]);
+    git(&machine.shop(), &["commit", "--quiet", "-m", "a counter"]);
+    let app = machine.app(|project| project.folders = vec![counter]).await;
+    app.is_looked_at_by("reviewer").await;
+    let one = app.hands_out("write note.txt gives in").await;
+    let said = app.check_of(one).await.by_agent.expect("it was asked");
+    assert_eq!(said.taken_back, ["note.txt, line 1: +gives in"]);
+    let told = machine.model.heard_last("Is the work right?");
+    assert!(told.is_some_and(|told| told.contains("for the place `note.txt`")));
+    app.ends().await;
+}
+
 /// A `passed` counts once it has a word on every place, and none that nobody
 /// asked for it. It goes back twice at most, and what it took back is shown.
 #[tokio::test]

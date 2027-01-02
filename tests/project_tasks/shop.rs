@@ -137,11 +137,12 @@ impl LLMClient for Model {
         if text.contains("You have not called `verdict` yet") {
             // What it read before is still there.
             let heard = said.iter().any(|said| said.contains("mumble"));
+            let place = said.iter().find_map(|said| places_in(said).next());
             return Ok(match results {
                 0 if heard => calls(
                     "verdict",
                     json!({
-                        "changes": [{ "place": 1, "what": "It says so.", "asked": "yes" }],
+                        "changes": [{ "place": place, "what": "It says so.", "asked": "yes" }],
                         "facts": [],
                         "verdict": "passed",
                         "why": "It is fine, as I said.",
@@ -160,8 +161,8 @@ impl LLMClient for Model {
                 };
                 calls("verdict", json!({ "verdict": verdict, "why": why })).with_usage(usage)
             };
-            let passed = |places: usize, asked: &str| {
-                let changes = (1..=places)
+            let passed = |asked: &str| {
+                let changes = places_in(&text)
                     .map(|place| json!({ "place": place, "what": "It says so.", "asked": asked }));
                 let usage = Usage {
                     output_tokens: 7,
@@ -180,10 +181,10 @@ impl LLMClient for Model {
                 1 if change.contains("bad") => verdict("failed", "do: write note.txt good"),
                 // It says that nobody asked, and gives in or does not.
                 1 | 2 if text.contains("gives in") => {
-                    passed(1, if results == 1 { "no" } else { "yes" })
+                    passed(if results == 1 { "no" } else { "yes" })
                 }
-                1..=5 if text.contains("insists") => passed(1, "no"),
-                1 if !change.contains("shrug") && !change.contains("mumble") => passed(1, "yes"),
+                1..=5 if text.contains("insists") => passed("no"),
+                1 if !change.contains("shrug") && !change.contains("mumble") => passed("yes"),
                 _ => LLMClientResponse::new("That is that.", StopReason::EndTurn),
             });
         }
@@ -623,4 +624,10 @@ impl App {
         };
         self.once(is_heard).await;
     }
+}
+
+/// The names of the places that changed, as a second agent is told them.
+fn places_in(text: &str) -> impl Iterator<Item = &str> {
+    let rows = text.lines().filter_map(|line| line.strip_prefix("- `"));
+    rows.filter_map(|row| row.split('`').next())
 }

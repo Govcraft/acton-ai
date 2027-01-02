@@ -502,8 +502,8 @@ async fn a_check_that_was_cut_off_is_said_before_a_merge() {
 #[tokio::test]
 async fn a_second_agent_looks_at_the_work() {
     let verdict = |verdict: &str, why: &str| {
-        // Two files are there at most.
-        let changes = [1, 2]
+        // The second file is not there at first.
+        let changes = ["milk.txt", "price.txt"]
             .map(|place| json!({ "place": place, "what": "It is for sale.", "asked": "yes" }));
         let says = json!({
             "changes": changes, "facts": [], "verdict": verdict, "why": why,

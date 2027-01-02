@@ -84,6 +84,7 @@ fn in_a_shell(name: &str) -> String {
 
 /// What the agent is told when its change was fitted to the branch.
 pub(super) fn told(fitted: &Fitted) -> String {
+    let fitted = &fitted.as_seen_by_the_agent();
     let marked = fitted.clashed.iter();
     let marked = marked.filter(|file| {
         let mut others = fitted.not_marked.iter();
@@ -105,7 +106,7 @@ pub(super) fn told(fitted: &Fitted) -> String {
     if !fitted.not_marked.is_empty() {
         says.push_str(&format!(
             "\n\nThese clash too, and nothing in them shows it. Each was left as one side has \
-             it:\n\n{}\nWhat you had is in commit {}, for `git show COMMIT:PATH`. A file that one \
+             it:\n\n{}\nWhat you had is in commit {}, for `git show COMMIT:./PATH`. A file that one \
              side deleted was mostly deleted on purpose, so find out why before you keep it. \
              Before you delete one, look at the files that still name it, and search for others that \
              use it. Where one does, keep the file, or change what uses it, and say so. Without the \
@@ -189,7 +190,7 @@ pub(crate) fn news(history: &[Message], asks: &str, fitted: Option<&Fitted>) -> 
     if !fitted.has_answer {
         says.push_str(&format!(
             " Nobody has put right yet where the two clash:\n\n{}",
-            names(&fitted.clashed)
+            names(&fitted.as_seen_by_the_agent().clashed)
         ));
     }
     Some(says)
@@ -213,6 +214,7 @@ mod tests {
             }],
             commits: Vec::new(),
             has_answer: false,
+            inside: PathBuf::new(),
         }
     }
 
@@ -256,6 +258,30 @@ mod tests {
         fitted.clashed = vec!["chai.txt".into()];
         let old = told(&fitted);
         assert!(old.contains("Nothing is there by this name."), "{old}");
+    }
+
+    /// Its shell starts in the person's folder, which may be one inside the
+    /// repository.
+    #[test]
+    fn files_are_named_from_where_the_agent_works() {
+        let mut fitted = clash("a1");
+        fitted.inside = "web/shop".into();
+        fitted.clashed = vec!["web/shop/src/tea.txt".into()];
+        fitted.not_marked[0].path = "web/shop/src/tea.txt".into();
+        fitted.not_marked[0].named_by = vec!["web/menu.txt".into(), "docs/a.md".into()];
+        let says = told(&fitted);
+        for part in [
+            "- src/tea.txt: the branch deleted it",
+            "run `rm src/tea.txt`",
+            "../menu.txt, ../../docs/a.md still name it.",
+            "`git show COMMIT:./PATH`",
+        ] {
+            assert!(says.contains(part), "{part}: {says}");
+        }
+        assert!(!says.contains("web/shop"), "{says}");
+        let history = [Message::user("Sell tea")];
+        let news = news(&history, "More", Some(&fitted)).expect("it is another");
+        assert!(news.contains("- src/tea.txt\n"), "{news}");
     }
 
     #[test]
