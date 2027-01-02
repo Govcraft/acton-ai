@@ -472,7 +472,12 @@ async fn a_check_that_was_cut_off_is_said_before_a_merge() {
 #[tokio::test]
 async fn a_second_agent_looks_at_the_work() {
     let verdict = |verdict: &str, why: &str| {
-        let says = json!({ "verdict": verdict, "why": why });
+        // Two files are there at most.
+        let changes = [1, 2]
+            .map(|place| json!({ "place": place, "what": "It is for sale.", "asked": "yes" }));
+        let says = json!({
+            "changes": changes, "facts": [], "verdict": verdict, "why": why,
+        });
         Round::tool_call(verdict, "verdict", says)
     };
     let server = MockServer::start(vec![
@@ -495,7 +500,7 @@ async fn a_second_agent_looks_at_the_work() {
     let done = place.run(&["task", "new", "Add milk"]).await;
     for said in [
         "It has a price now.",
-        "Its check passed: reviewer says that it is right. Its agent was sent back to work once \
+        "Its check passed: the agent reviewer says that it is right. Its agent was sent back to work once \
          before.",
         "reviewer said why:\n  Milk and price are there.",
     ] {
@@ -504,8 +509,15 @@ async fn a_second_agent_looks_at_the_work() {
     let shown = place.run(&["task", "show", "1"]).await;
     let used = "The agent that checks its work used";
     assert!(shown.contains(used), "{shown}");
+    assert!(
+        shown.contains(" tokens of that, which have no price"),
+        "{shown}"
+    );
     let shown = place.json(&["task", "show", "1"]).await;
-    assert_eq!(shown["check"]["by_agent"]["agent"], json!("reviewer"));
+    let by_agent = &shown["check"]["by_agent"];
+    assert_eq!(by_agent["agent"], json!("reviewer"));
+    assert!(by_agent["used_tokens"].as_u64() > Some(0), "{by_agent}");
+    assert_eq!(by_agent["taken_back"], json!([]));
     let of = |what: &str| shown[what].as_u64().expect("a number");
     let (all, checks) = (of("used_tokens"), of("used_on_checks_tokens"));
     assert!(checks > 0 && checks < all, "{checks} of {all}");

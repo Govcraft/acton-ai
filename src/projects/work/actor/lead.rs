@@ -142,6 +142,9 @@ impl Entry {
         );
         let check = self.task.check.as_ref().map(|check| check.outcome.clone());
         let check = check.filter(|_| matches!(state, ReportedState::Answered { .. }));
+        let passed_by_agent = self.task.check.as_ref().filter(|_| check.is_some());
+        let passed_by_agent = passed_by_agent.and_then(super::super::TaskCheck::passed_by_agent);
+        let passed_by_agent = passed_by_agent.map(str::to_string);
         let waits_for = matches!(state, ReportedState::WaitsForTheUser);
         let waits_for = self.runs.as_ref().filter(|_| waits_for);
         let waits_for = waits_for.and_then(|runs| asks_for(&runs.session.view()));
@@ -203,6 +206,7 @@ impl Entry {
                 waits_for,
                 limit,
                 check,
+                passed_by_agent,
                 state,
             },
             known_by,

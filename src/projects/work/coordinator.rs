@@ -134,9 +134,11 @@ pub(super) const HOW_TO: &str = "\n\nYou don't do the work yourself: you hand it
     - When it has, read what it did before you call it done. Have it put right what is wrong, \
     and finish what is missing, in that same task: its agent knows what it did. \
     A task that failed goes on in the same way.\n\
-    - A task can have a `check`: what the user's own command says of the work. Its agent was told \
-    of each failure already. Only `passed` means that the work was found right, so tell the user \
-    when it is anything else. You can't run, change or skip it.\n\
+    - A task can have a `check`: what the user's own command says of the work, an agent that they \
+    named for that, or both. Its agent was told of each failure already. Only `passed` means that \
+    the work was found right, so tell the user when it is anything else. When it passed, tell them \
+    who says so: their command, or that agent, by name. An agent is a model and can be wrong. You \
+    can't run, change or skip the check.\n\
     - Only the user merges, stops a task and sets limits. Call a task ready for them only when \
     `can_merge` is true. Where it is not, tell them why. Where the branch changed in the same \
     places, `fit_task` has the task's own agent put that right, once the user says yes.\n\

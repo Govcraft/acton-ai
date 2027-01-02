@@ -40,6 +40,11 @@ const OF_CHECKS: &str = " Where a `check` is not `passed`, say so to the user in
                          they decide by it. `fails_without_too` means that their check fails \
                          without the change as well, so it says nothing about the work.";
 
+/// What follows that where an agent found the work right.
+const OF_AGENTS: &str =
+    " Where `passed_by_agent` names an agent, the work passed by the word of a \
+                         model. Say that to the user with its name when you call the task ready.";
+
 /// What follows the tasks when the person raised the project's limit.
 #[derive(Serialize, Deserialize)]
 struct OfTheProject {
@@ -107,6 +112,10 @@ pub struct TaskReport {
     /// `None` when nothing checked it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub check: Option<CheckOutcome>,
+    /// The second agent, where that passed by its word. `None` where only the
+    /// person's command looked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passed_by_agent: Option<String>,
     /// How far it is.
     #[serde(flatten)]
     pub state: ReportedState,
@@ -197,6 +206,12 @@ impl TasksReported {
         if reports.iter().any(TaskReport::is_not_found_right) {
             room += OF_CHECKS.len();
         }
+        if reports
+            .iter()
+            .any(|report| report.passed_by_agent.is_some())
+        {
+            room += OF_AGENTS.len();
+        }
         let reported = Self::of(reports, holds.min(MOST).saturating_sub(room));
         Self {
             limit_raised,
@@ -256,8 +271,13 @@ impl TasksReported {
             true => OF_CHECKS,
             false => "",
         };
+        let mut by_agents = self.reports.iter().map(|report| &report.passed_by_agent);
+        let of_agents = match by_agents.any(Option::is_some) {
+            true => OF_AGENTS,
+            false => "",
+        };
         format!(
-            "{OPENING}{SAYS}{of_limits}{of_merges}{of_checks}\n{}",
+            "{OPENING}{SAYS}{of_limits}{of_merges}{of_checks}{of_agents}\n{}",
             lines.join("\n")
         )
     }
@@ -367,6 +387,7 @@ mod tests {
             fits_now: false,
             waits_for: None,
             check: (task == 1).then_some(CheckOutcome::Passed),
+            passed_by_agent: None,
             state: ReportedState::Answered {
                 said: said.to_string(),
             },
@@ -408,6 +429,19 @@ mod tests {
             assert!(note.contains(OF_CHECKS) && note.len() <= MOST, "{note}");
             assert_eq!(TasksReported::read(&note), Some(news));
         }
+    }
+
+    #[test]
+    fn work_that_passed_by_an_agents_word_says_so() {
+        let task = TaskReport {
+            passed_by_agent: Some("reviewer".to_string()),
+            ..answered(1, &"word ".repeat(2_000))
+        };
+        let news = TasksReported::with_limit(vec![task; 9], false, MOST);
+        let note = news.note();
+        assert!(note.contains(OF_AGENTS) && note.len() <= MOST, "{note}");
+        assert!(!note.contains(OF_CHECKS));
+        assert_eq!(TasksReported::read(&note), Some(news));
     }
 
     #[test]
