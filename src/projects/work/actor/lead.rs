@@ -11,9 +11,10 @@ use std::time::Duration;
 use super::super::coordinator::{
     CloseCoordinator, CoordinatorClosed, CoordinatorOpened, CoordinatorView, OpenCoordinator,
 };
+use super::super::ready::{readiness, Readiness};
 use super::super::reports::{
-    ReportedLimit, ReportedState, ReportsForTurn, ReportsFound, ReportsTold, TaskReport,
-    TasksReported,
+    ReportedLimit, ReportedState, ReportsForTurn, ReportsFound, ReportsTold, TaskReminder,
+    TaskReport, TasksReported,
 };
 use super::super::runs::asks_for;
 use super::super::steps::{coordinator, Coordinates};
@@ -21,7 +22,7 @@ use super::super::task::COORDINATOR;
 use super::*;
 use crate::session::chat::{TasksHaveNews, TasksStopped};
 use crate::types::ConversationId;
-use crate::worktrees::NotMerged;
+use crate::worktrees::{Change, NotMerged};
 use futures::future::join_all;
 
 /// How long the coordinator waits for more answers before it goes on, so
@@ -58,6 +59,9 @@ pub(super) struct Hears {
     /// Why the person can't merge the change of each task that was looked at
     /// last, or `None` when they can.
     unfit: BTreeMap<u32, Option<String>>,
+    /// Whether each task is ready to be merged that waits for the person's
+    /// decision, as far as anybody could tell last.
+    ready: BTreeMap<u32, Readiness>,
     /// What had it go on by itself, or could have.
     woke: BTreeMap<u32, String>,
     /// It goes on in a moment, for this much news.
@@ -81,7 +85,7 @@ struct CoordinatorFound {
 /// coordinator, whose chat holds so many bytes in a note.
 #[acton_message]
 struct FitsSeen {
-    fits: BTreeMap<u32, Option<String>>,
+    changes: BTreeMap<u32, Arc<Change>>,
     holds: usize,
     asker: OutboundEnvelope,
 }
@@ -200,6 +204,7 @@ impl Entry {
                 title: self.task.title.clone(),
                 agent: self.task.agent.clone(),
                 not_merged: self.task.is_unmerged(),
+                ready_to_merge: None,
                 can_not_merge: unfit.cloned().flatten(),
                 fits_now: merge_refused.is_some() && unfit == Some(&None),
                 merge_refused,
@@ -243,11 +248,58 @@ impl ProjectWork {
             .iter()
             .map(|news| (news.report.task, news.known_by.clone()));
         self.hears.given = known_by.collect();
-        let reports: Vec<_> = news.into_iter().map(|news| news.report).collect();
+        let ready = &self.hears.ready;
+        let reports = news.into_iter().map(|news| TaskReport {
+            ready_to_merge: ready
+                .get(&news.report.task)
+                .map(|ready| ready.answer(news.report.task)),
+            ..news.report
+        });
+        let reports: Vec<_> = reports.collect();
+        let reminders = self.not_ready_still(&reports);
         let limit = self.limit_is_raised();
-        let is_news = limit || !reports.is_empty();
-        let news = is_news.then(|| TasksReported::with_limit(reports, limit, holds));
+        let says_it = limit || !reports.is_empty() || !reminders.is_empty();
+        let news = says_it
+            .then(|| TasksReported::with_limit(reports, limit, holds).reminding(reminders, holds));
+        let news = news.filter(|news| news.is_news() || !news.reminders.is_empty());
         ReportsFound { news }
+    }
+
+    /// The tasks that are not ready and of which there is no news in
+    /// `reports`. The coordinator may have called one ready before, and goes
+    /// by that when it is asked again.
+    fn not_ready_still(&self, reports: &[TaskReport]) -> Vec<TaskReminder> {
+        let is_told = |number: u32| reports.iter().any(|report| report.task == number);
+        let waits = self.hears.ready.iter().filter_map(|(number, ready)| {
+            let entry = self.tasks.get(number)?;
+            let is_not = matches!(ready, Readiness::NotReady(_)) && !is_told(*number);
+            is_not.then(|| TaskReminder {
+                task: *number,
+                title: entry.task.title.clone(),
+                ready_to_merge: ready.answer(*number),
+            })
+        });
+        waits.collect()
+    }
+
+    /// Takes what a look at the changes found.
+    fn sees(&mut self, changes: &BTreeMap<u32, Arc<Change>>) {
+        let unfit = changes.iter().map(|(number, change)| {
+            let why = change.fits.as_ref().err();
+            let why = why.filter(|why| !matches!(why, NotMerged::Nothing));
+            (*number, why.map(ToString::to_string))
+        });
+        self.hears.unfit = unfit.collect();
+        let waits = self.tasks.values().filter(|entry| {
+            let rests = matches!(entry.now, TaskNow::AtRest | TaskNow::Open);
+            rests && matches!(entry.task.stage, TaskStage::Answered { .. })
+        });
+        let ready = waits.filter_map(|entry| {
+            let number = entry.task.number;
+            let change = changes.get(&number).map(Arc::as_ref);
+            Some((number, readiness(&entry.task, &entry.now, change)?))
+        });
+        self.hears.ready = ready.collect();
     }
 
     /// What the coordinator has not been told yet, by the tasks' numbers.
@@ -397,6 +449,7 @@ pub(super) fn handlers(work: &mut ManagedActor<Idle, ProjectWork, Supervising>) 
         let asker = ctx.reply_envelope();
         let looks = actor.model.may_be_merged();
         if looks.is_empty() {
+            actor.model.sees(&BTreeMap::new());
             let found = actor.model.gives_news(holds);
             return answer(actor, asker, found);
         }
@@ -409,20 +462,25 @@ pub(super) fn handlers(work: &mut ManagedActor<Idle, ProjectWork, Supervising>) 
                 async move {
                     let look = LookAtChange { worktree };
                     let looked = worktrees.ask_with_timeout(look, FITS_WITHIN).await;
-                    let change = numbers.in_change(looked.ok()?.result.ok()?);
-                    let unfit = change.fits.as_ref().err();
-                    let unfit = unfit.filter(|why| !matches!(why, NotMerged::Nothing));
-                    Some((number, unfit.map(ToString::to_string)))
+                    Some((number, numbers.in_change(looked.ok()?.result.ok()?)))
                 }
             });
-            let fits = join_all(looks).await.into_iter().flatten().collect();
-            let seen = FitsSeen { fits, holds, asker };
+            let changes = join_all(looks).await.into_iter().flatten().collect();
+            let seen = FitsSeen {
+                changes,
+                holds,
+                asker,
+            };
             tell::while_running(&me, seen).await;
         });
     });
     work.mutate_on_sync::<FitsSeen>(|actor, ctx| {
-        let FitsSeen { fits, holds, asker } = ctx.message().clone();
-        actor.model.hears.unfit = fits;
+        let FitsSeen {
+            changes,
+            holds,
+            asker,
+        } = ctx.message().clone();
+        actor.model.sees(&changes);
         let found = actor.model.gives_news(holds);
         answer(actor, asker, found);
     });

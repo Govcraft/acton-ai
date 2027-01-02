@@ -329,6 +329,35 @@ impl NotMerged {
 }
 
 impl Change {
+    /// One that adds so many files.
+    #[cfg(test)]
+    pub(crate) fn for_a_test(files: usize, fits: Result<(), NotMerged>) -> Self {
+        let files = (0..files).map(|file| ChangedFile {
+            path: format!("file-{file}").into(),
+            how: HowChanged::Added,
+            lines: Some((1, 0)),
+        });
+        Self {
+            id: ChangeId::of(b"a test"),
+            worktree: WorktreeId::new(),
+            files: files.collect(),
+            left_out: Vec::new(),
+            ignored: None,
+            fits: fits.map(|()| MergesInto {
+                branch: "main".to_string(),
+                moved_on: false,
+                beside_edits: Vec::new(),
+            }),
+            branch: Some("main".to_string()),
+            wants_signing: false,
+            after: None,
+            brings: Vec::new(),
+            fitted: None,
+            has_other_version: false,
+            inside: PathBuf::new(),
+        }
+    }
+
     /// The same, with every file named from the person's folder, as the tools
     /// of an agent there take it. What is asked about this change, such as
     /// one file's difference, still goes by the names from the top.

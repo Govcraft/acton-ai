@@ -889,7 +889,7 @@ What an agent in a task needs your OK for is asked in this chat too, with the nu
 - What it costs itself counts for the project's limit.
 - When that limit is used up, no task goes on and the coordinator can't answer. The chat says so, and with which `/limit` they go on. The coordinator hears that you raised it, and the same of the limit of a task.
 - One program at a time has the chat. A task whose agent works can't be opened or merged in another terminal at the same time. A few seconds after it has answered it can. When the coordinator tells it more, its chat is opened again. What you allowed for the whole chat still counts, unless you left `project chat` or had the task open in another terminal since.
-- The coordinator hears with your next message when a change can't be merged any more, as after you merged another one, and when a merge of yours was refused.
+- The coordinator hears with your next message when a change can't be merged any more, as after you merged another one, and when a merge of yours was refused. Ask it whether a task is ready, and it goes by one answer of the program's: no where a check failed, came to nothing, or is older than the files, and no where git can't put the change on your branch. Otherwise the answer says who found the work right, which can be nobody.
 - `/sessions`, `/new`, `/back`, `/settings`, `/model` and `/agent` are not there, and neither are `/receipt`, `/case`, `/context`, `/again` and your own `!` commands.
 - It needs a terminal that can keep the input box at the bottom.
 

@@ -313,6 +313,13 @@ impl TaskCheck {
         Self::undecided(by.command(), Undecided::Stopped)
     }
 
+    /// Whether it is a check of `change` as that is now. Where the check
+    /// doesn't say what it looked at, it is taken to be.
+    #[must_use]
+    pub fn is_of(&self, change: &Change) -> bool {
+        self.of.as_ref().is_none_or(|of| *of == change.id)
+    }
+
     /// The second agent, where the work passed by its word: a model found it
     /// right. `None` where the person's command alone did, and for a check
     /// that did not pass.

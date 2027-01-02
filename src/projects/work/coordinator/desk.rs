@@ -21,6 +21,7 @@ use super::super::{
 use crate::agents::{AgentsLooked, LookAtAgents};
 use crate::approval::refusal::{declined_saying, NOT_STARTED};
 use crate::config::tool::PERSON_REPLY;
+use crate::projects::work::ready::{not_passed, only_by_agent};
 use crate::projects::work::runs::{asks_for, GIT_LIMIT};
 use crate::projects::work::{CheckOutcome, TaskCheck};
 use crate::projects::FolderUnusable;
@@ -40,7 +41,12 @@ const YOU_HEAR: &str = "You are told by yourself when it has answered. Don't loo
 /// written in the order of their letters, and capitals come before the rest.
 const NOT_FINISHED: &str = "NOT_FINISHED";
 
-/// The same, for what the person has to hear before they take a task for done.
+/// The same, for whether a change that waits for the person's decision is
+/// ready.
+const READY_TO_MERGE: &str = "READY_TO_MERGE";
+
+/// The same, for what the person has to hear of a task without a change to
+/// merge before they take it for done.
 const SAY_FIRST: &str = "SAY_FIRST";
 
 /// What that is for a model that reads the whole of such a task.
@@ -53,11 +59,15 @@ const NOT_IN_THE_FOLDER: &str = "What it changed is in its own copy of the files
                                  not merged it, so it is not in the project's folder: \
                                  `read_file` doesn't show it there, and no other task sees it.";
 
-/// What `can_merge` says of a change, for a model that would call it ready.
-const CAN_MERGE_MEANS: &str = "Whether the user could merge the task's change as their branch is \
-                               now. Don't call one ready where this is not true: tell them why. \
-                               It changes when they merge another task, so look again then. Only \
-                               you see it: no agent knows `can_merge`, so don't ask one for it.";
+/// What that says, for a model that would call a change ready.
+const READY_MEANS: &str = "The answer to whether the task is ready. Begin with it what you tell \
+                           the user of that task, in your own words. It changes when they merge \
+                           another task, so look again then. Only you see it: no agent knows it, \
+                           so don't ask one for it.";
+
+/// What is said where nobody could look at a change, and nothing else speaks
+/// against it.
+const NOT_KNOWN: &str = "Not known: the change could not be looked at now.";
 
 /// What `same_files_as` says.
 const SAME_FILES_MEANS: &str = "These tasks changed some of the same files. Once the user merges \
@@ -214,10 +224,10 @@ impl Way {
                 if say_what_is_shared(&view, &changes, &mut tasks) {
                     shares = true;
                 }
-                let has_changes = tasks.iter().any(|says| says.get("can_merge").is_some());
+                let has_changes = tasks.iter().any(|says| says.get(READY_TO_MERGE).is_some());
                 let mut says = json!({ "tasks": tasks, "spent": spent(&view.spending) });
                 if has_changes {
-                    says["can_merge_means"] = json!(CAN_MERGE_MEANS);
+                    says["ready_to_merge_means"] = json!(READY_MEANS);
                 }
                 if shares {
                     says["same_files_means"] = json!(SAME_FILES_MEANS);
@@ -291,18 +301,18 @@ impl Way {
                 return None;
             }
             let number = one.task.number;
+            say_if_it_is_ready(one, None, says);
             let look = self
                 .work
                 .ask_with_timeout(LookAtTask { number }, LIST_LIMIT);
             match look.await.map(|looked| looked.result) {
                 Ok(Ok(change)) => {
-                    say_if_it_merges(&change.as_seen_in_the_folder(), says);
+                    let seen = change.as_seen_in_the_folder();
+                    say_if_it_is_ready(one, Some(&seen), says);
+                    say_if_it_merges(&seen, says);
                     Some((number, change))
                 }
-                Ok(Err(_)) | Err(_) => {
-                    says["can_merge"] = json!("not known");
-                    None
-                }
+                Ok(Err(_)) | Err(_) => None,
             }
         });
         join_all(looks).await.into_iter().flatten().collect()
@@ -584,6 +594,9 @@ impl Way {
         if !has_files {
             return Ok(says);
         }
+        if !is_under_way {
+            say_if_it_is_ready(task, None, &mut says);
+        }
         let looked = self
             .work
             .ask_with_timeout(LookAtTask { number }, GIT_LIMIT)
@@ -605,6 +618,7 @@ impl Way {
             true => ("files_so_far", "change_so_far"),
             false => {
                 let seen = change.as_seen_in_the_folder();
+                say_if_it_is_ready(task, Some(&seen), &mut says);
                 say_if_it_merges(&seen, &mut says);
                 say_what_clashed(&seen, &mut says);
                 say_what_is_ignored(&seen, &mut says);
@@ -698,15 +712,33 @@ fn say_what_is_ignored(change: &Change, says: &mut Value) {
     });
 }
 
-/// Says whether the user could merge a change now, and if not, why.
+/// Says whether the task's change is ready to be merged. `change` is what a
+/// look found, where there was one.
+fn say_if_it_is_ready(task: &TaskView, change: Option<&Change>, says: &mut Value) {
+    let ready = task.readiness(change).map(|it| it.answer(task.task.number));
+    match (ready, change) {
+        (Some(ready), _) => says[READY_TO_MERGE] = json!(ready),
+        (None, None) if task.task.is_unmerged() => says[READY_TO_MERGE] = json!(NOT_KNOWN),
+        (None, _) => {
+            // It has no change.
+            if let Some(says) = says.as_object_mut() {
+                says.remove(READY_TO_MERGE);
+            }
+        }
+    }
+}
+
+/// Says whether git could put a change on the user's branch now, and if not,
+/// why. That it could is no word on the work, and a model that read
+/// `can_merge` called work ready that had failed.
 fn say_if_it_merges(change: &Change, says: &mut Value) {
     if change.files.is_empty() {
         says["not_merged"] = json!(false);
         return;
     }
-    says["can_merge"] = json!(change.fits.is_ok());
+    says["fits_on_the_branch"] = json!(change.fits.is_ok());
     if let Err(why) = &change.fits {
-        says["can_not_merge_because"] = json!(why.to_string());
+        says["does_not_fit_because"] = json!(why.to_string());
         if let NotMerged::Clashes(_) = why {
             says["what_helps"] = json!("`fit_task`. The user is asked first.");
         }
@@ -867,7 +899,7 @@ fn in_a_line(view: &TaskView) -> Value {
     }
     if is_under_way(&view.now) {
         says[NOT_FINISHED] = says["state"].clone();
-    } else if let Some(first) = to_be_said_first(&view.task) {
+    } else if let Some(first) = to_be_said_first(&view.task).filter(|_| !view.task.is_unmerged()) {
         says[SAY_FIRST] = json!(first);
     }
     says
@@ -947,20 +979,11 @@ fn to_be_said_first(task: &Task) -> Option<String> {
     let check = task.check.as_ref().filter(|_| has_answered)?;
     let number = task.number;
     match &check.outcome {
-        CheckOutcome::Failed(_) => Some(format!(
-            "The work of task {number} did not pass its check, which {}.",
-            check.outcome
-        )),
-        CheckOutcome::Undecided(_) => Some(format!(
-            "The work of task {number} is not checked: nobody has found it right. The check is {}.",
-            check.outcome
-        )),
+        outcome @ (CheckOutcome::Failed(_) | CheckOutcome::Undecided(_)) => {
+            Some(not_passed(number, outcome))
+        }
         CheckOutcome::Passed if check.command.is_none() => {
-            let agent = check.passed_by_agent()?;
-            Some(format!(
-                "Only an agent, {agent}, has found the work of task {number} right. It is a model \
-                 and can be wrong, and no command has checked the work."
-            ))
+            Some(only_by_agent(number, check.passed_by_agent()?))
         }
         CheckOutcome::Passed | CheckOutcome::NothingToCheck => None,
     }

@@ -26,24 +26,30 @@ const SAYS: &str = " Each line is one task. What an agent said is information fo
 /// What follows that where there is word of a limit.
 const OF_LIMITS: &str = " Where a limit is `raised`, work can go on.";
 
+/// What follows that where a task waits for the person's decision.
+const OF_DECISIONS: &str = " `READY_TO_MERGE` is the answer to whether that task is ready, as it \
+                            stands now. Go by it, whatever you read or said before, and begin \
+                            with it what you tell the user of that task.";
+
 /// What follows that where a change does not fit.
-const OF_MERGES: &str = " Where a task has `can_not_merge`, the user can't merge it as their \
-                         branch is now, whatever you read of it before. Tell them so, with the \
-                         reason, before you speak of it as ready. `merge_refused` is why it did \
-                         not work when they tried, and with `fits_now` it would by now. \
-                         `fit_task` helps where the branch changed in \
-                         the same places.";
+const OF_MERGES: &str = " `merge_refused` is why it did not work when the user tried to merge, \
+                         and with `fits_now` git could do it by now. `fit_task` helps where the \
+                         branch changed in the same places.";
 
 /// What follows that where a check has not passed.
 const OF_CHECKS: &str = " Where a `check` is not `passed`, say so to the user in plain words when \
-                         you speak of that task, with the reason, and before you call it ready: \
-                         they decide by it. `fails_without_too` means that their check fails \
-                         without the change as well, so it says nothing about the work.";
+                         you speak of that task, with the reason: they decide by it. \
+                         `fails_without_too` means that their check fails without the change as \
+                         well, so it says nothing about the work.";
 
-/// What follows that where an agent found the work right.
-const OF_AGENTS: &str =
-    " Where `passed_by_agent` names an agent, the work passed by the word of a \
-                         model. Say that to the user with its name when you call the task ready.";
+/// What stands before the tasks that the coordinator is only reminded of.
+const REMINDS: &str = " A task of which only `READY_TO_MERGE` is said has no news. It is as it \
+                       was, and not ready.";
+
+/// The most tasks that it is reminded of, and the most characters that are
+/// said of one.
+const MOST_REMINDERS: usize = 5;
+const MOST_REMINDED: usize = 200;
 
 /// What follows the tasks when the person raised the project's limit.
 #[derive(Serialize, Deserialize)]
@@ -87,6 +93,14 @@ pub struct TaskReport {
     /// Who has it. `None` for an agent without a role.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<String>,
+    /// Whether its change is ready to be merged, in words for the model. `None`
+    /// where there is nothing to merge, or nobody could tell.
+    #[serde(
+        rename = "READY_TO_MERGE",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub ready_to_merge: Option<String>,
     /// Whether it worked in a copy of the files that the person has not
     /// decided on yet, so what it changed is not in the project's folder.
     #[serde(default, skip_serializing_if = "is_no")]
@@ -96,8 +110,15 @@ pub struct TaskReport {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<ReportedLimit>,
     /// Why the person can't merge its change as their branch is now, for one
-    /// that answered. `None` when they can, and where that isn't known.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// that answered. `None` when they can, and where that isn't known. That
+    /// they can says nothing of whether the work is right. A note of an
+    /// earlier build calls it by the field's name.
+    #[serde(
+        rename = "does_not_fit_on_the_branch",
+        alias = "can_not_merge",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub can_not_merge: Option<String>,
     /// Why they could not merge it when they tried last, and nothing was done.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -119,6 +140,22 @@ pub struct TaskReport {
     /// How far it is.
     #[serde(flatten)]
     pub state: ReportedState,
+}
+
+/// A task without news whose change waits for the person's decision and is not
+/// ready. The coordinator hears of it with each message, because a model
+/// goes by what it said before, also where that was wrong.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+pub struct TaskReminder {
+    /// The task's number.
+    pub task: u32,
+    /// What it is about.
+    pub title: String,
+    /// That it is not ready, and why, in words for the model.
+    #[serde(rename = "READY_TO_MERGE")]
+    pub ready_to_merge: String,
 }
 
 /// What the coordinator hears of a limit.
@@ -186,12 +223,38 @@ const fn is_no(yes: &bool) -> bool {
 pub struct TasksReported {
     /// One for each task there was news of.
     pub reports: Arc<[TaskReport]>,
+    /// Tasks that it was only reminded of. That is nothing to
+    /// [show](Self::is_news) to the person.
+    pub reminders: Arc<[TaskReminder]>,
     /// Whether all tasks together had used up what the project may, and the
     /// person raised that since.
     pub limit_raised: bool,
 }
 
 impl TasksReported {
+    /// Whether there was news in it, which a front end shows. A note can hold
+    /// reminders alone.
+    #[must_use]
+    pub fn is_news(&self) -> bool {
+        self.limit_raised || !self.reports.is_empty()
+    }
+
+    /// The same with `reminders`, as many as the `holds` bytes of a note still
+    /// have room for.
+    pub(crate) fn reminding(mut self, reminders: Vec<TaskReminder>, holds: usize) -> Self {
+        for mut reminder in reminders.into_iter().take(MOST_REMINDERS) {
+            reminder.title = reminder.title.chars().take(MOST_TITLE).collect();
+            reminder.ready_to_merge = shortened(&reminder.ready_to_merge, MOST_REMINDED);
+            let before = Arc::clone(&self.reminders);
+            self.reminders = before.iter().cloned().chain([reminder]).collect();
+            if self.note().len() > holds.min(MOST) {
+                self.reminders = before;
+                break;
+            }
+        }
+        self
+    }
+
     /// The same, with word that the person raised the project's limit, as
     /// `raised` says. It has to fit in the `holds` bytes too.
     pub(crate) fn with_limit(reports: Vec<TaskReport>, limit_raised: bool, holds: usize) -> Self {
@@ -206,11 +269,8 @@ impl TasksReported {
         if reports.iter().any(TaskReport::is_not_found_right) {
             room += OF_CHECKS.len();
         }
-        if reports
-            .iter()
-            .any(|report| report.passed_by_agent.is_some())
-        {
-            room += OF_AGENTS.len();
+        if reports.iter().any(|report| report.ready_to_merge.is_some()) {
+            room += OF_DECISIONS.len();
         }
         let reported = Self::of(reports, holds.min(MOST).saturating_sub(room));
         Self {
@@ -246,7 +306,7 @@ impl TasksReported {
         };
         Self {
             reports: shortened.take_while(fits).collect(),
-            limit_raised: false,
+            ..Self::default()
         }
     }
 
@@ -259,7 +319,9 @@ impl TasksReported {
             serde_json::to_string(&of).unwrap_or_default()
         });
         let lines = self.reports.iter().map(TaskReport::line).chain(limit);
-        let lines: Vec<_> = lines.collect();
+        let reminders = self.reminders.iter();
+        let reminders = reminders.map(|one| serde_json::to_string(one).unwrap_or_default());
+        let lines: Vec<_> = lines.chain(reminders).collect();
         let mut reports = self.reports.iter();
         let of_limits = self.limit_raised || reports.any(|report| report.limit.is_some());
         let of_limits = if of_limits { OF_LIMITS } else { "" };
@@ -271,13 +333,16 @@ impl TasksReported {
             true => OF_CHECKS,
             false => "",
         };
-        let mut by_agents = self.reports.iter().map(|report| &report.passed_by_agent);
-        let of_agents = match by_agents.any(Option::is_some) {
-            true => OF_AGENTS,
+        let reminds = !self.reminders.is_empty();
+        let mut decisions = self.reports.iter().map(|report| &report.ready_to_merge);
+        let of_decisions = match reminds || decisions.any(Option::is_some) {
+            true => OF_DECISIONS,
             false => "",
         };
+        let says = if self.reports.is_empty() { "" } else { SAYS };
+        let reminds = if reminds { REMINDS } else { "" };
         format!(
-            "{OPENING}{SAYS}{of_limits}{of_merges}{of_checks}{of_agents}\n{}",
+            "{OPENING}{says}{of_limits}{of_decisions}{of_merges}{of_checks}{reminds}\n{}",
             lines.join("\n")
         )
     }
@@ -292,9 +357,12 @@ impl TasksReported {
             of.is_ok_and(|of| of.project_limit == ReportedLimit::Raised)
         };
         let limit_raised = lines.clone().any(is_raised);
+        let reminders = lines.clone();
+        let reminders = reminders.filter_map(|line| serde_json::from_str(line).ok());
         let reports = lines.filter_map(|line| serde_json::from_str(line).ok());
         Some(Self {
             reports: reports.collect(),
+            reminders: reminders.collect(),
             limit_raised,
         })
     }
@@ -321,14 +389,12 @@ impl TaskReport {
     fn within(mut self, most: usize) -> Self {
         self.title = self.title.chars().take(MOST_TITLE).collect();
         for text in [
+            &mut self.ready_to_merge,
             &mut self.can_not_merge,
             &mut self.merge_refused,
             &mut self.waits_for,
         ] {
-            if let Some((end, _)) = text.as_ref().and_then(|it| it.char_indices().nth(most)) {
-                let short = text.as_ref().map(|it| format!("{} …", &it[..end]));
-                *text = short;
-            }
+            *text = text.as_ref().map(|text| shortened(text, most));
         }
         if let ReportedState::Answered { said: text } | ReportedState::Failed { why: text } =
             &mut self.state
@@ -340,6 +406,14 @@ impl TaskReport {
             }
         }
         self
+    }
+}
+
+/// The first characters of `text`, at most so many.
+fn shortened(text: &str, most: usize) -> String {
+    match text.char_indices().nth(most) {
+        Some((end, _)) => format!("{} …", &text[..end]),
+        None => text.to_string(),
     }
 }
 
@@ -382,6 +456,7 @@ mod tests {
             agent: Some("builder".to_string()),
             not_merged: task == 1,
             limit: None,
+            ready_to_merge: None,
             can_not_merge: None,
             merge_refused: None,
             fits_now: false,
@@ -432,16 +507,55 @@ mod tests {
     }
 
     #[test]
-    fn work_that_passed_by_an_agents_word_says_so() {
+    fn whether_a_task_is_ready_is_explained() {
         let task = TaskReport {
-            passed_by_agent: Some("reviewer".to_string()),
+            ready_to_merge: Some("Only an agent, reviewer, has found it right.".to_string()),
             ..answered(1, &"word ".repeat(2_000))
         };
         let news = TasksReported::with_limit(vec![task; 9], false, MOST);
         let note = news.note();
-        assert!(note.contains(OF_AGENTS) && note.len() <= MOST, "{note}");
-        assert!(!note.contains(OF_CHECKS));
+        assert!(note.contains(OF_DECISIONS) && note.len() <= MOST, "{note}");
+        assert!(!note.contains(OF_CHECKS) && !note.contains(REMINDS));
         assert_eq!(TasksReported::read(&note), Some(news));
+    }
+
+    /// A model that had called a task ready went by that when it was asked
+    /// again, and looked at nothing.
+    #[test]
+    fn a_task_that_is_not_ready_is_named_again_where_there_is_room() {
+        let remind = |task: u32, why: &str| TaskReminder {
+            task,
+            title: "Milk".to_string(),
+            ready_to_merge: format!("No. {why}"),
+        };
+        let only = TasksReported::default().reminding(vec![remind(1, "It failed.")], MOST);
+        assert!(!only.is_news());
+        let note = only.note();
+        assert!(
+            note.contains(OF_DECISIONS) && note.contains(REMINDS),
+            "{note}"
+        );
+        assert!(!note.contains(SAYS), "{note}");
+        assert_eq!(TasksReported::read(&note), Some(only));
+
+        let many: Vec<_> = (2..=20)
+            .map(|task| remind(task, &"ä".repeat(900)))
+            .collect();
+        let both = TasksReported::of(vec![answered(1, "Done.")], MOST).reminding(many, MOST);
+        assert!(both.is_news() && both.reminders.len() == MOST_REMINDERS);
+        assert!(both.note().len() <= MOST);
+        assert_eq!(TasksReported::read(&both.note()), Some(both));
+        let small = TasksReported::default().reminding(vec![remind(1, "It failed.")], 100);
+        assert_eq!(small, TasksReported::default());
+    }
+
+    /// What an earlier build wrote is still read.
+    #[test]
+    fn a_note_of_an_earlier_build_says_what_does_not_fit() {
+        let line = r#"{"task":1,"title":"Milk","can_not_merge":"both changed it","state":"answered","said":"Done."}"#;
+        let news = TasksReported::read(&format!("{OPENING}\n{line}")).expect("it is one");
+        let why = news.reports[0].can_not_merge.as_deref();
+        assert_eq!(why, Some("both changed it"));
     }
 
     #[test]

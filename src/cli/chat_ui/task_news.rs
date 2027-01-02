@@ -21,6 +21,11 @@ pub(crate) fn told(news: &TasksReported) -> String {
     });
     let tasks = tasks.collect::<Vec<_>>().join(", ");
     let limit = "that the limit is raised";
+    if !news.is_news() {
+        let tasks = news.reminders.iter().map(|one| one.task.to_string());
+        let tasks = tasks.collect::<Vec<_>>().join(", ");
+        return format!("The coordinator is reminded of tasks that are not ready: {tasks}.");
+    }
     match (tasks.is_empty(), news.limit_raised) {
         (true, _) => format!("The coordinator is told {limit}."),
         (false, true) => format!("The coordinator is told {limit}, and of tasks: {tasks}."),
@@ -42,5 +47,9 @@ mod tests {
             told(&news),
             "The coordinator is told of tasks: 3 answered, 4 waits for you."
         );
+        let reminder = "News of the project's tasks.\n\
+            {\"task\":3,\"title\":\"Milk\",\"READY_TO_MERGE\":\"No.\"}";
+        let reminder = TasksReported::read(reminder).expect("it is one");
+        assert!(told(&reminder).ends_with("not ready: 3."));
     }
 }

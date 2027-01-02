@@ -799,6 +799,7 @@ fn join(rows: &mut Vec<What>, message: &Message, question: Option<bool>) {
             Noted::Command(ran) => What::Command(Command::from(&ran)),
             Noted::MemoryChanged(changes) => What::MemoryChanged(changes),
             Noted::SkillsChanged(changes) => What::SkillsChanged(changes),
+            Noted::TasksReported(news) if !news.is_news() => continue,
             Noted::TasksReported(news) => What::Reported(news),
             Noted::Other(note) => What::Noted(Arc::from(note)),
             Noted::BrokeOff(_) => {
