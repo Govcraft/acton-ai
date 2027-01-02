@@ -100,11 +100,9 @@ impl Places {
         }
     }
 
-    /// The first place that is not among `numbers`, with its number.
-    pub(super) fn first_beyond(&self, numbers: &[usize]) -> Option<(usize, &str)> {
-        let mut named = (1..).zip(&self.named);
-        let missing = named.find(|(number, _)| !numbers.contains(number));
-        missing.map(|(number, place)| (number, place.as_str()))
+    /// The number of each place.
+    pub(super) fn numbers(&self) -> impl Iterator<Item = usize> {
+        1..=self.named.len()
     }
 }
 
@@ -356,12 +354,10 @@ mod tests {
     }
 
     #[test]
-    fn the_first_place_that_is_missing_is_found() {
+    fn a_place_goes_by_its_number() {
         let places = Places::named_as(&["a", "b"]);
         assert_eq!(places.listed(), "1. a\n2. b");
-        assert_eq!(places.first_beyond(&[2, 7]), Some((1, "a")));
-        assert_eq!(places.first_beyond(&[1]), Some((2, "b")));
-        assert_eq!(places.first_beyond(&[2, 1]), None);
+        assert!(places.numbers().eq([1, 2]));
         assert_eq!((places.named(0), places.named(2)), (None, Some("b")));
     }
 }

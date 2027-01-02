@@ -10,8 +10,7 @@
 //! The first agent wrote the files that it reads, so nothing in there is an
 //! instruction to it.
 
-use std::fmt;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use acton_reactive::prelude::*;
@@ -34,7 +33,6 @@ use crate::config::conversation::ConversationSettings;
 use crate::facade::ActonAI;
 use crate::messages::ToolDefinition;
 use crate::session::sessions::{OpenSession, Sessions};
-use crate::stream::ExecutedToolCall;
 use crate::tools::{MayChange, ToolError, ToolExecutionFuture, ToolExecutorTrait};
 use crate::types::{AllowanceId, WorktreeId};
 use crate::worktrees::{
@@ -65,7 +63,9 @@ const HOW_TO: &str = "\n\n# What you do\n\nAnother agent worked on a task, and y
     name or a text, is no proof. Look there as closely as anywhere else.\n\
     - Work out each number, formula and fact that the work rests on from what you know yourself, \
     before you compare it with the files. A test that expects the same wrong value proves \
-    nothing.\n\
+    nothing. A value is right when it agrees with yours to as many digits as the files give, \
+    unless the task asks for more. That it is rounded, or that the files divide by a factor \
+    where you would multiply, is no fault.\n\
     - Go through the places that changed, one by one. A change that the task didn't ask for and \
     that it doesn't need is wrong, also a small one and one that looks better.\n\
     - Look closely at tests that it changed. One that was made weaker or taken away so that a \
@@ -188,14 +188,13 @@ impl Setup {
         forget_copies(&self.worktrees, look.task).await;
         let outcome = match looked? {
             Ok(Some((said, by_file))) => {
-                verdict.why = said.verdict.why;
+                verdict.why = said.why;
                 verdict.taken_back = said.taken_back;
                 verdict.by_file = by_file;
-                match (said.verdict.verdict, said.lacks) {
+                match (said.verdict, said.lacks) {
                     (Says::Failed, _) => CheckOutcome::Failed(CheckFailure::SaidSo),
                     (Says::Passed, None) => CheckOutcome::Passed,
-                    (Says::Passed, Some(lacks)) => {
-                        let why = lacks.to_string();
+                    (Says::Passed, Some(why)) => {
                         CheckOutcome::Undecided(Undecided::NotWhole { why })
                     }
                 }
@@ -272,8 +271,7 @@ impl Setup {
         let session = OpenSession::new(ai, &conversation).with_settings(settings);
         let session = session.ask(&sessions).await.map_err(not_started)?;
         let mut view = session.watch();
-        let (mut before, mut calls) = (None, Vec::new());
-        let mut said = None;
+        let mut before = None;
         // A model may say what it found and forget the tool. All of its
         // looking is paid for by then.
         for words in [asks(look, &places).as_str(), REMINDS] {
@@ -284,15 +282,14 @@ impl Setup {
             });
             let last = ended.await.map_err(not_started)?.last_turn.clone();
             let Some(last) = last else { break };
-            let response = last.result.as_ref().map_err(not_started)?;
-            calls.extend(response.tool_calls.iter().cloned());
-            said = said_in(&calls, &places);
-            let is_whole = said.as_ref().is_some_and(|said| said.lacks.is_none());
-            if is_whole || says_it.has_asked_enough() {
+            last.result.as_ref().map_err(not_started)?;
+            let is_whole = says_it.came_to().is_some_and(|said| said.lacks.is_none());
+            if is_whole || says_it.heard.borrow().has_asked_enough() {
                 break;
             }
             before = Some(last.row.clone());
         }
+        let said = says_it.came_to();
         Ok(said.map(|said| (said, places.have_files)))
     }
 }
@@ -326,14 +323,19 @@ fn asks(look: &SecondLook<'_>, places: &Places) -> String {
     }
     if let Some((command, printed)) = look.command {
         asks.push_str(&format!(
-            "\n\nThe project's own check, `{command}`, ran with this change and passed."
+            "\n\nThe project's own check, `{command}`, ran with this change and passed. So \
+             no test that it runs fails."
         ));
         if !printed.trim().is_empty() {
             let printed = between(printed);
             asks.push_str(&format!(" It printed last:\n\n{printed}"));
         }
     }
-    asks.push_str("\n\nIs the work right? Say it with `verdict`.");
+    asks.push_str(&format!(
+        "\n\nIs the work right? Say it with `verdict`, which takes an entry in `changes` for each \
+         place from 1 to {}.",
+        places.numbers().count()
+    ));
     asks
 }
 
@@ -346,21 +348,118 @@ fn between(text: &str) -> String {
 #[derive(Clone, Debug)]
 struct SaysIt {
     places: Arc<Places>,
-    /// How many were sent back.
-    refused: Arc<AtomicU8>,
+    /// All that it said in this look.
+    heard: watch::Sender<Heard>,
 }
 
 impl SaysIt {
     fn new(places: &Arc<Places>) -> Self {
         Self {
             places: places.clone(),
-            refused: Arc::default(),
+            heard: watch::Sender::default(),
         }
     }
 
+    /// Takes one call. `Err` has what it is to do next.
+    fn takes(&self, args: &Value) -> Result<(), ToolError> {
+        let read = Verdict::read(args);
+        let mut next = Ok(());
+        self.heard.send_modify(|heard| {
+            next = read.and_then(|verdict| {
+                heard.adds(verdict);
+                let lacks = heard.lacks(&self.places);
+                lacks.map_or(Ok(()), |lacks| {
+                    let why = lacks.to_the_agent(&self.places);
+                    Err(ToolError::validation_failed(VERDICT_TOOL, why))
+                })
+            });
+            if next.is_err() && heard.has_asked_enough() {
+                next = Ok(());
+            }
+            heard.refused += u8::from(next.is_err());
+        });
+        next
+    }
+
+    /// What the look came to. `None` when it never said whether the work is
+    /// right.
+    fn came_to(&self) -> Option<Said> {
+        self.heard.borrow().came_to(&self.places)
+    }
+}
+
+/// What it said in one look, call by call. What it said of a place counts
+/// until it says something else of that one, so that it is asked again only
+/// for what is missing.
+#[derive(Clone, Debug, Default)]
+struct Heard {
+    /// The last call that said whether the work is right, and why.
+    last: Option<(Says, String)>,
+    /// What it says of each place, by its number.
+    places: BTreeMap<usize, Asked>,
+    /// The places of which it once said that nobody asked for them.
+    unasked: BTreeSet<usize>,
+    has_facts: bool,
+    /// How many calls went back.
+    refused: u8,
+}
+
+impl Heard {
+    fn adds(&mut self, verdict: Verdict) {
+        let mut says = BTreeMap::new();
+        for one in &verdict.changes {
+            if one.what.trim().is_empty() && one.asked != Asked::No {
+                continue;
+            }
+            // A part of a place that nobody asked for stands for all of it.
+            let asked = says.entry(one.place).or_insert(one.asked);
+            if one.asked == Asked::No {
+                *asked = Asked::No;
+                self.unasked.insert(one.place);
+            }
+        }
+        self.places.extend(says);
+        self.has_facts |= verdict.facts.is_some();
+        self.last = Some((verdict.verdict, verdict.why));
+    }
+
     /// Whether what it says next is taken whatever it is.
-    fn has_asked_enough(&self) -> bool {
-        self.refused.load(Ordering::Relaxed) >= MOST_REFUSED
+    const fn has_asked_enough(&self) -> bool {
+        self.refused >= MOST_REFUSED
+    }
+
+    /// What is missing for the last call to count. `passed` is a word on the
+    /// whole change, so every place has to be in it. What failed has failed
+    /// whatever else it did not look at.
+    fn lacks(&self, places: &Places) -> Option<Lacks> {
+        let is_passed = matches!(self.last, Some((Says::Passed, _)));
+        if !is_passed {
+            return None;
+        }
+        let missing = places.numbers().filter(|at| !self.places.contains_key(at));
+        let missing: Vec<_> = missing.collect();
+        if !missing.is_empty() {
+            return Some(Lacks::Places(missing));
+        }
+        let mut unasked = self.places.iter().filter(|(_, asked)| **asked == Asked::No);
+        if let Some((number, _)) = unasked.next() {
+            return Some(Lacks::AYes(*number));
+        }
+        (!self.has_facts).then_some(Lacks::Facts)
+    }
+
+    fn came_to(&self, places: &Places) -> Option<Said> {
+        let (verdict, why) = self.last.clone()?;
+        let lacks = self.lacks(places).map(|lacks| lacks.to_the_person(places));
+        let is_right = verdict == Says::Passed && lacks.is_none();
+        let taken_back = self.unasked.iter().filter(|_| is_right);
+        let taken_back = taken_back.filter_map(|number| places.named(*number));
+        Some(Said {
+            verdict,
+            why,
+            lacks,
+            taken_back: taken_back.map(str::to_string).collect(),
+        })
     }
 }
 
@@ -413,78 +512,71 @@ impl Verdict {
         read.why = read.why.trim().chars().take(MOST_WHY).collect();
         Ok(read)
     }
-
-    /// What is missing for it to count. `passed` is a word on the whole
-    /// change, so every place has to be in it. What failed has failed
-    /// whatever else it did not look at.
-    fn lacks(&self, places: &Places) -> Option<Lacks> {
-        if self.verdict == Says::Failed {
-            return None;
-        }
-        let said = self.changes.iter();
-        let said = said.filter(|one| !one.what.trim().is_empty());
-        let said: Vec<_> = said.map(|one| one.place).collect();
-        if let Some((number, place)) = places.first_beyond(&said) {
-            let place = place.to_string();
-            return Some(Lacks::APlace { number, place });
-        }
-        if let Some(number) = self.unasked().next() {
-            let place = places.named(number).unwrap_or("a place that is not listed");
-            let place = place.to_string();
-            return Some(Lacks::AYes { number, place });
-        }
-        self.facts.is_none().then_some(Lacks::Facts)
-    }
-
-    /// The places that the task did not ask for, as it says.
-    fn unasked(&self) -> impl Iterator<Item = usize> + '_ {
-        let unasked = self.changes.iter().filter(|one| one.asked == Asked::No);
-        unasked.map(|one| one.place)
-    }
 }
 
 /// What a `passed` has to have and has not.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Lacks {
-    /// It says nothing of this place.
-    APlace { number: usize, place: String },
-    /// It says that nobody asked for this.
-    AYes { number: usize, place: String },
+    /// It says nothing of these places.
+    Places(Vec<usize>),
+    /// It says that nobody asked for this one.
+    AYes(usize),
     /// It does not say what the work rests on.
     Facts,
 }
 
 impl Lacks {
     /// For the agent that is to put it right.
-    fn to_the_agent(&self) -> String {
+    fn to_the_agent(&self, places: &Places) -> String {
         match self {
-            Self::APlace { number, place } => format!(
-                "`changes` says nothing of place {number} ({place}). Look there, and at each \
-                 other place that is missing. Say for each what changed and whether the task \
-                 asked for it"
-            ),
-            Self::AYes { number, .. } => format!(
+            Self::Places(missing) => {
+                let missing = missing.iter().map(|number| {
+                    let place = places.named(*number).unwrap_or_default();
+                    format!("{number}. {place}")
+                });
+                let missing: Vec<_> = missing.collect();
+                format!(
+                    "what you said so far is kept, and these places are still missing:\n\n{}\n\n\
+                     Look there. Then call `verdict` again with `changes` for these alone, and \
+                     with what you say of the whole work by then",
+                    missing.join("\n")
+                )
+            }
+            Self::AYes(number) => format!(
                 "you say that the task neither asked for the change in place {number} nor needs \
                  it. Then the verdict is `failed`, and `why` says what to take out"
             ),
-            Self::Facts => "`facts` is missing. Work out yourself what the work rests on. Where \
-                            that is nothing, give an empty list"
+            Self::Facts => "what you said so far is kept, and `facts` is missing. Work out \
+                            yourself what the work rests on. Where that is nothing, give an empty \
+                            list"
                 .to_string(),
         }
     }
-}
 
-/// For the person.
-impl fmt::Display for Lacks {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    /// As in "says that the work is right, and says nothing of a place".
+    fn to_the_person(&self, places: &Places) -> String {
+        let named = |number: &usize| {
+            places
+                .named(*number)
+                .unwrap_or("a place that is not listed")
+        };
         match self {
-            Self::APlace { place, .. } => {
-                write!(f, "says nothing of a place that changed, {place}")
+            Self::Places(missing) => {
+                let first = missing.first().map_or("", named);
+                match missing.len() {
+                    0 | 1 => format!("says nothing of a place that changed, {first}"),
+                    many => {
+                        format!("says nothing of {many} places that changed. The first is {first}")
+                    }
+                }
             }
-            Self::AYes { place, .. } => {
-                write!(f, "also says that the task did not ask for this: {place}")
+            Self::AYes(number) => {
+                format!(
+                    "also says that the task did not ask for this: {}",
+                    named(number)
+                )
             }
-            Self::Facts => f.write_str("does not say which numbers and facts it worked out itself"),
+            Self::Facts => "does not say which numbers and facts it worked out itself".to_string(),
         }
     }
 }
@@ -492,37 +584,13 @@ impl fmt::Display for Lacks {
 /// What a look came to.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Said {
-    verdict: Verdict,
-    /// What is missing for it to count.
-    lacks: Option<Lacks>,
+    verdict: Says,
+    why: String,
+    /// What is missing for it to count, in words for the person.
+    lacks: Option<String>,
     /// The places that it first said nobody asked for, where it says now
     /// that the work is right.
     taken_back: Vec<String>,
-}
-
-/// What was said last, where more than one was.
-fn said_in(calls: &[ExecutedToolCall], places: &Places) -> Option<Said> {
-    let calls = calls.iter().filter(|call| call.name == VERDICT_TOOL);
-    let mut all = calls.filter_map(|call| Verdict::read(&call.arguments).ok());
-    let mut verdict = all.next()?;
-    let mut unasked = Vec::new();
-    for next in all {
-        unasked.extend(verdict.unasked());
-        verdict = next;
-    }
-    let lacks = verdict.lacks(places);
-    let mut taken_back = Vec::new();
-    if verdict.verdict == Says::Passed && lacks.is_none() {
-        unasked.sort_unstable();
-        unasked.dedup();
-        let named = unasked.iter().filter_map(|number| places.named(*number));
-        taken_back = named.map(str::to_string).collect();
-    }
-    Some(Said {
-        verdict,
-        lacks,
-        taken_back,
-    })
 }
 
 fn definition() -> ToolDefinition {
@@ -596,21 +664,8 @@ impl ToolExecutorTrait for SaysIt {
     }
 
     fn execute(&self, args: Value) -> ToolExecutionFuture {
-        let own = self.clone();
-        Box::pin(async move {
-            let said = Verdict::read(&args).and_then(|said| match said.lacks(&own.places) {
-                Some(lacks) => Err(ToolError::validation_failed(
-                    VERDICT_TOOL,
-                    lacks.to_the_agent(),
-                )),
-                None => Ok(()),
-            });
-            if said.is_err() && !own.has_asked_enough() {
-                own.refused.fetch_add(1, Ordering::Relaxed);
-                return said.map(Value::from);
-            }
-            Ok(json!("It is noted. You are done."))
-        })
+        let taken = self.takes(&args);
+        Box::pin(async move { taken.map(|()| json!("It is noted. You are done.")) })
     }
 }
 
@@ -645,10 +700,6 @@ pub(super) async fn forget_copies(worktrees: &ActorHandle, task: &Task) {
 mod tests {
     use super::*;
 
-    fn call(says: Value) -> ExecutedToolCall {
-        ExecutedToolCall::success("1", VERDICT_TOOL, says, json!("noted"))
-    }
-
     fn at(place: usize, asked: &str) -> Value {
         json!({ "place": place, "what": "It rounds.", "asked": asked })
     }
@@ -657,59 +708,85 @@ mod tests {
         json!({ "verdict": "passed", "why": "It works.", "changes": changes, "facts": [] })
     }
 
+    /// What `calls` come to, and what each was told.
+    fn says(places: &[&str], calls: &[Value]) -> (Option<Said>, Vec<Result<(), String>>) {
+        let tool = SaysIt::new(&Arc::new(Places::named_as(places)));
+        let told = calls.iter().map(|call| tool.takes(call));
+        let told = told.map(|told| told.map_err(|why| why.to_string()));
+        let told = told.collect();
+        (tool.came_to(), told)
+    }
+
+    const TWO: [&str; 2] = ["a.py, line 2: +x", "a.py, line 9: +round(x)"];
+
     #[test]
     fn the_last_verdict_that_says_why_counts() {
-        let places = Places::default();
-        let of = |verdict: &str, why: &str| call(json!({ "verdict": verdict, "why": why }));
-        assert_eq!(said_in(&[], &places), None);
-        assert_eq!(
-            said_in(&[of("fine", "x"), of("passed", " ")], &places),
-            None
-        );
-        let said = said_in(&[call(passed(&[])), of("failed", " No test. ")], &places);
+        let of = |verdict: &str, why: &str| json!({ "verdict": verdict, "why": why });
+        assert_eq!(says(&[], &[]).0, None);
+        assert_eq!(says(&[], &[of("fine", "x"), of("passed", " ")]).0, None);
+        let (said, _) = says(&[], &[passed(&[]), of("failed", " No test. ")]);
         let said = said.expect("it said so");
         assert_eq!(
-            (said.verdict.verdict, said.verdict.why.as_str(), said.lacks),
+            (said.verdict, said.why.as_str(), said.lacks),
             (Says::Failed, "No test.", None)
         );
     }
 
     #[test]
     fn work_passes_only_with_a_word_on_every_place() {
-        let places = Places::named_as(&["a.py, line 2: +x", "a.py, line 9: +round(x)"]);
-        let lacks = |says: Value| said_in(&[call(says)], &places).expect("it said so").lacks;
+        let lacks = |call: Value| says(&TWO, &[call]).0.expect("it said so").lacks;
         assert_eq!(lacks(passed(&[at(1, "yes"), at(2, "needed")])), None);
         let missing = lacks(passed(&[at(1, "yes")])).expect("there is a second one");
-        assert!(missing.to_the_agent().contains("place 2 (a.py, line 9"));
+        assert!(missing.ends_with("a.py, line 9: +round(x)"), "{missing}");
         let unasked = lacks(passed(&[at(1, "yes"), at(2, "no")])).expect("nobody asked");
-        assert!(unasked.to_the_agent().contains("the verdict is `failed`"));
-        assert!(unasked.to_string().ends_with("a.py, line 9: +round(x)"));
-        let mut says = passed(&[at(1, "yes"), at(2, "yes")]);
-        says["facts"].take();
-        assert_eq!(lacks(says), Some(Lacks::Facts));
+        assert!(unasked.contains("did not ask for this: a.py, line 9"));
+        // One part of a place is enough for that.
+        let parts = lacks(passed(&[at(1, "yes"), at(2, "no"), at(2, "yes")]));
+        assert_eq!(parts, Some(unasked));
+        let mut no_facts = passed(&[at(1, "yes"), at(2, "yes")]);
+        no_facts["facts"].take();
+        assert!(lacks(no_facts).is_some_and(|lacks| lacks.contains("facts")));
         // What is wrong is wrong without the rest.
         assert_eq!(lacks(json!({ "verdict": "failed", "why": "No." })), None);
     }
 
     #[test]
+    fn it_is_asked_again_only_for_the_places_it_left_out() {
+        let second = json!({ "verdict": "passed", "why": "Both.", "changes": [at(2, "yes")] });
+        let (said, told) = says(&TWO, &[passed(&[at(1, "yes")]), second.clone()]);
+        let again = told[0].as_ref().expect_err("one is missing");
+        assert!(again.contains("\n2. a.py, line 9: +round(x)\n"), "{again}");
+        assert!(!again.contains("1. a.py"), "{again}");
+        assert_eq!(told[1], Ok(()));
+        let said = said.expect("it said so");
+        assert_eq!((said.why.as_str(), said.lacks), ("Both.", None));
+        assert!(said.taken_back.is_empty());
+
+        // What it said nobody asked for stays so until it speaks of it again.
+        let (said, told) = says(&TWO, &[passed(&[at(1, "no")]), second]);
+        assert!(told[1].is_err());
+        let lacks = said.and_then(|said| said.lacks).expect("nobody asked");
+        assert!(lacks.ends_with("a.py, line 2: +x"), "{lacks}");
+    }
+
+    #[test]
     fn what_it_took_back_is_kept() {
-        let places = Places::named_as(&["a.py, line 2: +x", "a.py, line 9: +round(x)"]);
-        let first = call(passed(&[at(1, "yes"), at(2, "no")]));
-        let then = |asked: &str| call(passed(&[at(1, "yes"), at(2, asked)]));
-        let said = said_in(&[first.clone(), then("yes")], &places).expect("it said so");
+        let first = passed(&[at(1, "yes"), at(2, "no")]);
+        let then = passed(&[at(2, "yes")]);
+        let said = says(&TWO, &[first.clone(), then]).0.expect("it said so");
         assert_eq!((said.lacks, said.taken_back.len()), (None, 1));
         assert!(said.taken_back[0].contains("round"));
-        let said = said_in(&[first.clone(), first], &places).expect("it said so");
+        let said = says(&TWO, &[first.clone(), first]).0.expect("it said so");
         assert!(said.lacks.is_some() && said.taken_back.is_empty());
     }
 
-    #[tokio::test]
-    async fn it_is_sent_back_twice_at_most() {
-        let tool = SaysIt::new(&Arc::new(Places::named_as(&["a.py, line 2: +x"])));
-        for _ in 0..MOST_REFUSED {
-            assert!(tool.execute(passed(&[])).await.is_err());
-        }
-        assert!(tool.execute(passed(&[])).await.is_ok());
-        assert!(tool.has_asked_enough());
+    #[test]
+    fn it_is_sent_back_twice_at_most() {
+        let calls = [passed(&[]), json!({ "verdict": "passed" }), passed(&[])];
+        let (said, told) = says(&TWO, &calls);
+        let went_back: Vec<_> = told.iter().map(Result::is_err).collect();
+        assert_eq!(went_back, [true, true, false]);
+        let lacks = said.and_then(|said| said.lacks).expect("it is not whole");
+        assert!(lacks.starts_with("says nothing of 2 places"), "{lacks}");
     }
 }
